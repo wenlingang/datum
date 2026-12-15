@@ -156,6 +156,10 @@ settings:
     en: Appearance
     zh-CN: 外观
     zh-TW: 外觀
+  section_keymap:
+    en: Keyboard Shortcuts
+    zh-CN: 快捷键
+    zh-TW: 快捷鍵
   section_about:
     en: About & Updates
     zh-CN: 关于与更新
@@ -1485,3 +1489,82 @@ risk:
     en: "Even INSTANT needs a brief metadata lock: a long transaction on this table makes it wait and blocks the queries behind it."
     zh-CN: "即使 INSTANT 也要短暂拿元数据锁:表上有长事务时它会排队,并挡住后面的读写。"
     zh-TW: "即使 INSTANT 也要短暫取得中繼資料鎖:資料表上有長交易時它會排隊,並擋住後面的讀寫。"
+
+# 设置 · 快捷键(store/keymap.ts 的动作;菜单里已有的动作名用 menu.*)
+keymap:
+  hint:
+    en: "Press Record, then the new key combination. Escape cancels."
+    zh-CN: "点「录制」后按下新的组合键,按 Esc 取消。"
+    zh-TW: "點「錄製」後按下新的組合鍵,按 Esc 取消。"
+  group_app:
+    en: "Application"
+    zh-CN: "应用"
+    zh-TW: "應用程式"
+  group_editor:
+    en: "Editor (while focused)"
+    zh-CN: "编辑器(聚焦时)"
+    zh-TW: "編輯器(聚焦時)"
+  record:
+    en: "Record"
+    zh-CN: "录制"
+    zh-TW: "錄製"
+  recording:
+    en: "Press keys…"
+    zh-CN: "请按下组合键…"
+    zh-TW: "請按下組合鍵…"
+  reset:
+    en: "Restore Default (%{key})"
+    zh-CN: "恢复默认(%{key})"
+    zh-TW: "恢復預設(%{key})"
+  reset_all:
+    en: "Restore All Defaults"
+    zh-CN: "全部恢复默认"
+    zh-TW: "全部恢復預設"
+  unbound:
+    en: "None"
+    zh-CN: "未设置"
+    zh-TW: "未設定"
+  conflict:
+    en: "%{key} is already used by “%{action}”. Change that shortcut first."
+    zh-CN: "%{key} 已被「%{action}」占用,请先修改那一项。"
+    zh-TW: "%{key} 已被「%{action}」占用,請先修改那一項。"
+  need_modifier:
+    en: "A shortcut needs a modifier such as ⌘, Ctrl or Alt (function keys excepted)."
+    zh-CN: "快捷键需要带 ⌘、Ctrl 或 Alt 等修饰键(功能键除外)。"
+    zh-TW: "快捷鍵需要帶 ⌘、Ctrl 或 Alt 等修飾鍵(功能鍵除外)。"
+  reserved:
+    en: "This combination is reserved by the system or text editing."
+    zh-CN: "这个组合键由系统或文本编辑保留,不能使用。"
+    zh-TW: "這個組合鍵由系統或文字編輯保留,不能使用。"
+  action_history:
+    en: "Query History"
+    zh-CN: "查询历史"
+    zh-TW: "查詢歷史記錄"
+  action_explain:
+    en: "View Execution Plan"
+    zh-CN: "查看执行计划"
+    zh-TW: "檢視執行計畫"
+  action_filter:
+    en: "Toggle Filter"
+    zh-CN: "打开 / 关闭筛选"
+    zh-TW: "開啟 / 關閉篩選"
+  action_commit:
+    en: "Commit Edits"
+    zh-CN: "提交修改"
+    zh-TW: "提交修改"
+  action_format:
+    en: "Format SQL"
+    zh-CN: "格式化 SQL"
+    zh-TW: "格式化 SQL"
+  action_run:
+    en: "Run"
+    zh-CN: "运行"
+    zh-TW: "執行"
+  action_run_all:
+    en: "Run All Statements"
+    zh-CN: "运行全部语句"
+    zh-TW: "執行全部語句"
+  action_send_to_ai:
+    en: "Send Selection to AI"
+    zh-CN: "选中内容发送给 AI"
+    zh-TW: "選取內容傳送給 AI"

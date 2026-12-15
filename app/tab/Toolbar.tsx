@@ -1,10 +1,11 @@
 // 查询工作区的工具条(编辑器下缘):运行(含行数上限)/ 格式化 / Explain,右侧查询历史。
 // 对应 GPUI 版 tab/toolbar.rs。
 
-import { keymap, signal, Text, View, type JSX } from "nsh";
+import { signal, Text, View, type JSX } from "nsh";
 import { Button, Menu, MenuItem, MenuSeparator, Popover, Toolbar as ToolbarBar } from "nsh/base";
 import { t } from "nsh/i18n";
 import { supportsCancel, supportsSql } from "../lib/types";
+import { shortcutLabel } from "../store/keymap";
 import { MAX_ROWS_OPTIONS, maxRows, normalizeMaxRows, updatePrefs } from "../store/prefs";
 import { Btn, Icon, SectionLabel, TextField, tip } from "../ui/kit";
 import { FS } from "../ui/text";
@@ -40,7 +41,7 @@ function LimitMenu(props: { m: TabModel; trigger: JSX.Element }) {
     >
       <MenuItem testID="run-all" accessibilityLabel={t("toolbar.run_all")} onSelect={() => runAll(m)} class={ITEM}>
         <Text class={`${FS.sm} flex-1 text-popover-foreground`}>{t("toolbar.run_all")}</Text>
-        <Text class={`${FS.xs} text-fg-faint`}>{keymap.label("mod+shift+enter")}</Text>
+        <Text class={`${FS.xs} text-fg-faint`}>{shortcutLabel("tab::RunAll")}</Text>
       </MenuItem>
       <MenuItem
         testID="suggest-indexes"
@@ -143,7 +144,7 @@ export function Toolbar(props: { m: TabModel }) {
           variant="ghost"
           icon="text-align-start"
           label={t("toolbar.format")}
-          kbd={keymap.label("mod+shift+f")}
+          kbd={shortcutLabel("tab::Format")}
           tooltip={t("toolbar.format_tooltip")}
           onPress={() => beautify(m)}
         />
@@ -153,7 +154,7 @@ export function Toolbar(props: { m: TabModel }) {
           testID="explain"
           icon="list-tree"
           label="Explain"
-          kbd={keymap.label("mod+e")}
+          kbd={shortcutLabel("tab::Explain")}
           tooltip={t("toolbar.explain_tooltip")}
           onPress={() => explain(m)}
         />

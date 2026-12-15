@@ -252,6 +252,8 @@ export interface Prefs {
   fontWeight: number;
   maxRows: number;
   aiInputHeight: number;
+  /** 用户改过的快捷键:动作名 → 按键(null 为解绑);没改过的动作用默认键位(store/keymap.ts)。 */
+  keymap?: Record<string, string | null>;
 }
 
 export type Protocol = "openai" | "anthropic" | string;

@@ -5,6 +5,7 @@ use crate::runtime::state;
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// 单次查询/取数返回的最大行数的默认值与上限。
 const DEFAULT_MAX_ROWS: u32 = 1000;
@@ -22,6 +23,8 @@ struct PrefsData {
     font_weight: u16,
     max_rows: u32,
     ai_input_height: f32,
+    /// 用户改过的快捷键:动作名(`datum::NewQuery`)→ 按键(`mod+t`),null 为解绑;没改过的不记。
+    keymap: BTreeMap<String, Option<String>>,
 }
 
 impl Default for PrefsData {
@@ -34,6 +37,7 @@ impl Default for PrefsData {
             font_weight: 400,
             max_rows: DEFAULT_MAX_ROWS,
             ai_input_height: 44.,
+            keymap: BTreeMap::new(),
         }
     }
 }

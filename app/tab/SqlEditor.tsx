@@ -7,7 +7,7 @@ import { signal, Text, untracked, View } from "nsh";
 import { Button, Editor, type EditorCompletionItem, type EditorCompletionRequest } from "nsh/base";
 import { Menu as NativeMenu } from "nsh/desktop";
 import { t } from "nsh/i18n";
-import { bindWhileFocused } from "../lib/keys";
+import { bindActionsWhileFocused } from "../lib/keys";
 import { grid, sql as sqlText } from "../lib/native";
 import { supportsSql } from "../lib/types";
 import { conns } from "../store/conns";
@@ -159,28 +159,17 @@ export function SqlEditor(props: { m: TabModel; autoFocus?: boolean }) {
 
   // 编辑器内的快捷键:压过 Editor 自带的 mod+enter(下方插入新行)/ cmd+e 等键位。
   // ⌘Y / ⌘F / ⌘S 平时由外壳全局绑定;Windows / Linux 上 Editor 占用 ctrl+y / ctrl+f 等,聚焦时一并接管。
-  const EDITOR_KEYS = ["mod+enter", "mod+shift+enter", "mod+shift+f", "mod+e", "mod+shift+a", "mod+y", "mod+f", "mod+s"];
-  const onEditorKey = (keystroke: string) => {
-    switch (keystroke) {
-      case "mod+enter":
-        return run(m);
-      case "mod+shift+enter":
-        return runAll(m);
-      case "mod+shift+f":
-        return beautify(m);
-      case "mod+e":
-        return explain(m);
-      case "mod+shift+a":
-        return sendSelectionToAi(m);
-      case "mod+y":
-        return m.historyOpen.update((v) => !v);
-      case "mod+f":
-        return toggleFilter(m);
-      case "mod+s":
-        return void commit(m);
-    }
-  };
-  bindWhileFocused(() => m.editorFocused(), EDITOR_KEYS, (k) => void onEditorKey(k));
+  // 按键跟随用户在设置里的改绑(store/keymap.ts)。
+  bindActionsWhileFocused(() => m.editorFocused(), {
+    "tab::Run": () => void run(m),
+    "tab::RunAll": () => void runAll(m),
+    "tab::Format": () => void beautify(m),
+    "tab::Explain": () => void explain(m),
+    "tab::SendToAi": () => void sendSelectionToAi(m),
+    "tab::History": () => m.historyOpen.update((v) => !v),
+    "tab::Filter": () => void toggleFilter(m),
+    "tab::Commit": () => void commit(m),
+  });
 
   const onSelection = async () => {
     const seq = ++chipSeq;

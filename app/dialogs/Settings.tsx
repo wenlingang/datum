@@ -1,7 +1,7 @@
-// 设置:AI 服务商(多服务商 + 模型)/ 知识库 / 外观(语言、主题、字体、字号、粗细、行数上限)/ 关于与更新。
+// 设置:AI 服务商(多服务商 + 模型)/ 知识库 / 外观(语言、主题、字体、字号、粗细、行数上限)/ 快捷键 / 关于与更新。
 // 对应 GPUI 版 dialogs/settings.rs。
 
-import { Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
+import { cleanup, Scroll, signal, Text, View, type JSX, type KeyEvent, type Signal, type ViewRef } from "nsh";
 import { AlertDialog, Avatar, Button } from "nsh/base";
 import { t, type TranslationKey } from "nsh/i18n";
 import { ai, chat, dialogsNative, errorText, journal } from "../lib/native";
@@ -33,6 +33,20 @@ import {
 import { ActionMenu, CheckBox, DialogFrame, Dropdown, MaskedField, SwitchField } from "./controls";
 import type { SettingsSection } from "./state";
 import { CopyButton, ErrorText } from "../ui/error";
+import {
+  ACTIONS,
+  conflictOf,
+  isOverridden,
+  keystrokeOf,
+  labelOf,
+  resetAllShortcuts,
+  resetShortcut,
+  setRecording,
+  setShortcut,
+  shortcutOf,
+  type ActionDef,
+  type ActionGroup,
+} from "../store/keymap";
 import { privacy, setDemoMode } from "../store/privacy";
 
 const SECTIONS: { id: SettingsSection; icon: IconName; key: TranslationKey }[] = [
@@ -40,6 +54,7 @@ const SECTIONS: { id: SettingsSection; icon: IconName; key: TranslationKey }[] =
   { id: "knowledge", icon: "file-text", key: "settings.section_knowledge" },
   { id: "privacy", icon: "lock", key: "settings.section_privacy" },
   { id: "appearance", icon: "type", key: "settings.section_appearance" },
+  { id: "keymap", icon: "key-round", key: "settings.section_keymap" },
   { id: "about", icon: "info", key: "settings.section_about" },
 ];
 
@@ -110,6 +125,9 @@ function SettingsView(props: { section: SettingsSection }) {
               </If>
               <If when={section() === "appearance"}>
                 <AppearanceSection />
+              </If>
+              <If when={section() === "keymap"}>
+                <KeymapSection />
               </If>
               <If when={section() === "about"}>
                 <AboutSection />
@@ -927,6 +945,159 @@ function AppearanceSection() {
           {t("settings.preview_text")}
         </Text>
       </View>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------- 快捷键
+
+const KEYMAP_GROUPS: { id: ActionGroup; key: TranslationKey }[] = [
+  { id: "app", key: "keymap.group_app" },
+  { id: "editor", key: "keymap.group_editor" },
+];
+
+/** 快捷键:按分组列出动作与当前按键,可录制新组合、单项或全部恢复默认;冲突与保留键给出提示,不保存。 */
+function KeymapSection() {
+  /** 正在录制的动作 */
+  const recordingId = signal<string | null>(null);
+  const error = signal<string | null>(null);
+
+  function start(id: string) {
+    error.set(null);
+    recordingId.set(id);
+    setRecording(true);
+  }
+  function stop() {
+    recordingId.set(null);
+    setRecording(false);
+  }
+  /** 录制框收到按键:Esc 取消;单独的修饰键继续等;其余校验后保存或提示。 */
+  function onKey(a: ActionDef, e: KeyEvent) {
+    if (e.repeat) return;
+    if (e.key === "Escape" && !e.modifiers.platform && !e.modifiers.control && !e.modifiers.alt) return stop();
+    const r = keystrokeOf(e);
+    if (!r) return;
+    stop();
+    if (!r.ok) return error.set(t(r.reason === "modifier" ? "keymap.need_modifier" : "keymap.reserved"));
+    const other = conflictOf(a.id, r.keystroke);
+    if (other) return error.set(t("keymap.conflict", { key: labelOf(r.keystroke), action: t(other.label) }));
+    setShortcut(a.id, r.keystroke);
+  }
+  // 关掉设置或切走分区时结束录制,恢复快捷键
+  cleanup(stop);
+
+  return (
+    <View class="gap-3">
+      <View class="flex-row items-center gap-3">
+        <Hint class="flex-1">{t("keymap.hint")}</Hint>
+        <Btn
+          testID="keymap-reset-all"
+          small
+          variant="outline"
+          icon="rotate-ccw"
+          label={t("keymap.reset_all")}
+          disabled={!ACTIONS.some((a) => isOverridden(a.id))}
+          onPress={() => {
+            error.set(null);
+            resetAllShortcuts();
+          }}
+        />
+      </View>
+      <If when={error()}>{(text) => <ErrorText testID="keymap-error" text={text()} />}</If>
+      <Each of={KEYMAP_GROUPS} key={(g) => g.id}>
+        {(g) => (
+          <Card title={t(g().key)} class="gap-0">
+            <View class="pt-1.5">
+              <Each of={ACTIONS.filter((a) => a.group === g().id)} key={(a) => a.id}>
+                {(a, index) => (
+                  <ShortcutRow
+                    action={a()}
+                    first={index() === 0}
+                    recording={recordingId() === a().id}
+                    onRecord={() => start(a().id)}
+                    onCancel={stop}
+                    onKey={(e) => onKey(a(), e)}
+                    onReset={() => {
+                      error.set(null);
+                      resetShortcut(a().id);
+                    }}
+                  />
+                )}
+              </Each>
+            </View>
+          </Card>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+function ShortcutRow(props: {
+  action: ActionDef;
+  first: boolean;
+  recording: boolean;
+  onRecord: () => void;
+  onCancel: () => void;
+  onKey: (e: KeyEvent) => void;
+  onReset: () => void;
+}) {
+  const id = () => props.action.id;
+  /** testID 里不放 ::(选择器用 : 分隔) */
+  const tid = () => id().replace("::", "-");
+  const current = () => shortcutOf(id());
+  return (
+    <View class="h-10 flex-row items-center gap-3" classList={{ "border-t border-border": !props.first }}>
+      <Text class={`${FS.sm} min-w-0 flex-1 text-foreground line-clamp-1`}>{t(props.action.label)}</Text>
+      <If
+        when={props.recording}
+        else={
+          <View testID={`keymap-key-${tid()}`}>
+            <Text
+              class={`${FS.sm} ${MONO}`}
+              classList={{ "text-foreground": !!current(), "text-fg-faint": !current(), "font-semibold": isOverridden(id()) }}
+            >
+              {current() ? labelOf(current()) : t("keymap.unbound")}
+            </Text>
+          </View>
+        }
+      >
+        <KeyRecorder onKey={props.onKey} onCancel={props.onCancel} />
+      </If>
+      <Btn testID={`keymap-record-${tid()}`} small variant="outline" label={t("keymap.record")} onPress={props.onRecord} />
+      {/* 占位保持各行对齐:没改过时隐藏而不移除 */}
+      <View classList={{ "opacity-0 pointer-events-none": !isOverridden(id()) }}>
+        <IconButton
+          testID={`keymap-reset-${tid()}`}
+          icon="rotate-ccw"
+          size={13}
+          tooltip={t("keymap.reset", { key: labelOf(ACTIONS.find((a) => a.id === id())?.default ?? null) })}
+          onPress={props.onReset}
+        />
+      </View>
+    </View>
+  );
+}
+
+/**
+ * 录制框:拿到键盘焦点后把按下的组合交给 onKey;失焦即取消。
+ * nsh/base 没有现成的快捷键录制控件,这里用可聚焦的 View 听原始按键(onKeyDown),
+ * captureKeys="all" 让按键不再触发平台默认行为;录制期间应用快捷键已暂停(setRecording)。
+ */
+function KeyRecorder(props: { onKey: (e: KeyEvent) => void; onCancel: () => void }) {
+  let box: ViewRef | undefined;
+  setTimeout(() => box?.focus(), 0);
+  return (
+    <View
+      ref={box}
+      testID="keymap-recorder"
+      focusable
+      captureKeys="all"
+      onPress={() => {}}
+      onKeyDown={props.onKey}
+      onBlur={props.onCancel}
+      class="h-6 justify-center rounded-(--radius) border border-primary bg-background px-2"
+    >
+      <Text class={`${FS.xs} text-primary`}>{t("keymap.recording")}</Text>
     </View>
   );
 }

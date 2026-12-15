@@ -12,8 +12,8 @@
 //   写过数据的脚本服务器不允许 KILL(UNKILLABLE):只提示可能需要 SHUTDOWN NOSAVE,不提供这个操作。
 // - 结果在 core 里按上限截断(单个字符串、每层元素、总节点、总字节、嵌套层数);这里展平成行虚拟列表显示。
 
-import { computed, effect, keymap, signal, Text, untracked, View } from "nsh";
-import { bindWhileFocused } from "../lib/keys";
+import { computed, effect, signal, Text, untracked, View } from "nsh";
+import { bindActionsWhileFocused } from "../lib/keys";
 import { Button, Editor, Popover, ResizablePanel, ResizablePanelGroup, Tree, type TreeItem } from "nsh/base";
 import { t } from "nsh/i18n";
 import { CheckBox, ConfirmFrame } from "../dialogs/controls";
@@ -22,6 +22,7 @@ import { tDyn } from "../lib/i18n";
 import type { LuaAnalysis, LuaSlotCheck, LuaValue } from "../lib/types";
 import { conns } from "../store/conns";
 import { toast } from "../store/toast";
+import { shortcutLabel } from "../store/keymap";
 import { viewFormat } from "../store/redisFormats";
 import { editorText } from "../ui/editor";
 import { ErrorText } from "../ui/error";
@@ -474,7 +475,7 @@ export function RedisLua(props: { m: LuaModel }) {
   }
 
   // 编辑器聚焦时 ⌘↵ 运行脚本(压过 Editor 自带的下方插入新行)
-  bindWhileFocused(focused, ["mod+enter"], () => void requestRun());
+  bindActionsWhileFocused(focused, { "tab::Run": () => void requestRun() });
 
   return (
     <View testID="redis-lua" class="min-h-0 flex-1 bg-background">
@@ -541,7 +542,7 @@ export function RedisLua(props: { m: LuaModel }) {
                 testID="rlua-run"
                 icon={running() ? "loader-circle" : "play"}
                 label={t("rlua.run")}
-                kbd={keymap.label("mod+enter")}
+                kbd={shortcutLabel("tab::Run")}
                 disabled={running() || !m.script().trim()}
                 onPress={() => void requestRun()}
               />

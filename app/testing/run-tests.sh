@@ -45,6 +45,11 @@ if want workspace; then
   run workspace "$D" workspace/Workspace.test.tsx
   # 演示模式与连接的「数据与隐私」:同一套夹具(customers 表有 email 列)
   run workspace-privacy "$D" workspace/privacy.test.tsx
+  # 自定义快捷键:会改 ui_prefs.json,用独立的配置目录(同样两个连接)
+  K="$ROOT/keymap"; mkdir -p "$K"
+  cp "$D/roastery.db" "$D/shop.db" "$K/"
+  printf '[%s,%s]\n' "$(conn c-roastery roastery "$K/roastery.db")" "$(conn c-shop shop "$K/shop.db")" > "$K/connections.json"
+  run workspace-keymap "$K" workspace/keymap.test.tsx
   # SQLite 改表结构:独立的库(带索引、视图与一行外键违规数据),跑完核对文件里的结果
   D="$ROOT/alter"; mkdir -p "$D"
   sqlite3 "$D/alter.db" "create table products(id integer primary key, name text not null, country text, price real); create index products_country on products(country); insert into products(name,country,price) values('Boquete','Panama',12),('Nyeri','Kenya',9); create view v_kenya as select name from products where country = 'Kenya'; create table order_items(id integer primary key, product_id int, qty int); insert into order_items values(1,1,2),(2,99,1);"

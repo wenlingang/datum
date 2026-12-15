@@ -257,6 +257,30 @@ describe("settings", () => {
     app.dispose();
   });
 
+  test("keyboard shortcuts: recording saves to ui_prefs.json, restoring the default removes it", async () => {
+    // 无头的 macOS 不模拟录制框要听的原始按键(onKeyDown),按 Linux 跑
+    const app = await open("./testing/Harness.tsx", { platform: "linux", width: 1200, height: 800 });
+    await app.press("id:dev-settings");
+    await app.press("id:settings-section-keymap");
+    await app.waitFor("id:keymap-key-datum-NewQuery >> text:Ctrl+T");
+    const saved = () => {
+      try {
+        return JSON.parse(Store.readSqlFile(`${CONFIG}/ui_prefs.json`)).keymap?.["datum::NewQuery"];
+      } catch {
+        return undefined;
+      }
+    };
+    await app.press("id:keymap-record-datum-NewQuery");
+    await app.waitFor("id:keymap-recorder");
+    await app.keyboard.press("mod+shift+n");
+    await app.waitFor("id:keymap-key-datum-NewQuery >> text:Ctrl+Shift+N");
+    await app.waitUntil(() => saved() === "mod+shift+n", { timeout: 5000 });
+    await app.press("id:keymap-reset-datum-NewQuery");
+    await app.waitFor("id:keymap-key-datum-NewQuery >> text:Ctrl+T");
+    await app.waitUntil(() => saved() === undefined, { timeout: 5000 });
+    app.dispose();
+  });
+
   test("about shows the version and the development-build state", async () => {
     const app = await start();
     await app.press("id:dev-settings-about");

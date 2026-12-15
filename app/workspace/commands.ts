@@ -7,6 +7,7 @@ import { t } from "nsh/i18n";
 import { openSettings } from "../dialogs";
 import { supportsSql } from "../lib/types";
 import { conns, loadTables } from "../store/conns";
+import { activeShortcut, syncKeymap } from "../store/keymap";
 import { privacy, toggleDemoMode } from "../store/privacy";
 import { toast } from "../store/toast";
 import { closeTab, toggleAi, toggleAiFullscreen, toggleSidebar, workspace } from "../store/workspace";
@@ -54,13 +55,16 @@ export function openErdForActive() {
 
 export { toggleAi, toggleAiFullscreen, toggleSidebar };
 
-/** 应用菜单(切换语言后随 t() 自动重建)。菜单项的 shortcut 即全局快捷键。 */
+/** 菜单项上显示的快捷键:跟随用户改绑;录制新组合期间不挂,免得菜单抢走按键。 */
+const key = (action: string) => activeShortcut(action) ?? undefined;
+
+/** 应用菜单(切换语言、改绑快捷键后自动重建)。按键由动作表派发,菜单快捷键与之相同时让位给它。 */
 function applicationMenu(): MenuItem[] {
   return [
     {
       label: "Datum",
       submenu: [
-        { label: t("menu.settings"), shortcut: "mod+,", onSelect: () => openSettings() },
+        { label: t("menu.settings"), shortcut: key("datum::OpenSettings"), onSelect: () => openSettings() },
         { type: "separator" },
         { label: t("menu.hide"), role: "hide" },
         { label: t("menu.quit"), role: "quit" },
@@ -69,8 +73,8 @@ function applicationMenu(): MenuItem[] {
     {
       label: t("menu.file"),
       submenu: [
-        { label: t("menu.new_query"), shortcut: "mod+t", onSelect: newQuery },
-        { label: t("menu.close_tab"), shortcut: "mod+w", onSelect: closeActiveTab },
+        { label: t("menu.new_query"), shortcut: key("datum::NewQuery"), onSelect: newQuery },
+        { label: t("menu.close_tab"), shortcut: key("datum::CloseTab"), onSelect: closeActiveTab },
       ],
     },
     // 编辑:输入框与编辑器的剪切 / 复制 / 粘贴等由系统角色提供(GPUI 版由控件自己处理)
@@ -89,36 +93,47 @@ function applicationMenu(): MenuItem[] {
     {
       label: t("menu.view"),
       submenu: [
-        { label: t("menu.toggle_sidebar"), shortcut: "mod+b", onSelect: toggleSidebar },
+        { label: t("menu.toggle_sidebar"), shortcut: key("datum::ToggleSidebar"), onSelect: toggleSidebar },
         { label: t("menu.toggle_ai"), onSelect: toggleAi },
-        { label: t("menu.ai_workbench"), shortcut: "mod+j", onSelect: toggleAiFullscreen },
+        { label: t("menu.ai_workbench"), shortcut: key("datum::ToggleAiWorkbench"), onSelect: toggleAiFullscreen },
         { label: t("menu.erd"), onSelect: openErdForActive },
         { type: "separator" },
         // 演示模式:强制遮罩敏感数据、隐藏连接细节(⌘⇧D)
-        { label: t("menu.demo_mode"), shortcut: "mod+shift+d", checked: privacy.demo(), onSelect: toggleDemoMode },
+        { label: t("menu.demo_mode"), shortcut: key("datum::ToggleDemoMode"), checked: privacy.demo(), onSelect: toggleDemoMode },
         { type: "separator" },
-        { label: t("menu.refresh"), shortcut: "mod+r", onSelect: refresh },
+        { label: t("menu.refresh"), shortcut: key("datum::Refresh"), onSelect: refresh },
       ],
     },
   ];
 }
 
+/** 动作 → 处理函数。键位见 store/keymap.ts 的 ACTIONS(默认与 GPUI 版 actions.rs 一致)。 */
+const HANDLERS: Record<string, () => void> = {
+  "datum::OpenSettings": () => openSettings(),
+  "datum::NewQuery": newQuery,
+  "datum::CloseTab": closeActiveTab,
+  "datum::Refresh": refresh,
+  "datum::ToggleSidebar": toggleSidebar,
+  "datum::ToggleAiWorkbench": toggleAiFullscreen,
+  "datum::ToggleDemoMode": toggleDemoMode,
+  "tab::History": () => runTabCommand("history"),
+  "tab::Explain": () => runTabCommand("explain"),
+  "tab::Filter": () => runTabCommand("filter"),
+  "tab::Commit": () => runTabCommand("commit"),
+  "tab::Format": () => runTabCommand("format"),
+};
+
 /**
- * 在工作区组件里调用一次:装应用菜单、绑定其余快捷键、macOS 上关窗口只隐藏。
- * 快捷键随组件卸载而解除。键位与 GPUI 版 actions.rs 一致;编辑器内的 ⌘↵ / ⌘⇧A 由 tab/ 自己绑定。
+ * 在工作区组件里调用一次:装应用菜单、登记快捷键动作、macOS 上关窗口只隐藏。
+ * 动作处理函数随组件卸载而解除;按键与动作的对应由 syncKeymap 按用户偏好同步。
+ * 编辑器内的 ⌘↵ / ⌘⇧A 等由 tab/ 自己在聚焦期间绑定(同样按 store/keymap.ts 的生效按键)。
  */
 export function installAppCommands() {
   effect(() => {
     Menu.setApplicationMenu(applicationMenu());
   });
-  keymap.bind({
-    "mod+y": () => runTabCommand("history"),
-    "mod+e": () => runTabCommand("explain"),
-    "mod+f": () => runTabCommand("filter"),
-    "mod+s": () => runTabCommand("commit"),
-    "mod+shift+f": () => runTabCommand("format"),
-    "mod+shift+d": toggleDemoMode,
-  });
+  effect(() => syncKeymap());
+  for (const [action, run] of Object.entries(HANDLERS)) keymap.onAction(action, () => run());
   if (!isAvailable) return;
   try {
     mainWindow = currentWindow();
