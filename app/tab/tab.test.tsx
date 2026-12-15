@@ -167,7 +167,8 @@ test("破坏性语句先审查:取消不执行,确认才执行", async () => {
   await app.press("id:run");
   await app.waitFor("text:Review Destructive Statements");
   expect(app.texts()).toContain("Danger");
-  await app.press("id:risk-cancel");
+  // 打开时焦点不在「执行」上:直接回车只会关掉对话框,不执行
+  await app.keyboard.press("enter");
   await app.waitFor("text:Review Destructive Statements", { state: "gone" });
   expect(hasText(app, "Executed successfully")).toBe(false);
   await app.press("id:run");

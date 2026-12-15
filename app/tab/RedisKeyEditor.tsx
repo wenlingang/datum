@@ -164,7 +164,7 @@ interface FormSpec {
 }
 
 /** 多行值的输入框(不受控的 Editor,见 ui/editor)。 */
-function ValueEditor(props: { value: Signal<string>; testID: string; height: number }) {
+function ValueEditor(props: { value: Signal<string>; testID: string; height: number; autoFocus?: boolean }) {
   const text = editorText(
     () => props.value(),
     (v) => props.value.set(v),
@@ -177,6 +177,7 @@ function ValueEditor(props: { value: Signal<string>; testID: string; height: num
         ref={text.ref}
         defaultValue={text.defaultValue}
         onChange={text.onChange}
+        autoFocus={props.autoFocus}
         lineNumbers={false}
         folding={false}
         softWrap
@@ -193,6 +194,8 @@ function FormBody(props: { spec: FormSpec; busy: boolean; onClose: () => void })
   const submit = async () => {
     if (await props.spec.onSubmit(collect())) props.onClose();
   };
+  // 打开即聚焦第一个字段(否则对话框会把焦点给标题栏的关闭按钮)
+  const first = props.spec.fields[0]?.id;
   return (
     <View class="gap-3">
       <Each of={props.spec.fields} key={(f) => f.id}>
@@ -204,13 +207,14 @@ function FormBody(props: { spec: FormSpec; busy: boolean; onClose: () => void })
                 <TextField
                   testID={`rkey-field:${f().id}`}
                   class="font-mono"
+                  autoFocus={f().id === first}
                   value={values[f().id]()}
                   placeholder={f().placeholder}
                   onChange={({ value }) => values[f().id].set(value)}
                 />
               }
             >
-              <ValueEditor value={values[f().id]} testID={`rkey-field:${f().id}`} height={160} />
+              <ValueEditor value={values[f().id]} testID={`rkey-field:${f().id}`} height={160} autoFocus={f().id === first} />
             </If>
           </Field>
         )}

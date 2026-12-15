@@ -119,7 +119,8 @@ test("单机:按类型编辑 key;删除元素先确认;TTL、重命名、新建"
   await app.waitFor("label:Edit z", { timeout: 5000 });
   await app.press("id:rkey-add");
   await app.waitFor("id:rkey-form", { timeout: 5000 });
-  await app.type("id:rkey-field:field", "c");
+  // 表单打开即聚焦第一个字段:直接敲键盘就输进去
+  await app.keyboard.press("c");
   await app.type("id:rkey-field:value", "3");
   await submitForm(app);
   expect(await r("HGET h c")).toBe("3");
