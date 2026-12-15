@@ -9,6 +9,11 @@
 #   tab      :一个 SQLite 连接(dev-sqlite),数据来自 roastery-seed.sql
 #   dialogs  :空配置 + test.db
 #   chat     :空配置(AI 与连接都是测试替身)
+# 覆盖率(可选,默认不收集):COVERAGE=1 时每次无头 nsh test 都加 --coverage,
+#   COVERAGE=1 app/testing/run-tests.sh tab
+# nsh test 每次运行都会覆盖 .nsh/coverage/lcov.info,所以每次运行后另存为 .nsh/coverage/runs/<名称>.info,
+# 结束时拼成 .nsh/coverage/all.info(同一源文件会出现多条记录,genhtml / lcov -a 读取时会合并)。
+# native 与 rust 不收集(--coverage 仅限无头运行、只统计 TS/TSX)。
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 APP=$(dirname "$HERE")
@@ -19,6 +24,9 @@ ONLY=${1:-all}
 # core = 核心流程:不跑外壳界面(workspace)与 AI 面板(chat)
 want() { [ "$ONLY" = all ] || [ "$ONLY" = "$1" ] || { [ "$ONLY" = core ] && case $1 in rust|tab|erd|dialogs) true;; *) false;; esac; }; }
 FAILED=0
+COV=${COVERAGE:-}
+[ -n "$COV" ] && [ "$COV" != 0 ] || COV=
+if [ -n "$COV" ]; then rm -rf .nsh/coverage/runs .nsh/coverage/all.info; mkdir -p .nsh/coverage/runs; fi
 
 # ER 图测试库:customers ← orders ← order_items(物理外键),order_items.product_id 按命名推断,products 15 列
 ERD_SCHEMA="create table customers(id integer primary key, name text); create table orders(id integer primary key, customer_id int references customers(id), total real); create table order_items(id integer primary key, order_id int references orders(id), product_id int, qty int); create table products(id integer primary key, c2 text, c3 text, c4 text, c5 text, c6 text, c7 text, c8 text, c9 text, c10 text, c11 text, c12 text, c13 text, c14 text, c15_last text); create table notes(id integer primary key, body text);"
@@ -29,7 +37,10 @@ conn() { # id name file
 
 run() { # 名称 配置目录 测试文件
   echo "==> $1"
-  DATUM_CONFIG_DIR="$2" nsh test "$3" || FAILED=1
+  if [ -z "$COV" ]; then DATUM_CONFIG_DIR="$2" nsh test "$3" || FAILED=1; return; fi
+  rm -f .nsh/coverage/lcov.info
+  DATUM_CONFIG_DIR="$2" nsh test --coverage "$3" || FAILED=1
+  [ ! -f .nsh/coverage/lcov.info ] || cp .nsh/coverage/lcov.info ".nsh/coverage/runs/$1.info"
 }
 
 if want rust; then
@@ -284,6 +295,15 @@ fi
 if want chat; then
   D="$ROOT/chat"; mkdir -p "$D"
   run chat "$D" chat/chat.test.tsx
+fi
+
+if [ -n "$COV" ]; then
+  if ls .nsh/coverage/runs/*.info >/dev/null 2>&1; then
+    cat .nsh/coverage/runs/*.info > .nsh/coverage/all.info
+    echo "==> coverage: $APP/.nsh/coverage/all.info(各次运行在 .nsh/coverage/runs/)"
+  else
+    echo "==> coverage: 没有生成报告"
+  fi
 fi
 
 exit $FAILED

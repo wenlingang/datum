@@ -127,7 +127,7 @@ test("结构对比:roastery 对比 shop,列出差异并生成迁移脚本", asyn
 
 // 放在最后:它会留下会话文件,之后打开的应用都会恢复这些标签
 test("重启后恢复上次打开的标签与内容(不自动执行)", async () => {
-  const first = await open("../App.tsx", desktop);
+  const first = await open("../App.tsx", { ...desktop, clock: {} });
   await first.press("id:rail-c-roastery");
   await first.waitFor("label:products");
   await first.press("label:products");
@@ -135,8 +135,9 @@ test("重启后恢复上次打开的标签与内容(不自动执行)", async () 
   await first.keyboard.press("mod+t");
   await first.waitFor("id:sql-editor");
   await first.type("id:sql-editor", "SELECT 42 AS answer");
-  // 等防抖写盘
-  await first.wait(1500);
+  // 停住时钟,只推进防抖时长(800ms)让会话写盘
+  first.clock!.pause();
+  await first.clock!.runFor(800);
   first.dispose();
 
   const second = await open("../App.tsx", desktop);

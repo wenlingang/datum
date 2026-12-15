@@ -249,7 +249,7 @@ test("AI 卡片上执行的写操作可撤销,撤销结果告知 AI", async () =
 });
 
 test("新对话保留历史:可从历史菜单切回;对话跨重启保留", async () => {
-  const first = await open("./testing/persist.tsx", SIZE);
+  const first = await open("./testing/persist.tsx", { ...SIZE, clock: {} });
   await first.waitFor("text:Ask about this database");
   await first.type("id:ai-input", "第一段对话的问题");
   await first.press("id:ai-send");
@@ -266,8 +266,9 @@ test("新对话保留历史:可从历史菜单切回;对话跨重启保留", asy
   await first.press("label:/^第一段对话的问题/");
   await first.waitFor("text:第一段对话的问题");
   expect(first.texts()).not.toContain("第二段对话的问题");
-  // 等防抖写盘后「重启」
-  await first.wait(1600);
+  // 停住时钟,只推进防抖时长(1 秒)让对话写盘,再「重启」
+  first.clock!.pause();
+  await first.clock!.runFor(1000);
   first.dispose();
 
   const second = await open("./testing/persist.tsx", SIZE);
