@@ -198,7 +198,7 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
           />
         </View>
         <Text testID="import-summary" class={`${FS.xs} text-fg-faint`}>
-          {(fileName() ? t("import.loaded", { file: fileName() }) : "") +
+          {(fileName() ? t("import.loaded", { file: fileName()! }) : "") +
             (count() > 0 ? t("import.statements_n", { count: count() }) : t("import.no_statements"))}
         </Text>
       </View>

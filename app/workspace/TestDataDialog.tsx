@@ -8,6 +8,7 @@ import { DataTable, Progress, type DataTableColumn } from "nsh/base";
 import { t } from "nsh/i18n";
 import { DialogFrame, Dropdown } from "../dialogs/controls";
 import { errorText, testData } from "../lib/native";
+import { tDyn } from "../lib/i18n";
 import type {
   RiskFinding,
   TdAnalysis,
@@ -364,7 +365,7 @@ function TestDataForm(props: { connId: string; table: string }) {
     return p && p.total > 0 ? Math.min(100, Math.round((p.rows / p.total) * 100)) : 0;
   };
   const kindItems = () =>
-    (analysis()?.kinds ?? []).map((k) => ({ value: k, title: t(`testdata.kind.${k}`) }));
+    (analysis()?.kinds ?? []).map((k) => ({ value: k, title: tDyn(`testdata.kind.${k}`) }));
 
   return (
     <DialogFrame
@@ -705,7 +706,7 @@ function ColumnRow(props: {
         style={{ width: 200 }}
         items={props.kinds}
         value={g().kind}
-        label={t(`testdata.kind.${g().kind}`)}
+        label={tDyn(`testdata.kind.${g().kind}`)}
         accessibilityLabel={t("testdata.generator_label", { column: props.plan.name })}
         disabled={props.disabled || !!m()?.auto}
         onChange={props.onKind}
@@ -714,7 +715,7 @@ function ColumnRow(props: {
         <Each of={NUM_PARAMS[g().kind] ?? []}>
           {(key) => (
             <View class="flex-row items-center gap-1">
-              <Text class={`${FS.xs} text-muted-foreground`}>{t(`testdata.param.${PARAM_LABEL[key()]}`)}</Text>
+              <Text class={`${FS.xs} text-muted-foreground`}>{tDyn(`testdata.param.${PARAM_LABEL[key()]}`)}</Text>
               <TextField
                 testID={`testdata-param-${props.index}-${String(key())}`}
                 class="h-7 w-[92px]"
@@ -730,7 +731,7 @@ function ColumnRow(props: {
         <Each of={TEXT_PARAMS[g().kind] ?? []}>
           {(key) => (
             <View class="min-w-0 flex-1 flex-row items-center gap-1">
-              <Text class={`${FS.xs} text-muted-foreground`}>{t(`testdata.param.${PARAM_LABEL[key()]}`)}</Text>
+              <Text class={`${FS.xs} text-muted-foreground`}>{tDyn(`testdata.param.${PARAM_LABEL[key()]}`)}</Text>
               <TextField
                 testID={`testdata-param-${props.index}-${String(key())}`}
                 class="h-7 min-w-0 flex-1"

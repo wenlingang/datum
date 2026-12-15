@@ -4,6 +4,7 @@
 import { Clipboard, Scroll, Text, View } from "nsh";
 import { Button, Editor } from "nsh/base";
 import { t } from "nsh/i18n";
+import { tDyn } from "../lib/i18n";
 import type { AlterAlgorithm, AlterAssessment, AlterOpVerdict, AlterRisk } from "../lib/types";
 import { toast } from "../store/toast";
 import { Icon } from "../ui/kit";
@@ -135,15 +136,15 @@ function sizeLine(a: AlterAssessment): string {
 
 function durationLine(a: AlterAssessment): string | null {
   if (!a.duration || !a.algorithm) return null;
-  return t(`risk.alter_duration.${a.duration}`, { algorithm: ALGORITHM[a.algorithm] });
+  return tDyn(`risk.alter_duration.${a.duration}`, { algorithm: ALGORITHM[a.algorithm] });
 }
 
 /** 一个子操作:算法标签 + 子句 + 依据。 */
 function OpRow(props: { op: AlterOpVerdict }) {
   const o = () => props.op;
   const detail = () => {
-    const what = t(`risk.alter_op.${o().op}`) + (o().target ? ` ${o().target}` : "");
-    return o().note ? `${what} — ${t(`risk.alter_note.${o().note}`)}` : what;
+    const what = tDyn(`risk.alter_op.${o().op}`) + (o().target ? ` ${o().target}` : "");
+    return o().note ? `${what} — ${tDyn(`risk.alter_note.${o().note}`)}` : what;
   };
   return (
     <View class="flex-row items-start gap-2">
@@ -227,14 +228,14 @@ function Alter(props: { s: AlterState | undefined }) {
               <Text class={`${FS.xs} text-muted-foreground`}>{sizeLine(a())}</Text>
               <If when={durationLine(a())}>{(d) => <Text class={`${FS.xs} text-muted-foreground`}>{d()}</Text>}</If>
               <Each of={a().notes}>
-                {(n) => <Text class={`${FS.xs} text-muted-foreground`}>{t(`risk.alter_note.${n()}`)}</Text>}
+                {(n) => <Text class={`${FS.xs} text-muted-foreground`}>{tDyn(`risk.alter_note.${n()}`)}</Text>}
               </Each>
             </View>
             <View class="gap-1.5">
               <Each of={a().ops}>{(o) => <OpRow op={o()} />}</Each>
             </View>
             <If when={a().fails}>
-              {(f) => <Text class={`${FS.xs} text-muted-foreground`}>{t(`risk.alter_fails.${f()}`)}</Text>}
+              {(f) => <Text class={`${FS.xs} text-muted-foreground`}>{tDyn(`risk.alter_fails.${f()}`)}</Text>}
             </If>
             <If when={a().suggestOsc}>
               <View class="flex-row items-start gap-1.5">

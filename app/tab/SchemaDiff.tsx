@@ -14,6 +14,8 @@ import { Btn, DbIcon, EnvBadge, Hint, Icon, Loading, SectionLabel } from "../ui/
 import { FS, MONO } from "../ui/text";
 import { openQueryOn } from "./index";
 
+const kindLabel = (k: TableDiff["kind"]) => (k === "table" ? "" : t(`sdiff.kind_${k}`));
+
 const STATUS_CLASS: Record<TableDiff["status"], string> = {
   added: "text-success border-success",
   removed: "text-negative border-negative",
@@ -149,7 +151,7 @@ export function SchemaDiff(props: { connId: string }) {
                     <View class="flex-row items-center gap-2">
                       <If when={x().kind !== "table"}>
                         <Text class={`${FS["2xs"]} rounded-full bg-secondary px-1.5 font-bold text-muted-foreground`}>
-                          {t(`sdiff.kind_${x().kind}`)}
+                          {kindLabel(x().kind)}
                         </Text>
                       </If>
                       <Text class={`${FS.sm} ${MONO} flex-1 font-bold text-foreground line-clamp-1`}>{x().name}</Text>

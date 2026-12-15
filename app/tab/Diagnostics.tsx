@@ -6,6 +6,7 @@ import { cleanup, Clipboard, effect, Scroll, signal, Text, untracked, View } fro
 import { t } from "nsh/i18n";
 import { askAiReviewSql } from "../chat/index";
 import { db, errorText, sql as sqlNative } from "../lib/native";
+import { tDyn } from "../lib/i18n";
 import type { DbKind, DiagAction, DiagResult, DiagSection } from "../lib/types";
 import { conns, loadTables } from "../store/conns";
 import { toast } from "../store/toast";
@@ -43,14 +44,14 @@ function isNumeric(col: string): boolean {
 /** 列标题:有译文用译文,没有就显示原键。 */
 function colLabel(col: string): string {
   const key = `diag.col.${col}`;
-  const s = t(key);
+  const s = tDyn(key);
   return s === key || s.endsWith(key) ? col : s;
 }
 
 /** 单元格显示值:字节换算、百分号、毫秒。 */
 export function cellText(col: string, v: string | null): string {
   if (v === null || v === "") return "—";
-  if (CODED.has(col)) return t(`diag.${col}.${v}`);
+  if (CODED.has(col)) return tDyn(`diag.${col}.${v}`);
   const n = Number(v);
   if (col.endsWith("_bytes") && Number.isFinite(n)) return formatBytes(n);
   if (col.endsWith("_pct")) return `${v}%`;
@@ -152,7 +153,7 @@ function SqlMenu(props: {
         </If>
         <MItem
           label={t("diag.ask_ai")}
-          onSelect={() => askAiReviewSql(props.sql ?? "", t(`diag.section.${props.section}`))}
+          onSelect={() => askAiReviewSql(props.sql ?? "", tDyn(`diag.section.${props.section}`))}
         />
       </If>
       <If when={props.index}>
@@ -286,7 +287,7 @@ function ConfirmDialog(props: { pending: Pending | null; busy: boolean; prod: bo
       onConfirm={props.onConfirm}
     >
       <Text class={`${FS.sm} text-popover-foreground`}>
-        {p() ? t(`diag.confirm.${p()!.action}.body`, { target: target() }) : ""}
+        {p() ? tDyn(`diag.confirm.${p()!.action}.body`, { target: target() }) : ""}
       </Text>
       <If when={p()?.context}>
         {(ctx) => (
@@ -438,7 +439,7 @@ export function Diagnostics(props: { connId: string }) {
                       "text-muted-foreground": active() !== s().key,
                     }}
                   >
-                    {t(`diag.section.${s().key}`)}
+                    {tDyn(`diag.section.${s().key}`)}
                   </Text>
                 </View>
               )}
@@ -452,7 +453,7 @@ export function Diagnostics(props: { connId: string }) {
           {(s) => (
             <View class="gap-3">
               <View class="flex-row items-center gap-2">
-                <Hint class={`${FS.xs} flex-1`}>{t(`diag.hint.${kind}.${s().key}`)}</Hint>
+                <Hint class={`${FS.xs} flex-1`}>{tDyn(`diag.hint.${kind}.${s().key}`)}</Hint>
                 <If when={results()[s().key]?.script}>
                   {(script) => (
                     <Btn
@@ -460,7 +461,7 @@ export function Diagnostics(props: { connId: string }) {
                       small
                       variant="outline"
                       icon="code-xml"
-                      label={t(`diag.script.${s().key}`)}
+                      label={tDyn(`diag.script.${s().key}`)}
                       onPress={() => openQueryOn(id, script().trimEnd())}
                     />
                   )}
@@ -512,7 +513,7 @@ export function Diagnostics(props: { connId: string }) {
                         <View testID="diag-unavailable" class="gap-1 rounded-(--radius) border border-border bg-panel px-3 py-2">
                           <View class="flex-row items-start gap-1.5">
                             <Icon name="triangle-alert" size={13} color="warning" class="mt-0.5" />
-                            <Text class={`${FS.sm} flex-1 text-foreground`}>{t(`diag.unavailable.${u().reason}`)}</Text>
+                            <Text class={`${FS.sm} flex-1 text-foreground`}>{tDyn(`diag.unavailable.${u().reason}`)}</Text>
                           </View>
                           <If when={u().detail}>
                             {(d) => <ErrorText mono size="xs" tone="text-muted-foreground" text={d()} />}

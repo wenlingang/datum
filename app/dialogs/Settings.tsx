@@ -3,7 +3,7 @@
 
 import { Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
 import { AlertDialog, Avatar, Button } from "nsh/base";
-import { t } from "nsh/i18n";
+import { t, type TranslationKey } from "nsh/i18n";
 import { ai, chat, dialogsNative, errorText, journal } from "../lib/native";
 import type { LanguagePreference, ProviderConfig, ThemePreference } from "../lib/types";
 import {
@@ -35,13 +35,18 @@ import type { SettingsSection } from "./state";
 import { CopyButton, ErrorText } from "../ui/error";
 import { privacy, setDemoMode } from "../store/privacy";
 
-const SECTIONS: { id: SettingsSection; icon: IconName; key: string }[] = [
+const SECTIONS: { id: SettingsSection; icon: IconName; key: TranslationKey }[] = [
   { id: "ai", icon: "sparkles", key: "settings.section_ai" },
   { id: "knowledge", icon: "file-text", key: "settings.section_knowledge" },
   { id: "privacy", icon: "lock", key: "settings.section_privacy" },
   { id: "appearance", icon: "type", key: "settings.section_appearance" },
   { id: "about", icon: "info", key: "settings.section_about" },
 ];
+
+const sectionTitle = (id: SettingsSection) => {
+  const key = SECTIONS.find((s) => s.id === id)?.key;
+  return key ? t(key) : "";
+};
 
 /** 表单标签列宽度 */
 const LABEL_W = 76;
@@ -95,7 +100,7 @@ function SettingsView(props: { section: SettingsSection }) {
         when={section() === "ai"}
         else={
           <View class="min-w-0 flex-1 gap-3 pl-6">
-            <SectionLabel>{t(SECTIONS.find((s) => s.id === section())?.key ?? "")}</SectionLabel>
+            <SectionLabel>{sectionTitle(section())}</SectionLabel>
             <Scroll class="flex-1" contentClass="pb-2">
               <If when={section() === "knowledge"}>
                 <KnowledgeSection ctx={ctx} />
@@ -759,7 +764,7 @@ function JournalCard(props: { ctx: Ctx }) {
 // ---------------------------------------------------------------- 外观
 
 const LANGUAGES: LanguagePreference[] = ["system", "zhCn", "zhTw", "en"];
-const THEMES: { id: ThemePreference; icon: IconName; key: string }[] = [
+const THEMES: { id: ThemePreference; icon: IconName; key: TranslationKey }[] = [
   { id: "light", icon: "sun", key: "prefs.theme_light" },
   { id: "dark", icon: "moon", key: "prefs.theme_dark" },
   { id: "system", icon: "monitor", key: "prefs.theme_system" },
@@ -798,14 +803,14 @@ export function fontFamilyLabel(family: string): string | null {
   }
 }
 
-const SIZE_KEYS: Record<number, string> = {
+const SIZE_KEYS: Record<number, TranslationKey> = {
   12: "prefs.size_small",
   13: "prefs.size_standard",
   14: "prefs.size_medium",
   15: "prefs.size_large",
   16: "prefs.size_xlarge",
 };
-const WEIGHT_KEYS: Record<number, string> = {
+const WEIGHT_KEYS: Record<number, TranslationKey> = {
   400: "prefs.weight_regular",
   500: "prefs.weight_medium",
   600: "prefs.weight_semibold",
@@ -962,7 +967,7 @@ function AboutSection() {
           <If when={(() => { const x = s(); return x.kind === "downloading" ? { pct: x.pct } : null; })()}>
             {(d) => (
               <Hint>
-                {d().pct == null ? t("settings.downloading") : t("settings.downloading_pct", { pct: d().pct })}
+                {d().pct == null ? t("settings.downloading") : t("settings.downloading_pct", { pct: d().pct! })}
               </Hint>
             )}
           </If>

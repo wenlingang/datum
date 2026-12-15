@@ -18,6 +18,7 @@ import { Button, Editor, Popover, ResizablePanel, ResizablePanelGroup, Tree, typ
 import { t } from "nsh/i18n";
 import { CheckBox, ConfirmFrame } from "../dialogs/controls";
 import { db, errorText, sql as sqlText } from "../lib/native";
+import { tDyn } from "../lib/i18n";
 import type { LuaAnalysis, LuaSlotCheck, LuaValue } from "../lib/types";
 import { conns } from "../store/conns";
 import { toast } from "../store/toast";
@@ -167,7 +168,7 @@ function ErrorResult(props: { text: string; hint: string | null }) {
           <View class="flex-row items-start gap-2 rounded-(--radius) border border-warning bg-panel px-3 py-2">
             <Icon name="triangle-alert" size={14} color="warning" />
             <Text testID="rlua-error-hint" class={`${FS.sm} min-w-0 flex-1 text-foreground`}>
-              {t(`rlua.hint.${h()}`)}
+              {tDyn(`rlua.hint.${h()}`)}
             </Text>
           </View>
         )}

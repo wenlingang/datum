@@ -4,7 +4,7 @@
 
 import { cleanup, computed, effect, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
-import { t } from "nsh/i18n";
+import { t, type TranslationKey } from "nsh/i18n";
 import { type DbKind, FILTER_OPS, type FilterOp, type JsonPath } from "../lib/types";
 import { Btn, Icon, IconButton, TextField } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
@@ -24,7 +24,7 @@ import {
 import { Dropdown } from "../dialogs/controls";
 import { ErrorText } from "../ui/error";
 
-const OP_KEY: Record<FilterOp, string> = {
+const OP_KEY: Record<FilterOp, TranslationKey> = {
   contains: "filter.op.contains",
   eq: "filter.op.eq",
   ne: "filter.op.ne",

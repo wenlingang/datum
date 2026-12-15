@@ -1127,7 +1127,10 @@ export function NewKeyDialog(props: { connId: string; open: boolean; onClose: ()
       value.set("");
     });
   });
-  const hint = () => (type() === "string" ? "" : t(`rkey.items_hint_${type()}`));
+  const hint = () => {
+    const k = type();
+    return k === "string" ? "" : t(`rkey.items_hint_${k}`);
+  };
   const submit = async () => {
     const key = name();
     const ttlText = ttl().trim();

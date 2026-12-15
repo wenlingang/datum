@@ -86,6 +86,10 @@ export function JournalView(props: { connId: string }) {
   const id = props.connId;
   const conn = () => conns.get(id);
   const source = signal<JournalSource | "">("");
+  const sourceLabel = () => {
+    const s = source();
+    return s ? t(`journal.source.${s}`) : t("journal.source_all");
+  };
   const status = signal<Status>("all");
   const text = signal("");
   const range = signal<Range>("all");
@@ -273,7 +277,7 @@ export function JournalView(props: { connId: string }) {
             small
             items={sourceItems()}
             value={source()}
-            label={source() ? t(`journal.source.${source()}`) : t("journal.source_all")}
+            label={sourceLabel()}
             onChange={(v) => source.set(v as JournalSource | "")}
             style={{ width: 150 }}
           />
@@ -465,7 +469,7 @@ function DetailPane(props: { d: JournalDetail; connId: string; onUndo: () => voi
           <Btn small variant="ghost" label={t("journal.show_original")} onPress={() => props.onSelect(e().undoes[0])} />
         </View>
       </If>
-      <If when={!canUndo() && e().ok && !d().undoneBy && e().undoReason}>
+      <If when={!canUndo() && e().ok && !d().undoneBy ? e().undoReason : null}>
         {(r) => <Hint>{t("undo.unavailable", { reason: r() })}</Hint>}
       </If>
       <If when={e().error}>

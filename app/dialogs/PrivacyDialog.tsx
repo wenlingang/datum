@@ -2,7 +2,7 @@
 // (强制遮罩 / 永不遮罩)。规则与落盘都在原生侧,这里改完即生效(网格随版本号重算)。
 
 import { Scroll, Text, View } from "nsh";
-import { t } from "nsh/i18n";
+import { t, type TranslationKey } from "nsh/i18n";
 import { errorText, mask } from "../lib/native";
 import type { DetectedColumn, MaskKind, MaskOverride } from "../lib/types";
 import { conns } from "../store/conns";
@@ -13,7 +13,7 @@ import { DialogFrame, Segmented, SwitchField } from "./controls";
 
 type Choice = "auto" | MaskOverride;
 
-const KIND_KEY: Record<MaskKind, string> = {
+const KIND_KEY: Record<MaskKind, TranslationKey> = {
   secret: "mask.kind_secret",
   email: "mask.kind_email",
   phone: "mask.kind_phone",
