@@ -9,7 +9,7 @@
 // 调这里的动作函数。异步执行用递增的 token 丢弃过期结果(相当于 GPUI 版替换 `_task`)。
 
 import { batch, signal, type Signal } from "nsh";
-import type { EditorRef, EditorSelection } from "nsh/base";
+import type { DataTableSelection, EditorRef, EditorSelection } from "nsh/base";
 import { t } from "nsh/i18n";
 import { askAiExplainPlan, askAiFixError, planText, sendToAi } from "../chat/index";
 import { ai, db, errorText, grid, redisKey, sql as sqlText } from "../lib/native";
@@ -164,8 +164,8 @@ export interface TabModel {
   /** 暂存删除的行(主键值) */
   readonly deletes: Signal<string[]>;
   readonly err: Signal<string | null>;
-  /** 视图中选中的行 */
-  readonly selectedRow: Signal<number | null>;
+  /** 结果网格的选择:一行(`{ row }`)或单元格区域(`{ row, column, range }`),行为视图下标 */
+  readonly gridSelection: Signal<DataTableSelection | null>;
   /** 行详情弹窗正在看的行(视图下标);null = 关闭 */
   readonly rowDetail: Signal<number | null>;
   /** 当前结果来自查询(SELECT)还是非查询语句(DDL/DML) */
@@ -284,7 +284,7 @@ export function createModel(kind: "table" | "query", connId: string, dbKind: DbK
     dirty: signal<Record<string, CellEdit>>({}),
     deletes: signal<string[]>([]),
     err: signal<string | null>(null),
-    selectedRow: signal<number | null>(null),
+    gridSelection: signal<DataTableSelection | null>(null),
     rowDetail: signal<number | null>(null),
     resultIsQuery: signal(true),
     sort: signal<SortState | null>(null),
@@ -460,7 +460,7 @@ export function sqlToRun(m: TabModel): string {
 function setResult(m: TabModel, r: QueryResult) {
   batch(() => {
     m.result.set(r);
-    m.selectedRow.set(null);
+    m.gridSelection.set(null);
   });
 }
 
@@ -549,7 +549,7 @@ async function spawnQuery(
       m.running.set(false);
       m.err.set(errorText(e));
       m.result.set(null);
-      m.selectedRow.set(null);
+      m.gridSelection.set(null);
     });
   }
 }
@@ -800,7 +800,7 @@ export function selectResult(m: TabModel, i: number) {
     m.result.set(item.result);
     // 「让 AI 修复」针对的是这一条
     m.lastRun.set({ sql: item.sql, explain: false });
-    m.selectedRow.set(null);
+    m.gridSelection.set(null);
   });
 }
 
@@ -1016,7 +1016,7 @@ export function reloadAfterSchemaChange(m: TabModel) {
     m.page.set(0);
     m.dirty.set({});
     m.deletes.set([]);
-    m.selectedRow.set(null);
+    m.gridSelection.set(null);
   });
   resetFilter(m);
   refresh(m);
@@ -1165,7 +1165,7 @@ export function openCell(m: TabModel, viewIx: number, colIx: number) {
 /** 右键「查看详情」:选中该行并打开行详情弹窗。 */
 export function openRowDetail(m: TabModel, viewIx: number) {
   batch(() => {
-    m.selectedRow.set(viewIx);
+    m.gridSelection.set({ row: viewIx });
     m.rowDetail.set(viewIx);
   });
 }
@@ -1175,7 +1175,7 @@ export function closeRowDetail(m: TabModel) {
 }
 
 export function clearSelection(m: TabModel) {
-  m.selectedRow.set(null);
+  m.gridSelection.set(null);
 }
 
 /** 导出用的表名:真实表名优先,查询 tab 从 SQL 文本里猜。 */
@@ -1211,7 +1211,7 @@ export function toggleFilter(m: TabModel) {
       m.filterOpen.set(true);
       if (m.drafts().length === 0) m.drafts.set([newDraft(m, result.columns[0] ?? "")]);
     }
-    m.selectedRow.set(null);
+    m.gridSelection.set(null);
   });
 }
 
@@ -1238,7 +1238,7 @@ export function filterApply(m: TabModel) {
   batch(() => {
     m.applied.set(m.drafts());
     m.appliedConj.set(m.conj());
-    m.selectedRow.set(null);
+    m.gridSelection.set(null);
   });
   // 表浏览:条件拼进 SQL,从第一页重查整张表
   if (filterOnServer(m)) gotoPage(m, 0);
@@ -1249,7 +1249,7 @@ export function filterClear(m: TabModel) {
   const had = m.applied().some(isActive);
   batch(() => {
     resetFilter(m);
-    m.selectedRow.set(null);
+    m.gridSelection.set(null);
   });
   if (had && filterOnServer(m)) gotoPage(m, 0);
 }

@@ -84,6 +84,48 @@ export function displayRow(m: TabModel, viewIx: number): (string | null)[] {
   return Array.from({ length: n }, (_, c) => displayValue(m, viewIx, c));
 }
 
+const displayCache = new WeakMap<
+  QueryResult,
+  { view: number[]; plan: (MaskKind | null)[]; revealed: unknown; out: (string | null)[][] }
+>();
+
+/**
+ * 视图中全部行的展示值(交给结果网格当 `data`):表格自带的复制快捷键、适配列宽都读这份,
+ * 所以遮罩列在这里就换成遮罩后的值,原值不进表格。只把遮罩列整批送去原生侧遮罩,点过显示原值的格子再换回原值。
+ */
+export function displayRows(m: TabModel): (string | null)[][] {
+  const result = m.result();
+  if (!result) return [];
+  const view = viewIndices(m);
+  const plan = maskPlan(m);
+  const revealed = privacy.demo() ? null : m.revealed();
+  const hit = displayCache.get(result);
+  if (hit && hit.view === view && hit.plan === plan && hit.revealed === revealed) return hit.out;
+  const raw = view.map((i) => result.rows[i] ?? []);
+  const cols = plan.flatMap((k, c) => (k === null ? [] : [c]));
+  let out = raw;
+  if (cols.length > 0) {
+    let masked: (string | null)[][];
+    try {
+      masked = mask.maskRows(
+        cols.map((c) => plan[c]),
+        raw.map((row) => cols.map((c) => row[c] ?? null)),
+      );
+    } catch {
+      masked = raw.map((row) => cols.map((c) => (row[c] == null ? null : "••••••")));
+    }
+    out = raw.map((row, vi) => {
+      const copy = row.slice();
+      cols.forEach((c, k) => {
+        if (copy[c] != null && !isRevealed(m, vi, c)) copy[c] = masked[vi]?.[k] ?? "••••••";
+      });
+      return copy;
+    });
+  }
+  displayCache.set(result, { view, plan, revealed, out });
+  return out;
+}
+
 /** 导出用:敏感列一律遮罩(不看单个格子是否显示过原值)。 */
 export function maskedRows(m: TabModel, rows: (string | null)[][]): (string | null)[][] {
   const plan = maskPlan(m);

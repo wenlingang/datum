@@ -20,11 +20,21 @@ import {
   openRowDetail,
   pkIndex,
   toggleDelete,
-  viewIndices,
   viewRow,
   type TabModel,
 } from "./model";
-import { columnMask, copyInsertDisplayed, copyRowDisplayed, copyValueDisplayed, displayValue, isMaskedCell, openCellView, revealCell, toggleColumnMask } from "./mask";
+import {
+  columnMask,
+  copyInsertDisplayed,
+  copyRowDisplayed,
+  copyValueDisplayed,
+  displayRows,
+  displayValue,
+  isMaskedCell,
+  openCellView,
+  revealCell,
+  toggleColumnMask,
+} from "./mask";
 import { privacy } from "../store/privacy";
 
 /**
@@ -278,7 +288,8 @@ export function ResultGrid(props: { m: TabModel }) {
     const result = m.result();
     if (!result) return [];
     const prefix = columnKeyPrefix(result);
-    return viewIndices(m).map((i) => Object.fromEntries((result.rows[i] ?? []).map((v, ci) => [`${prefix}${ci}`, v])));
+    // 给表格的是展示值(遮罩列已遮罩):拖选区域后按复制快捷键,表格从这份 data 拼制表符分隔的文本
+    return displayRows(m).map((row) => Object.fromEntries(row.map((v, ci) => [`${prefix}${ci}`, v])));
   };
   return (
     <View class="relative min-h-0 flex-1" onLayout={(e) => onLayout(e.bounds.size.width)}>
@@ -293,11 +304,16 @@ export function ResultGrid(props: { m: TabModel }) {
         stripe
         rowSelectable
         columnSelectable={false}
-        cellSelectable={false}
+        cellSelectable
+        cellRangeSelectable
+        rowHeader={false}
         movableColumns={false}
-        selection={m.selectedRow() === null ? null : { row: m.selectedRow() }}
-        onSelectionChange={({ selection }) => m.selectedRow.set(selection?.row ?? null)}
+        selection={m.gridSelection()}
+        onSelectionChange={({ selection }) => m.gridSelection.set(selection)}
         onDoublePress={({ target }) => {
+          // 点一格后很快 Shift 点另一格扩选也算连按两次:选区不止一格时不打开格子弹窗
+          const r = m.gridSelection()?.range;
+          if (r && (r.start.row !== r.end.row || r.start.column !== r.end.column)) return;
           if (target.row != null && target.column != null) openCellView(m, target.row, target.column);
         }}
         onContextMenu={(e) => {
@@ -320,6 +336,10 @@ export function ResultGrid(props: { m: TabModel }) {
           rowSelected: "bg-list-active",
           rowActive: "bg-list-hover",
           cell: "px-0",
+          cellSelected: "bg-list-active",
+          cellActive: "bg-list-hover",
+          selectionFill: "bg-primary/10",
+          selectionOutline: "border border-primary",
           empty: "items-center justify-center",
         }}
       />

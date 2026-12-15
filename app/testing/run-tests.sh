@@ -99,6 +99,7 @@ if want tab; then
   printf '[%s]\n' "$(conn dev-sqlite roastery "$D/roastery.db")" > "$D/connections.json"
   printf '%s' '{"connections":{"dev-sqlite":{"enabled":true}}}' > "$D/mask_settings.json"
   run tab-mask "$D" tab/mask.test.tsx
+  run tab-grid-copy "$D" tab/grid-copy.test.tsx
   D="$ROOT/tab-advisor"; mkdir -p "$D"
   sqlite3 "$D/roastery.db" < "$HERE/roastery-seed.sql"
   printf '[%s]\n' "$(conn dev-sqlite roastery "$D/roastery.db")" > "$D/connections.json"
