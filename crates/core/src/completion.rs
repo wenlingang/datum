@@ -3,6 +3,8 @@
 
 use crate::json::PathSeg;
 use crate::schema::{ColumnsByTable, ForeignKey};
+use crate::sql::build;
+use crate::sql::Dialect;
 use crate::sql::stmt::{current_statement, split_statements};
 use regex::Regex;
 use rust_i18n::t;
@@ -14,7 +16,10 @@ pub enum ItemKind {
     Keyword,
     Table,
     Column,
+    /// 现成的整段文本(子句模板、JOIN 条件),原样插入
     Snippet,
+    /// LSP 代码片段(`${1:默认}`、`${1|a,b|}`、`$0`),编辑器展开占位符、Tab 在其间跳
+    Template,
     Command,
     Key,
 }
@@ -271,8 +276,6 @@ static TABLE_REF: LazyLock<Regex> = LazyLock::new(|| {
 });
 static AFTER_KEYWORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^a-zA-Z])([a-zA-Z]+)\s+$").unwrap());
-static AFTER_TABLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[^a-zA-Z])([a-zA-Z]+)\s+\w+\s+$").unwrap());
 
 const NOT_ALIAS: &[&str] = &[
     "where",
@@ -401,7 +404,21 @@ pub fn sql_completions(
 }
 
 /// SQL 补全(带外键):`fks` 为物理外键 + 推断外键,用于 JOIN 的 `ON` 条件与关联表排序。
+/// 不区分方言:与方言有关的代码片段(建表、UPSERT)不出,见 [`sql_completions_in`]。
 pub fn sql_completions_with(
+    text: &str,
+    offset: usize,
+    tables: &[String],
+    columns: &ColumnsByTable,
+    fks: &[ForeignKey],
+    explicit: bool,
+) -> Option<Completions> {
+    sql_completions_in(None, text, offset, tables, columns, fks, explicit)
+}
+
+/// SQL 补全(带外键与方言):`dialect` 决定建表、UPSERT 等代码片段的写法。
+pub fn sql_completions_in(
+    dialect: Option<Dialect>,
     text: &str,
     offset: usize,
     tables: &[String],
@@ -503,12 +520,44 @@ pub fn sql_completions_with(
                 _ => {}
             }
         }
-        if let Some(caps) = AFTER_TABLE.captures(tail) {
-            if caps[1].eq_ignore_ascii_case("update") {
-                items.push(snippet(
-                    "SET … WHERE",
-                    &t!("core.completion.update_rows"),
-                    "SET ",
+        // UPDATE 表 → SET 列 = 值 WHERE:已知表时列名做成选择占位符
+        // (只认语句开头的 UPDATE,MySQL 的 `ON DUPLICATE KEY UPDATE 列 ` 不算)
+        let update = UPDATE_TABLE.captures(tail).filter(|caps| {
+            let at = stmt_before.len() - tail.len() + caps.get(0).map_or(0, |m| m.start());
+            at_statement_start(&stmt_before[..at])
+        });
+        if let Some(caps) = update {
+            let cols = known_table(columns, quoted_name(&caps))
+                .and_then(|t| columns.get(&t))
+                .filter(|cs| !cs.is_empty());
+            let column = match cols {
+                Some(cs) => {
+                    let names: Vec<String> =
+                        cs.iter().map(|c| esc_choice(&col_ident(&c.name, dialect))).collect();
+                    format!("${{1|{}|}}", names.join(","))
+                }
+                None => "${1:column}".to_string(),
+            };
+            items.push(template(
+                "SET … WHERE",
+                &t!("core.completion.update_rows"),
+                &format!("SET {column} = ${{2:value}} WHERE $0"),
+            ));
+        }
+        // INSERT INTO 已知表 → 列清单 + 按列名占位的 VALUES
+        if let Some(caps) = INSERT_TABLE.captures(tail) {
+            let cols = known_table(columns, quoted_name(&caps))
+                .and_then(|t| columns.get(&t))
+                .filter(|cs| !cs.is_empty());
+            if let Some(cs) = cols {
+                let names: Vec<String> = cs.iter().map(|c| col_ident(&c.name, dialect)).collect();
+                let values: Vec<String> =
+                    names.iter().enumerate().map(|(i, n)| format!("${{{}:{}}}", i + 1, esc_text(n))).collect();
+                let list = names.iter().map(|n| esc_text(n)).collect::<Vec<_>>().join(", ");
+                items.push(template(
+                    "(…) VALUES (…)",
+                    &t!("core.completion.insert_row"),
+                    &format!("({list}) VALUES ({})$0", values.join(", ")),
                 ));
             }
         }
@@ -541,12 +590,158 @@ pub fn sql_completions_with(
             kind: ItemKind::Keyword,
             insert: k.to_string(),
         }));
+        // 代码片段排在关键字之后:「sel」回车仍是 SELECT,片段要往下选
+        items.extend(template_items(dialect, stmt_before, prefix, explicit));
     }
     let items = filter_prefix(items, prefix);
     (!items.is_empty()).then_some(Completions {
         replace: start..offset,
         items,
     })
+}
+
+/// 刚写完 `UPDATE 表 `:组 1/2/3 为表名(不同引号)。
+static UPDATE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bupdate\s+(?:\w+\.)?(?:"([^"]+)"|`([^`]+)`|(\w+))\s+$"#).unwrap()
+});
+/// 刚写完 `INSERT INTO 表 `:组 1/2/3 为表名(不同引号)。
+static INSERT_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\binsert\s+into\s+(?:\w+\.)?(?:"([^"]+)"|`([^`]+)`|(\w+))\s+$"#).unwrap()
+});
+static HAS_FROM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bfrom\b").unwrap());
+
+fn quoted_name<'a>(caps: &regex::Captures<'a>) -> &'a str {
+    caps.get(1).or(caps.get(2)).or(caps.get(3)).map_or("", |m| m.as_str())
+}
+
+/// 对齐到 schema 里已知的表名(先精确,再不分大小写)。
+fn known_table(columns: &ColumnsByTable, raw: &str) -> Option<String> {
+    if columns.contains_key(raw) {
+        return Some(raw.to_string());
+    }
+    columns.keys().find(|k| k.eq_ignore_ascii_case(raw)).cloned()
+}
+
+fn template(label: &str, detail: &str, insert: &str) -> Item {
+    Item {
+        label: label.into(),
+        detail: detail.into(),
+        kind: ItemKind::Template,
+        insert: insert.into(),
+    }
+}
+
+/// 片段里的普通文本:转义 `\`、`$`、`}`。
+fn esc_text(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('$', "\\$").replace('}', "\\}")
+}
+
+/// 选择占位符 `${1|a,b|}` 里的一项:另需转义 `,` 与 `|`。
+fn esc_choice(s: &str) -> String {
+    esc_text(s).replace(',', "\\,").replace('|', "\\|")
+}
+
+/// 片段里的列名:普通标识符原样(与列补全一致),否则按方言加引号。
+fn col_ident(name: &str, dialect: Option<Dialect>) -> String {
+    let plain = name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(is_word_byte);
+    if plain {
+        name.to_string()
+    } else {
+        build::ident(name, dialect.unwrap_or(Dialect::Pg))
+    }
+}
+
+/// 光标前(同一条语句内)只有空白与行注释:处在语句开头。
+fn at_statement_start(stmt_before: &str) -> bool {
+    stmt_before
+        .lines()
+        .all(|l| l.split("--").next().unwrap_or("").trim().is_empty())
+}
+
+/// 语句开头的代码片段:`(标签, LSP 片段)`。标签以语句的首个关键字开头,按前缀匹配。
+/// 方言未知时不给建表、UPSERT(写法各家不同)。
+fn statement_templates(dialect: Option<Dialect>) -> Vec<(&'static str, &'static str)> {
+    let mut v = vec![
+        ("SELECT … FROM … WHERE", "SELECT ${1:*} FROM ${2:table} WHERE $0"),
+        (
+            "SELECT … GROUP BY",
+            "SELECT ${1:column}, COUNT(*) FROM ${2:table} GROUP BY ${1:column} ORDER BY COUNT(*) DESC$0",
+        ),
+        ("INSERT INTO … VALUES", "INSERT INTO ${1:table} (${2:columns}) VALUES (${3:values})$0"),
+        ("UPDATE … SET … WHERE", "UPDATE ${1:table} SET ${2:column} = ${3:value} WHERE $0"),
+        ("DELETE FROM … WHERE", "DELETE FROM ${1:table} WHERE $0"),
+        ("WITH … AS (…) SELECT", "WITH ${1:cte} AS (\n  $2\n)\nSELECT * FROM ${1:cte}$0"),
+        ("CREATE INDEX … ON", "CREATE INDEX ${1:idx_name} ON ${2:table} (${3:column})$0"),
+        ("ALTER TABLE … ADD COLUMN", "ALTER TABLE ${1:table} ADD COLUMN ${2:column} ${3:type}$0"),
+    ];
+    match dialect {
+        Some(Dialect::Pg) => v.extend([
+            (
+                "CREATE TABLE",
+                "CREATE TABLE ${1:name} (\n  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  ${2:column} ${3|TEXT,BIGINT,INTEGER,NUMERIC,BOOLEAN,TIMESTAMPTZ,JSONB|}$0\n)",
+            ),
+            (
+                "INSERT … ON CONFLICT",
+                "INSERT INTO ${1:table} (${2:columns}) VALUES (${3:values})\nON CONFLICT (${4:key}) DO UPDATE SET ${5:column} = EXCLUDED.${5:column}$0",
+            ),
+        ]),
+        Some(Dialect::Mysql) => v.extend([
+            (
+                "CREATE TABLE",
+                "CREATE TABLE ${1:name} (\n  id BIGINT AUTO_INCREMENT PRIMARY KEY,\n  ${2:column} ${3|VARCHAR(255),INT,BIGINT,TEXT,DATETIME,JSON|}$0\n)",
+            ),
+            (
+                "INSERT … ON DUPLICATE KEY UPDATE",
+                "INSERT INTO ${1:table} (${2:columns}) VALUES (${3:values})\nON DUPLICATE KEY UPDATE ${4:column} = VALUES(${4:column})$0",
+            ),
+        ]),
+        Some(Dialect::Sqlite) => v.extend([
+            (
+                "CREATE TABLE",
+                "CREATE TABLE ${1:name} (\n  id INTEGER PRIMARY KEY,\n  ${2:column} ${3|TEXT,INTEGER,REAL,BLOB,NUMERIC|}$0\n)",
+            ),
+            (
+                "INSERT … ON CONFLICT",
+                "INSERT INTO ${1:table} (${2:columns}) VALUES (${3:values})\nON CONFLICT (${4:key}) DO UPDATE SET ${5:column} = excluded.${5:column}$0",
+            ),
+        ]),
+        None => {}
+    }
+    v
+}
+
+/// 语句中间的代码片段:JOIN(语句里已有 FROM 时)、CASE 表达式。
+fn clause_templates(stmt_before: &str) -> Vec<(&'static str, &'static str)> {
+    let mut v = vec![];
+    if HAS_FROM.is_match(stmt_before) {
+        v.push(("JOIN … ON", "JOIN ${1:table} ON $0"));
+        v.push(("LEFT JOIN … ON", "LEFT JOIN ${1:table} ON $0"));
+    }
+    v.push(("CASE WHEN … END", "CASE WHEN ${1:condition} THEN ${2:result} ELSE ${3:NULL} END$0"));
+    v
+}
+
+/// 按上下文挑代码片段,只留标签以前缀开头的:语句开头给整条语句的骨架(主动请求时空前缀也给),
+/// 语句中间至少输入两个字母才给子句片段,免得一个字母就混进一堆模板。
+fn template_items(dialect: Option<Dialect>, stmt_before: &str, prefix: &str, explicit: bool) -> Vec<Item> {
+    let candidates = if at_statement_start(stmt_before) {
+        if prefix.is_empty() && !explicit {
+            return vec![];
+        }
+        statement_templates(dialect)
+    } else {
+        if prefix.len() < 2 {
+            return vec![];
+        }
+        clause_templates(stmt_before)
+    };
+    let p = prefix.to_ascii_lowercase();
+    candidates
+        .into_iter()
+        .filter(|(label, _)| label.to_ascii_lowercase().starts_with(&p))
+        .map(|(label, body)| template(label, &t!("core.completion.template"), body))
+        .collect()
 }
 
 static JOIN_TABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bjoin\s+$").unwrap());
@@ -986,6 +1181,110 @@ mod tests {
             labels(&sql_completions(text, text.len(), &t, &c, false)),
             vec!["* FROM"]
         );
+    }
+
+    fn templates(c: &Option<Completions>) -> Vec<(String, String)> {
+        c.as_ref()
+            .map(|c| {
+                c.items
+                    .iter()
+                    .filter(|i| i.kind == ItemKind::Template)
+                    .map(|i| (i.label.clone(), i.insert.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 语句开头按前缀给语句骨架,排在关键字之后;语句中间不给。
+    #[test]
+    fn statement_templates_at_start_only() {
+        let (t, c) = schema();
+        let text = "sel";
+        let got = sql_completions_in(Some(Dialect::Pg), text, 3, &t, &c, &[], false);
+        let ls = labels(&got);
+        assert_eq!(ls[0], "SELECT");
+        let tpl: Vec<String> = templates(&got).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(tpl, vec!["SELECT … FROM … WHERE", "SELECT … GROUP BY"]);
+        assert_eq!(templates(&got)[0].1, "SELECT ${1:*} FROM ${2:table} WHERE $0");
+        // 上一条语句之后、行注释之后仍算开头
+        let text = "SELECT 1;\n-- 注释\nupd";
+        let got = sql_completions_in(Some(Dialect::Pg), text, text.len(), &t, &c, &[], false);
+        assert_eq!(templates(&got)[0].0, "UPDATE … SET … WHERE");
+        // 语句中间:不给语句骨架
+        let text = "select * from users where sel";
+        let got = sql_completions_in(Some(Dialect::Pg), text, text.len(), &t, &c, &[], false);
+        assert!(templates(&got).is_empty(), "{:?}", templates(&got));
+        // 空前缀:主动请求才给,打字触发不给
+        assert_eq!(templates(&sql_completions_in(Some(Dialect::Pg), "", 0, &t, &c, &[], true)).len(), 10);
+        assert!(templates(&sql_completions_in(Some(Dialect::Pg), "", 0, &t, &c, &[], false)).is_empty());
+    }
+
+    /// 建表、UPSERT 按方言给不同写法;方言未知时不给。
+    #[test]
+    fn dialect_specific_templates() {
+        let (t, c) = schema();
+        let body = |d: Option<Dialect>, text: &str, label: &str| {
+            templates(&sql_completions_in(d, text, text.len(), &t, &c, &[], false))
+                .into_iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, b)| b)
+        };
+        assert!(body(Some(Dialect::Pg), "cre", "CREATE TABLE").unwrap().contains("GENERATED ALWAYS AS IDENTITY"));
+        assert!(body(Some(Dialect::Mysql), "cre", "CREATE TABLE").unwrap().contains("AUTO_INCREMENT"));
+        assert!(body(Some(Dialect::Sqlite), "cre", "CREATE TABLE").unwrap().contains("id INTEGER PRIMARY KEY"));
+        assert!(body(None, "cre", "CREATE TABLE").is_none());
+        assert!(body(Some(Dialect::Mysql), "ins", "INSERT … ON DUPLICATE KEY UPDATE").is_some());
+        assert!(body(Some(Dialect::Mysql), "ins", "INSERT … ON CONFLICT").is_none());
+        assert!(body(Some(Dialect::Sqlite), "ins", "INSERT … ON CONFLICT").unwrap().contains("excluded."));
+    }
+
+    /// JOIN 片段要语句里已有 FROM;语句中间至少两个字母才给。
+    #[test]
+    fn clause_templates_need_context() {
+        let (t, c) = schema();
+        let ask = |text: &str| {
+            templates(&sql_completions_in(Some(Dialect::Pg), text, text.len(), &t, &c, &[], false))
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ask("select * from users u jo"), vec!["JOIN … ON"]);
+        assert_eq!(ask("select * from users u le"), vec!["LEFT JOIN … ON"]);
+        assert!(ask("select jo").is_empty());
+        assert!(ask("select * from users u j").is_empty());
+        assert_eq!(ask("select ca"), vec!["CASE WHEN … END"]);
+    }
+
+    /// UPDATE 已知表:列名做成选择占位符;INSERT INTO 已知表:列清单 + 按列名占位。
+    #[test]
+    fn schema_aware_templates() {
+        let (t, mut c) = schema();
+        let text = "UPDATE users ";
+        let got = sql_completions_in(Some(Dialect::Pg), text, text.len(), &t, &c, &[], false);
+        assert_eq!(templates(&got), vec![("SET … WHERE".to_string(), "SET ${1|id,email|} = ${2:value} WHERE $0".to_string())]);
+        // 未知表:普通占位符
+        let text = "UPDATE nope ";
+        let got = sql_completions_in(Some(Dialect::Pg), text, text.len(), &t, &c, &[], false);
+        assert_eq!(templates(&got)[0].1, "SET ${1:column} = ${2:value} WHERE $0");
+        // ON DUPLICATE KEY UPDATE 后面不是 UPDATE 语句
+        let text = "INSERT INTO users (id) VALUES (1) ON DUPLICATE KEY UPDATE id ";
+        let got = sql_completions_in(Some(Dialect::Mysql), text, text.len(), &t, &c, &[], false);
+        assert!(templates(&got).is_empty());
+
+        let text = "insert into USERS ";
+        let got = sql_completions_in(Some(Dialect::Pg), text, text.len(), &t, &c, &[], false);
+        assert_eq!(
+            templates(&got),
+            vec![("(…) VALUES (…)".to_string(), "(id, email) VALUES (${1:id}, ${2:email})$0".to_string())]
+        );
+        // 特殊列名按方言加引号,片段语法字符转义
+        c.insert("odd".into(), vec![ColumnBrief { name: "a,b$}".into(), data_type: "text".into() }]);
+        let text = "UPDATE odd ";
+        let got = sql_completions_in(Some(Dialect::Mysql), text, text.len(), &t, &c, &[], false);
+        assert_eq!(templates(&got)[0].1, "SET ${1|`a\\,b\\$\\}`|} = ${2:value} WHERE $0");
+        let text = "INSERT INTO odd ";
+        let got = sql_completions_in(Some(Dialect::Pg), text, text.len(), &t, &c, &[], false);
+        assert_eq!(templates(&got)[0].1, "(\"a,b\\$\\}\") VALUES (${1:\"a,b\\$\\}\"})$0");
     }
 
     #[test]

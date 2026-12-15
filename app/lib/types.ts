@@ -594,7 +594,8 @@ export interface JsonKeyContext {
 export interface CompletionItem {
   label: string;
   detail: string;
-  /** LSP 的 CompletionItemKind 名(keyword / class / field / snippet / function / constant) */
+  /** LSP 的 CompletionItemKind 名(keyword / class / field / text / snippet / function / constant);
+   *  snippet 的 insert 是 LSP 片段语法(`${1:默认}`、`${1|a,b|}`、`$0`),text 为原样插入的整段文本 */
   kind: string;
   insert: string;
 }

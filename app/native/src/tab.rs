@@ -87,7 +87,8 @@ fn kind_name(kind: ItemKind) -> &'static str {
         ItemKind::Keyword => "keyword",
         ItemKind::Table => "class",
         ItemKind::Column => "field",
-        ItemKind::Snippet => "snippet",
+        ItemKind::Snippet => "text",
+        ItemKind::Template => "snippet",
         ItemKind::Command => "function",
         ItemKind::Key => "constant",
     }
@@ -426,6 +427,22 @@ mod tests {
         assert_eq!(ask(2, false)["needSchema"], json!(true));
     }
 
+    /// 代码片段的 kind 为 snippet(编辑器按 LSP 片段展开),现成文本模板为 text;Redis 不给 SQL 片段。
+    #[test]
+    fn completion_templates_carry_snippet_kind() {
+        let ask = |kind: &str, text: &str| {
+            Grid::completions(kind.into(), text.into(), text.len() as u32, vec![], JsonValue::Null, false, JsonValue::Null).unwrap()
+        };
+        let r = ask("mysql", "cre");
+        let table = r["items"].as_array().unwrap().iter().find(|i| i["label"] == "CREATE TABLE").cloned().unwrap();
+        assert_eq!(table["kind"], "snippet");
+        assert!(table["insert"].as_str().unwrap().contains("AUTO_INCREMENT"), "{table}");
+        let r = ask("sqlite", "SELECT ");
+        assert_eq!(r["items"][0]["kind"], "text");
+        let r = ask("redis", "sel");
+        assert!(r.is_null() || r["items"].as_array().unwrap().iter().all(|i| i["kind"] != "snippet"), "{r}");
+    }
+
     #[test]
     fn utf16_round_trip() {
         let s = "选 a";
@@ -507,7 +524,15 @@ fn run_completions(kind: &str, text: &str, caret: u32, schema: &CompletionSchema
     let offset = utf16_to_byte(text, caret as usize);
     let result = match k {
         DbKind::Redis => completion::redis_completions(text, offset, &schema.tables, explicit),
-        _ => completion::sql_completions_with(text, offset, &schema.tables, &schema.columns, &schema.fks, explicit),
+        _ => completion::sql_completions_in(
+            Dialect::from_kind(&k),
+            text,
+            offset,
+            &schema.tables,
+            &schema.columns,
+            &schema.fks,
+            explicit,
+        ),
     };
     let Some(r) = result else {
         return Ok(JsonValue::Null);

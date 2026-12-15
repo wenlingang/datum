@@ -117,15 +117,17 @@ async function complete(m: TabModel, req: EditorCompletionRequest) {
   // 不一致时(如带引号的标识符)才传 core 算出的范围
   const sameAsQuery = result.start === req.queryStart && result.end === req.offset;
   const range = sameAsQuery ? null : rangeOf(text, result.start, result.end);
-  // 不传 kind:nsh 只会把 kind 显示成固定的英文缩写(表 → cls、列 → fld、关键字 → kw…),不直观;
-  // 每项的 detail 已写明是什么(表、关键字、列类型、某列的取值),kind 全不传时编辑器也不留那一栏
+  // 一般不传 kind:nsh 只会把 kind 显示成固定的英文缩写(表 → cls、列 → fld、关键字 → kw…),不直观;
+  // 每项的 detail 已写明是什么(表、关键字、列类型、某列的取值)。只有代码片段要传 snippet:
+  // 编辑器据此展开 `${1:默认}` 等占位符、Tab 在其间跳,不传就会把片段语法原样插进去
   const base: EditorCompletionItem[] = result.items.map((item) => ({
     label: item.label,
     detail: item.detail || null,
     insertText: item.insert,
+    ...(item.kind === "snippet" ? { kind: "snippet" } : {}),
     range,
   }));
-  // 保持计算出的顺序(取值 → 模板 → 列 → 表 → 关键字)
+  // 保持计算出的顺序(取值 → 模板 → 列 → 表 → 关键字 → 代码片段)
   const items = [...(values?.items ?? []), ...base].map((it, i) => ({ ...it, sortText: String(i).padStart(5, "0") }));
   editor.presentCompletions(req.id, items, true);
 }
