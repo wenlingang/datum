@@ -2,6 +2,10 @@ _version: 2
 
 # 应用菜单(main.rs set_menus)
 menu:
+  check_updates:
+    en: "Check for Updates…"
+    zh-CN: "检查更新…"
+    zh-TW: "檢查更新…"
   edit:
     en: Edit
     zh-CN: 编辑
@@ -128,6 +132,18 @@ prefs:
 
 # 设置对话框(dialogs/settings.rs)
 settings:
+  skipped_badge:
+    en: "Skipped"
+    zh-CN: "已跳过"
+    zh-TW: "已略過"
+  unskip:
+    en: "Don't Skip"
+    zh-CN: "取消跳过"
+    zh-TW: "取消略過"
+  up_to_date_version:
+    en: "You're on the latest version (%{version})"
+    zh-CN: "已是最新版本 %{version}"
+    zh-TW: "已是最新版本 %{version}"
   title:
     en: Settings
     zh-CN: 设置

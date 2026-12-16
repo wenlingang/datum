@@ -108,3 +108,8 @@ export function apply() {
 function systemLocaleTag(): string {
   return untracked(() => localeSettings().languages[0]) ?? "en";
 }
+
+/** 当前界面语言的 BCP 47 标签(偏好里是「跟随系统」时取系统首选语言),例如检查更新时按它取更新说明。 */
+export function localeTag(): string {
+  return localeOf(prefs().language) ?? systemLocaleTag();
+}

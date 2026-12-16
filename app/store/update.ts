@@ -7,7 +7,10 @@ import { openUrl, signal } from "nsh";
 import { t } from "nsh/i18n";
 import { type AppUpdate, checkForUpdate, downloadUpdate, installAndRestart, shellInfo } from "nsh/updater";
 import { prefsStore } from "../lib/native";
-import { setUpdateAvailable } from "./workspace";
+import { currentPrefs, localeTag, updatePrefs } from "./prefs";
+import { hasStaged, modelOf } from "../tab/model";
+import { toast } from "./toast";
+import { setUpdateAvailable, workspace } from "./workspace";
 
 export type UpdateStatus =
   | { kind: "idle" }
@@ -17,20 +20,73 @@ export type UpdateStatus =
   /** 下载进度百分比;服务器没给总大小时为 null */
   | { kind: "downloading"; pct: number | null }
   | { kind: "installing" }
-  | { kind: "failed"; error: string };
+  /** `version`:下载 / 安装这个版本时失败(状态栏显示「更新失败 · 重试」);检查失败时没有 */
+  | { kind: "failed"; error: string; version?: string };
 
 const FIRST_CHECK_MS = 10_000;
 const POLL_INTERVAL_MS = 4 * 60 * 60 * 1000;
 
 const statusSignal = signal<UpdateStatus>({ kind: "idle" });
 
-/** 状态的唯一写入口:同时把「有更新」同步给顶栏设置按钮的红点。 */
+/** 状态的唯一写入口:同时把「是否提示」同步给顶栏设置按钮的红点。 */
 const status = Object.assign(() => statusSignal(), {
   set(s: UpdateStatus) {
     statusSignal.set(s);
-    setUpdateAvailable(s.kind === "available" || s.kind === "downloading" || s.kind === "installing");
+    syncDot();
   },
 });
+
+/** 正在处理(下载 / 安装 / 失败)中的版本,失败后点「重试」要用。 */
+let lastVersion: string | null = null;
+
+const panelOpen = signal(false);
+/** 手动检查找到的版本:即使被跳过过,这次也照样提示。 */
+const shownAnyway = signal<string | null>(null);
+
+/** 状态栏更新面板是否打开。 */
+export const updatePanel = {
+  open: () => panelOpen(),
+  set: (v: boolean) => panelOpen.set(v),
+};
+
+/** 跳过的版本号(存在偏好里)。 */
+export function skippedVersion(): string | null {
+  return currentPrefs().skippedUpdate ?? null;
+}
+
+/** 状态栏要提示的版本:可更新且没被跳过、下载中、安装中、安装流程失败;其余为 null。 */
+export function promptVersion(): string | null {
+  const s = status();
+  switch (s.kind) {
+    case "available":
+      return s.update.version === skippedVersion() && s.update.version !== shownAnyway() ? null : s.update.version;
+    case "downloading":
+    case "installing":
+      return lastVersion;
+    case "failed":
+      return s.version ?? null;
+    default:
+      return null;
+  }
+}
+
+function syncDot() {
+  setUpdateAvailable(promptVersion() !== null);
+}
+
+/** 跳过这个版本:之后后台发现它不再提示(更高版本照常)。 */
+export function skipVersion(version: string) {
+  shownAnyway.set(null);
+  updatePrefs({ skippedUpdate: version });
+  panelOpen.set(false);
+  syncDot();
+}
+
+/** 取消跳过。 */
+export function unskipVersion() {
+  updatePrefs({ skippedUpdate: null });
+  syncDot();
+}
 
 function shellVersion(): string | null {
   try {
@@ -52,25 +108,44 @@ export const updates = {
 
 const busy = (s: UpdateStatus) => s.kind === "checking" || s.kind === "downloading" || s.kind === "installing";
 
-/** 有可用更新、正在下载或安装:顶栏设置按钮亮红点。 */
+/** 状态栏有提示时,顶栏设置按钮亮红点。 */
 export function hasUpdate(): boolean {
-  const k = status().kind;
-  return k === "available" || k === "downloading" || k === "installing";
+  return promptVersion() !== null;
 }
 
 function message(e: unknown) {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** 用户手动检查。 */
-export async function checkUpdates() {
-  if (busy(status())) return;
+const check = () => checkForUpdate({ locale: localeTag() });
+
+/** 用户手动检查(无视跳过):有新版本时打开状态栏的更新面板。正在检查 / 下载 / 安装时什么都不做。 */
+export async function checkUpdatesManually(): Promise<"available" | "upToDate" | "failed" | "busy"> {
+  if (busy(status())) return "busy";
   status.set({ kind: "checking" });
   try {
-    const found = await checkForUpdate();
-    status.set(found ? { kind: "available", update: found } : { kind: "upToDate" });
+    const found = await check();
+    if (!found) {
+      status.set({ kind: "upToDate" });
+      return "upToDate";
+    }
+    shownAnyway.set(found.version);
+    status.set({ kind: "available", update: found });
+    panelOpen.set(true);
+    return "available";
   } catch (e) {
     status.set({ kind: "failed", error: message(e) || t("store.update_info_failed") });
+    return "failed";
+  }
+}
+
+/** 菜单「检查更新…」与设置里的「检查更新」按钮:检查(无视跳过),已是最新 / 失败时给出提示;有新版本时面板已打开。 */
+export async function checkUpdatesAndReport() {
+  const r = await checkUpdatesManually();
+  if (r === "upToDate") toast.success(t("settings.up_to_date_version", { version: updates.version() ?? "" }));
+  else if (r === "failed") {
+    const s = status();
+    toast.error(t("settings.update_failed", { error: s.kind === "failed" ? s.error : "" }));
   }
 }
 
@@ -78,7 +153,7 @@ export async function checkUpdates() {
 async function checkSilently() {
   if (busy(status())) return;
   try {
-    const found = await checkForUpdate();
+    const found = await check();
     // 请求在途期间用户可能已开始手动检查/下载,落状态前复查
     if (found && !busy(status())) status.set({ kind: "available", update: found });
   } catch {
@@ -94,6 +169,8 @@ export async function installUpdate() {
     await openUrl(s.update.url).catch(() => {});
     return;
   }
+  lastVersion = s.update.version;
+  panelOpen.set(false);
   status.set({ kind: "downloading", pct: null });
   try {
     await downloadUpdate(({ received, total }) => {
@@ -103,7 +180,7 @@ export async function installUpdate() {
     // 成功时进程直接重启,这里只会在失败时返回
     await installAndRestart();
   } catch (e) {
-    status.set({ kind: "failed", error: message(e) });
+    status.set({ kind: "failed", error: message(e), version: lastVersion ?? undefined });
   }
 }
 
@@ -129,3 +206,33 @@ export function stopUpdatePolling() {
 
 // 与 GPUI 版一致:store 建立即开始轮询
 startUpdatePolling();
+
+/** 打开的标签里:有暂存编辑的个数、正在执行查询的个数。更新会重启应用,这些都会丢。 */
+export function pendingWork(): { staged: number; running: number } {
+  let staged = 0;
+  let running = 0;
+  for (const tab of workspace.tabs()) {
+    const m = modelOf(tab);
+    if (!m) continue;
+    if (hasStaged(m)) staged++;
+    if (m.running()) running++;
+  }
+  return { staged, running };
+}
+
+const confirmOpen = signal(false);
+
+/** 「立即更新」前的确认框(由 UpdatePill 渲染)。 */
+export const installConfirm = {
+  open: () => confirmOpen(),
+  set: (v: boolean) => confirmOpen.set(v),
+};
+
+/** 面板与设置里的「立即更新」:有未保存的编辑或执行中的查询时先确认,否则直接更新。 */
+export function requestInstall() {
+  const w = pendingWork();
+  if (w.staged + w.running > 0) {
+    panelOpen.set(false);
+    confirmOpen.set(true);
+  } else void installUpdate();
+}

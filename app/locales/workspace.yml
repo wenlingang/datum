@@ -164,6 +164,58 @@ workspace:
     en: "The connection bound to this conversation no longer exists"
     zh-CN: "对话绑定的连接已不存在"
     zh-TW: "對話綁定的連線已不存在"
+  update_pill:
+    en: "New version %{version}"
+    zh-CN: "新版本 %{version}"
+    zh-TW: "新版本 %{version}"
+  update_downloading:
+    en: "Downloading %{version} · %{pct}%"
+    zh-CN: "下载 %{version} · %{pct}%"
+    zh-TW: "下載 %{version} · %{pct}%"
+  update_installing:
+    en: "Installing, restarting soon…"
+    zh-CN: "正在安装,即将重启…"
+    zh-TW: "正在安裝,即將重新啟動…"
+  update_failed_pill:
+    en: "Update failed · Retry"
+    zh-CN: "更新失败 · 重试"
+    zh-TW: "更新失敗 · 重試"
+  update_title:
+    en: "Datum %{version} is available"
+    zh-CN: "Datum %{version} 可用"
+    zh-TW: "Datum %{version} 可用"
+  update_current:
+    en: "You have %{version}"
+    zh-CN: "当前版本 %{version}"
+    zh-TW: "目前版本 %{version}"
+  update_install:
+    en: "Update Now"
+    zh-CN: "立即更新"
+    zh-TW: "立即更新"
+  update_download_page:
+    en: "Go to Download"
+    zh-CN: "前往下载"
+    zh-TW: "前往下載"
+  update_skip:
+    en: "Skip This Version"
+    zh-CN: "跳过此版本"
+    zh-TW: "略過此版本"
+  update_full_notes:
+    en: "Full Notes ↗"
+    zh-CN: "完整说明 ↗"
+    zh-TW: "完整說明 ↗"
+  update_cancel:
+    en: "Cancel"
+    zh-CN: "取消"
+    zh-TW: "取消"
+  update_confirm_title:
+    en: "Restart to update?"
+    zh-CN: "重启以更新?"
+    zh-TW: "重新啟動以更新?"
+  update_confirm_body:
+    en: "%{staged} tab(s) have unsaved edits and %{running} quer(ies) are running. Updating restarts Datum and discards them."
+    zh-CN: "有 %{staged} 个标签页存在未保存的编辑、%{running} 个查询正在执行,更新会重启应用并丢弃它们。"
+    zh-TW: "有 %{staged} 個分頁存在未儲存的編輯、%{running} 個查詢正在執行,更新會重新啟動應用程式並捨棄它們。"
 sidebar:
   alter_table:
     en: "Alter Table"

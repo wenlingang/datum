@@ -151,8 +151,11 @@ jobs:
           umask 077
           printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key"
           trap 'rm -f "$key"' EXIT
+          # 应用内按界面语言显示说明:拆成英文、中文两份(写成基础语言 zh,简体与繁体界面都能命中);
+          # 不是两段时这里就失败,不会发出半边说明
+          script/split-notes.sh "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/notes"
           cd dist
-          nsh update-manifest Datum-*.tar.gz Datum-*.zip --entry ../app --notes "$RUNNER_TEMP/notes.md" --key "$key" --out .
+          nsh update-manifest Datum-*.tar.gz Datum-*.zip --entry ../app --notes "$RUNNER_TEMP/notes/en.md" --notes zh="$RUNNER_TEMP/notes/zh.md" --key "$key" --out .
           cp "Datum-$version-macos-aarch64.dmg" Datum.dmg
           shasum -a 256 Datum-* Datum.dmg > SHA256SUMS
           prerelease=()

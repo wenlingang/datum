@@ -9,6 +9,7 @@ import { workspace } from "../store/workspace";
 import { TabStatus } from "../tab";
 import { BrandLine, BrandWash, Dot } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
+import { UpdatePill } from "./UpdatePill";
 
 const VERSION = prefsStore.appVersion();
 
@@ -30,6 +31,7 @@ export function StatusBar() {
         <View class="min-w-0 flex-1 flex-row items-center overflow-hidden">
           <TabStatus />
         </View>
+        <UpdatePill />
         <Text class={`${FS.xs} ${MONO} shrink-0 pl-2.5 text-fg-faint`}>v{VERSION}</Text>
       </View>
       <BrandLine mirror top />

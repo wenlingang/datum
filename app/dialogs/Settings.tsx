@@ -15,7 +15,7 @@ import {
   normalizeMaxRows,
   updatePrefs,
 } from "../store/prefs";
-import { checkUpdates, installUpdate, updates } from "../store/update";
+import { checkUpdatesAndReport, requestInstall, skippedVersion, unskipVersion, updates } from "../store/update";
 import { journalSettings, saveJournalSettings } from "../store/journal";
 import { toast } from "../store/toast";
 import { Btn, color, Hint, Icon, IconButton, NavRow, SectionLabel, TextField, SearchField, type IconName } from "../ui/kit";
@@ -1107,7 +1107,7 @@ function KeyRecorder(props: { onKey: (e: KeyEvent) => void; onCancel: () => void
 function AboutSection() {
   const s = () => updates.status();
   const check = (label: string) => (
-    <Btn testID="check-update" variant="outline" small label={label} onPress={() => void checkUpdates()} />
+    <Btn testID="check-update" variant="outline" small label={label} onPress={() => void checkUpdatesAndReport()} />
   );
   return (
     <View class="gap-3">
@@ -1131,7 +1131,15 @@ function AboutSection() {
             {(u) => (
               <>
                 <Text class={`${FS.sm} font-semibold text-foreground`}>{t("settings.new_version", { version: u().version })}</Text>
-                <Btn variant="primary" small label={t("settings.update_now")} onPress={() => void installUpdate()} />
+                {/* 跳过的版本仍列在这里:可取消跳过、直接更新,或重新检查 */}
+                <If when={u().version === skippedVersion()}>
+                  <Text testID="update-skipped" class={`${FS.sm} text-muted-foreground`}>
+                    {t("settings.skipped_badge")}
+                  </Text>
+                  <Btn testID="update-unskip" variant="outline" small label={t("settings.unskip")} onPress={() => unskipVersion()} />
+                </If>
+                <Btn variant="primary" small label={t("settings.update_now")} onPress={() => requestInstall()} />
+                <If when={u().version === skippedVersion()}>{check(t("settings.check_updates"))}</If>
               </>
             )}
           </If>

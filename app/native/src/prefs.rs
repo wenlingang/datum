@@ -25,6 +25,8 @@ struct PrefsData {
     ai_input_height: f32,
     /// 用户改过的快捷键:动作名(`datum::NewQuery`)→ 按键(`mod+t`),null 为解绑;没改过的不记。
     keymap: BTreeMap<String, Option<String>>,
+    /// 用户选择跳过的版本号(只屏蔽这一个版本的提示);None 为没有跳过。
+    skipped_update: Option<String>,
 }
 
 impl Default for PrefsData {
@@ -38,6 +40,7 @@ impl Default for PrefsData {
             max_rows: DEFAULT_MAX_ROWS,
             ai_input_height: 44.,
             keymap: BTreeMap::new(),
+            skipped_update: None,
         }
     }
 }
@@ -102,5 +105,24 @@ mod version_tests {
         let want = super::nsh_json_version(include_str!("../../nsh.json")).unwrap();
         assert_eq!(super::Prefs::app_version(), want);
         assert_ne!(want, env!("CARGO_PKG_VERSION"), "nsh.json 才是发版版本号");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PrefsData;
+
+    #[test]
+    fn prefs_skipped_update_round_trips_and_defaults() {
+        // 旧文件没有这个字段:读出来是 None
+        let old: PrefsData = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(old.skipped_update, None);
+        // 写入再读回;JSON 键名是 skippedUpdate
+        let mut p = PrefsData::default();
+        p.skipped_update = Some("0.2.9".into());
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["skippedUpdate"], "0.2.9");
+        let back: PrefsData = serde_json::from_value(json).unwrap();
+        assert_eq!(back.skipped_update.as_deref(), Some("0.2.9"));
     }
 }

@@ -10,6 +10,7 @@ import { conns, loadTables } from "../store/conns";
 import { activeShortcut, syncKeymap } from "../store/keymap";
 import { privacy, toggleDemoMode } from "../store/privacy";
 import { toast } from "../store/toast";
+import { checkUpdatesAndReport, updates } from "../store/update";
 import { closeTab, toggleAi, toggleAiFullscreen, toggleSidebar, workspace } from "../store/workspace";
 import { newQueryTab, openErd, runTabCommand } from "../tab";
 
@@ -65,6 +66,8 @@ function applicationMenu(): MenuItem[] {
       label: "Datum",
       submenu: [
         { label: t("menu.settings"), shortcut: key("datum::OpenSettings"), onSelect: () => openSettings() },
+        // 开发运行(不支持自更新)时置灰
+        { label: t("menu.check_updates"), disabled: !updates.supported(), onSelect: () => void checkUpdatesAndReport() },
         { type: "separator" },
         { label: t("menu.hide"), role: "hide" },
         { label: t("menu.quit"), role: "quit" },
