@@ -64,7 +64,8 @@ jobs:
           - { os: windows-2022, target: windows, arch: x86_64 }
           - { os: ubuntu-24.04, target: linux, arch: x86_64 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # Intel macOS 冷编译(nsh 升级或缓存未命中)要 75–90 分钟,留足余量,否则缓存永远存不下来
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash

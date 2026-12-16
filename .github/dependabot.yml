@@ -2,6 +2,9 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    # 自定义的组合 action 在 .github/actions/* 下,只写 / 时 Dependabot 不会扫描它们
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
