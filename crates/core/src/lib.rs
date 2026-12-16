@@ -31,5 +31,6 @@ pub mod sqlite;
 pub mod ssh;
 pub mod testdata;
 pub mod tls;
+pub mod transfer;
 
 pub use commands::AppState;

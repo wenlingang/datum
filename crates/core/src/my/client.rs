@@ -112,7 +112,7 @@ fn val_to_string(v: &Value) -> Option<String> {
     }
 }
 
-fn row_to_strings(row: &Row) -> Vec<Option<String>> {
+pub(crate) fn row_to_strings(row: &Row) -> Vec<Option<String>> {
     (0..row.len())
         .map(|i| row.as_ref(i).and_then(val_to_string))
         .collect()
@@ -362,6 +362,13 @@ impl MyPool {
         let pool = self.pool(id).await?;
         let mut conn = pool.get_conn().await.map_err(qerr)?;
         read_only_on(&mut conn, sql, max_rows, timeout_ms, true).await
+    }
+
+    /// 从连接池取一条连接独占使用(数据迁移);调用方用完应 `disconnect`,
+    /// 不把改过会话设置(只读、时区)的连接还回池里。
+    pub async fn dedicated(&self, id: &str) -> AppResult<mysql_async::Conn> {
+        let pool = self.pool(id).await?;
+        pool.get_conn().await.map_err(qerr)
     }
 
     /// 元数据查询(连接池):表清单、表结构等。

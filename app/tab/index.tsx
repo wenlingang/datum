@@ -8,6 +8,7 @@ import { toast } from "../store/toast";
 import { addTab, focusTab, newTabId, setResultToolsProvider, workspace, type WorkTab } from "../store/workspace";
 import { createErdModel } from "../erd/model";
 import { createDataDiffModel, dataDiffTitle, isDataDiffModel } from "./dataDiffModel";
+import { createTransferModel, isTransferModel, transferTitle } from "./transferModel";
 export { TableDetailDialog, type TableDetailView } from "./DetailDialogs";
 import {
   beautify,
@@ -247,6 +248,28 @@ export function openDataDiff(connId: string, table: string | null = null) {
     table,
     title: signal(dataDiffTitle(table)),
     state: createDataDiffModel(connId, table),
+  });
+}
+
+/** 打开跨库迁移 tab:本连接为源,`table` 为预选的表(同一连接同一张表复用已开的 tab)。 */
+export function openTransfer(connId: string, table: string | null = null) {
+  const conn = conns.get(connId);
+  if (!conn || !supportsSql(conn.kind)) return;
+  const existing = workspace
+    .tabs()
+    .find((x) => x.kind === "xfer" && x.connId === connId && x.table === table && isTransferModel(x.state));
+  if (existing) {
+    addTabFocus(existing);
+    return;
+  }
+  addTab({
+    id: newTabId(),
+    kind: "xfer",
+    connId,
+    dbKind: conn.kind,
+    table,
+    title: signal(transferTitle(table)),
+    state: createTransferModel(connId, table),
   });
 }
 

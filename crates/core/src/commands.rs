@@ -28,6 +28,8 @@ pub struct AppState {
     pub data_diffs: crate::data_diff::Jobs,
     /// 造测试数据的后台插入任务(按连接 id)
     pub testdata_jobs: crate::testdata::job::Jobs,
+    /// 跨库数据迁移任务(按任务 id)
+    pub transfers: crate::transfer::run::Jobs,
     /// 已连接的 SSH 隧道(按连接 id)
     pub tunnels: crate::ssh::TunnelPool,
 }
@@ -47,6 +49,7 @@ impl AppState {
             sqlite_imports: Default::default(),
             data_diffs: Default::default(),
             testdata_jobs: Default::default(),
+            transfers: Default::default(),
             tunnels: Default::default(),
         }
     }

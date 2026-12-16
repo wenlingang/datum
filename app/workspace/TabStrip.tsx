@@ -88,6 +88,7 @@ const TAB_ICON: Record<WorkTab["kind"], IconName> = {
   diag: "stethoscope",
   diff: "chevrons-up-down",
   ddiff: "arrow-left-right",
+  xfer: "send",
   index: "scan-search",
   journal: "scroll-text",
 };

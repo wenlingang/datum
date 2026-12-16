@@ -79,6 +79,18 @@ if want workspace; then
   sqlite3 "$D/dst.db" "create table items(id integer primary key, name text, qty int, price real, data blob); insert into items values(1,'beans',1,1,x'ff00'),(2,'cups ',2,2.5,x'01'),(3,'filters',null,3,null),(5,'kettle',5,25,x'03'),(6,'scale',6,15,null); create table nopk(a int, b text);"
   printf '[%s,%s]\n' "$(conn c-src src "$D/src.db")" "$(conn c-dst dst "$D/dst.db")" > "$D/connections.json"
   run workspace-ddiff "$D" tab/data-diff.test.tsx
+  # 跨库迁移:源库两张有外键的表 + 一张独立的表;目标库已有一张 orders(列不同);第三个连接是 staging
+  D="$ROOT/xfer"; mkdir -p "$D"
+  sqlite3 "$D/src.db" "create table customers(id integer primary key, name text not null, email text unique); insert into customers values(1,'Ada','ada@x'),(2,'Bo',null),(3,'Cy','cy@x');
+    create table orders(id integer primary key, customer_id int not null references customers(id), total numeric(10,2) not null default 0); insert into orders values(1,1,9.5),(2,3,20);
+    create table notes(id integer primary key, body text, data blob); insert into notes values(1,'hello',x'00ff'),(2,null,null);"
+  sqlite3 "$D/dst.db" "create table orders(id integer primary key, total real, extra text default 'x'); insert into orders values(100,1,'keep');"
+  sqlite3 "$D/stg.db" "create table unrelated(x int);"
+  printf '[%s,%s,%s]\n' "$(conn c-src src "$D/src.db")" "$(conn c-dst dst "$D/dst.db")" "$(conn c-stg stg "$D/stg.db" | sed 's/"env":"local"/"env":"staging"/')" > "$D/connections.json"
+  run workspace-xfer "$D" tab/transfer.test.tsx
+  [ "$(sqlite3 "$D/dst.db" "select count(*) from customers; select quote(data) from notes order by id; select count(*) from orders; select type from pragma_table_info('customers') where name = 'name'" | tr '\n' ' ')" = "3 X'00FF' NULL 1 TEXT " ] \
+    && [ "$(sqlite3 "$D/stg.db" "select count(*) from customers; select type from pragma_table_info('customers') where name = 'name'" | tr '\n' ' ')" = "3 VARCHAR(80) " ] \
+    || { echo "xfer: 目标库里的数据或结构不符合预期"; FAILED=1; }
   # 生成测试数据:外键、唯一、CHECK 清单、成对时间列;跑完核对库里的约束
   D="$ROOT/testdata"; mkdir -p "$D"
   sqlite3 "$D/td.db" "create table categories(id integer primary key, name text not null unique); insert into categories(name) values('Beans'),('Gear');

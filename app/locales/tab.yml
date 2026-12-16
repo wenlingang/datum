@@ -3301,3 +3301,228 @@ advisor:
     en: "Couldn't get the current plan: %{error}"
     zh-CN: "取不到现在的执行计划:%{error}"
     zh-TW: "取不到目前的執行計畫:%{error}"
+xfer:
+  title:
+    en: Copy Tables
+    zh-CN: 数据迁移
+    zh-TW: 資料遷移
+  title_table:
+    en: "Copy: %{table}"
+    zh-CN: "迁移:%{table}"
+    zh-TW: "遷移:%{table}"
+  subtitle:
+    en: Copies tables (structure and data) to another database, across PostgreSQL, MySQL and SQLite
+    zh-CN: 把表(结构和数据)复制到另一个库,PostgreSQL / MySQL / SQLite 之间任意方向
+    zh-TW: 把資料表(結構與資料)複製到另一個資料庫,PostgreSQL / MySQL / SQLite 之間任意方向
+  source:
+    en: Source
+    zh-CN: 源
+    zh-TW: 來源
+  target:
+    en: Target
+    zh-CN: 目标
+    zh-TW: 目標
+  pick_target:
+    en: Choose a connection
+    zh-CN: 选择连接
+    zh-TW: 選擇連線
+  mode:
+    en: If the table exists
+    zh-CN: 目标表已存在时
+    zh-TW: 目標資料表已存在時
+  mode_tooltip:
+    en: What to do with each table in the target database
+    zh-CN: 目标库里每张表怎么处理
+    zh-TW: 目標資料庫裡每張資料表怎麼處理
+  mode_create:
+    en: Fail that table
+    zh-CN: 这张表报错
+    zh-TW: 這張資料表報錯
+  mode_createOrAppend:
+    en: Append rows
+    zh-CN: 追加数据
+    zh-TW: 追加資料
+  mode_append:
+    en: Append only
+    zh-CN: 只追加到已有表
+    zh-TW: 只追加到既有資料表
+  mode_recreate:
+    en: Drop and recreate
+    zh-CN: 删除后重建
+    zh-TW: 刪除後重建
+  start:
+    en: Start Copy
+    zh-CN: 开始迁移
+    zh-TW: 開始遷移
+  cancel:
+    en: Stop
+    zh-CN: 停止
+    zh-TW: 停止
+  include_indexes:
+    en: Indexes
+    zh-CN: 索引
+    zh-TW: 索引
+  include_fks:
+    en: Foreign keys
+    zh-CN: 外键
+    zh-TW: 外鍵
+  stop_on_error:
+    en: Stop at the first error
+    zh-CN: 出错即停
+    zh-TW: 出錯即停
+  action_create:
+    en: Create
+    zh-CN: 新建
+    zh-TW: 新建
+  action_append:
+    en: Append
+    zh-CN: 追加
+    zh-TW: 追加
+  action_recreate:
+    en: Drop and recreate
+    zh-CN: 删除重建
+    zh-TW: 刪除重建
+  rows_est:
+    en: "~%{n} rows"
+    zh-CN: "约 %{n} 行"
+    zh-TW: "約 %{n} 列"
+  rows:
+    en: "%{n} rows"
+    zh-CN: "%{n} 行"
+    zh-TW: "%{n} 列"
+  status_pending:
+    en: Waiting
+    zh-CN: 等待中
+    zh-TW: 等待中
+  status_running:
+    en: Copying
+    zh-CN: 复制中
+    zh-TW: 複製中
+  status_done:
+    en: Done
+    zh-CN: 完成
+    zh-TW: 完成
+  status_failed:
+    en: Failed
+    zh-CN: 失败
+    zh-TW: 失敗
+  status_cancelled:
+    en: Stopped
+    zh-CN: 已停止
+    zh-TW: 已停止
+  status_skipped:
+    en: Not started
+    zh-CN: 未开始
+    zh-TW: 未開始
+  search:
+    en: Search tables
+    zh-CN: 搜索表
+    zh-TW: 搜尋資料表
+  select_all:
+    en: Select all
+    zh-CN: 全选
+    zh-TW: 全選
+  selected:
+    en: "%{n} of %{total} selected"
+    zh-CN: "已选 %{n} / %{total}"
+    zh-TW: "已選 %{n} / %{total}"
+  target_table:
+    en: Target table
+    zh-CN: 目标表名
+    zh-TW: 目標資料表名稱
+  col_name:
+    en: Column
+    zh-CN: 列
+    zh-TW: 欄位
+  col_source_type:
+    en: Source type
+    zh-CN: 源类型
+    zh-TW: 來源類型
+  col_target_type:
+    en: Target type
+    zh-CN: 目标类型
+    zh-TW: 目標類型
+  col_pk:
+    en: Primary key
+    zh-CN: 主键
+    zh-TW: 主鍵
+  col_auto_inc:
+    en: Auto-increment
+    zh-CN: 自增
+    zh-TW: 自動遞增
+  col_skipped:
+    en: Not in target table, skipped
+    zh-CN: 目标表里没有,不复制
+    zh-TW: 目標資料表裡沒有,不複製
+  col_overridden:
+    en: "Changed (was %{mapped})"
+    zh-CN: "已改(原为 %{mapped})"
+    zh-TW: "已改(原為 %{mapped})"
+  summary_running:
+    en: "Copying %{table} · %{n} of %{total} tables done"
+    zh-CN: "正在复制 %{table} · 已完成 %{n} / %{total} 张表"
+    zh-TW: "正在複製 %{table} · 已完成 %{n} / %{total} 張資料表"
+  summary_done:
+    en: "%{done} done, %{failed} failed, %{cancelled} stopped, %{skipped} not started · %{secs} s"
+    zh-CN: "完成 %{done} 张,失败 %{failed} 张,停止 %{cancelled} 张,未开始 %{skipped} 张 · 用时 %{secs} 秒"
+    zh-TW: "完成 %{done} 張,失敗 %{failed} 張,停止 %{cancelled} 張,未開始 %{skipped} 張 · 用時 %{secs} 秒"
+  confirm_title:
+    en: Copy into this database?
+    zh-CN: 确认写入目标库?
+    zh-TW: 確認寫入目標資料庫?
+  confirm_target:
+    en: "Target: %{name}"
+    zh-CN: "目标:%{name}"
+    zh-TW: "目標:%{name}"
+  confirm_tables:
+    en: "%{n} tables will be written."
+    zh-CN: "将写入 %{n} 张表。"
+    zh-TW: "將寫入 %{n} 張資料表。"
+  confirm_recreate:
+    en: "These tables will be dropped first and their data lost: %{tables}"
+    zh-CN: "以下表会先删除,原有数据丢失:%{tables}"
+    zh-TW: "以下資料表會先刪除,原有資料遺失:%{tables}"
+  confirm_cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-TW: 取消
+  confirm_ok:
+    en: Copy
+    zh-CN: 开始迁移
+    zh-TW: 開始遷移
+  empty:
+    en: Select the tables to copy on the left
+    zh-CN: 在左侧勾选要迁移的表
+    zh-TW: 在左側勾選要遷移的資料表
+  planning:
+    en: Reading structure…
+    zh-CN: 正在读取结构…
+    zh-TW: 正在讀取結構…
+  pick_table:
+    en: Select a table to see its columns
+    zh-CN: 选一张表查看列映射
+    zh-TW: 選一張資料表查看欄位對應
+  script:
+    en: Statements run on the target
+    zh-CN: 目标库上要执行的语句
+    zh-TW: 目標資料庫上要執行的語句
+  toast_done:
+    en: "Copy finished: %{done} tables"
+    zh-CN: "迁移完成:%{done} 张表"
+    zh-TW: "遷移完成:%{done} 張資料表"
+  toast_partial:
+    en: "Copy finished with errors: %{done} done, %{failed} failed"
+    zh-CN: "迁移结束,有错误:完成 %{done} 张,失败 %{failed} 项"
+    zh-TW: "遷移結束,有錯誤:完成 %{done} 張,失敗 %{failed} 項"
+  toast_cancelled:
+    en: "Copy stopped: %{done} tables done"
+    zh-CN: "迁移已停止:已完成 %{done} 张表"
+    zh-TW: "遷移已停止:已完成 %{done} 張資料表"
+  toast_error:
+    en: "Copy failed: %{error}"
+    zh-CN: "迁移失败:%{error}"
+    zh-TW: "遷移失敗:%{error}"
+  notify_body:
+    en: "%{source} → %{target}"
+    zh-CN: "%{source} → %{target}"
+    zh-TW: "%{source} → %{target}"

@@ -152,7 +152,7 @@ impl Fk {
         format!("({}) → {}({})", self.columns.join(", "), self.ref_table, self.ref_columns.join(", "))
     }
 
-    fn add_sql(&self, table: &str, d: Dialect) -> String {
+    pub(crate) fn add_sql(&self, table: &str, d: Dialect) -> String {
         let cols = |v: &[String]| v.iter().map(|c| ident(c, d)).collect::<Vec<_>>().join(", ");
         let mut s = format!(
             "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}",
@@ -182,7 +182,7 @@ impl Fk {
 }
 
 /// 只认这几种外键动作(来自数据库的值,写进脚本前白名单校验)。
-fn fk_action(a: &str) -> Option<&'static str> {
+pub(crate) fn fk_action(a: &str) -> Option<&'static str> {
     ["NO ACTION", "CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT"].into_iter().find(|x| *x == a)
 }
 
@@ -768,6 +768,42 @@ fn upper_action(a: &str) -> String {
     if a.is_empty() { "NO ACTION".into() } else { a }
 }
 
+/// 整库外键(约束, 表, 列, 被引表, 被引列, ON DELETE, ON UPDATE),复合外键按列序展开。
+/// SQLite 的外键没有名字:按表内序号合成。
+pub(crate) fn fk_sql(d: Dialect) -> &'static str {
+    match d {
+        Dialect::Pg => "SELECT con.conname, rel.relname, att.attname, frel.relname, fatt.attname, \
+                con.confdeltype::text, con.confupdtype::text \
+                FROM pg_constraint con \
+                JOIN pg_class rel ON rel.oid = con.conrelid \
+                JOIN pg_class frel ON frel.oid = con.confrelid \
+                JOIN pg_namespace ns ON ns.oid = rel.relnamespace \
+                CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, fattnum, ord) \
+                JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k.attnum \
+                JOIN pg_attribute fatt ON fatt.attrelid = con.confrelid AND fatt.attnum = k.fattnum \
+                WHERE con.contype = 'f' AND ns.nspname = 'public' \
+                ORDER BY rel.relname, con.conname, k.ord",
+        Dialect::Mysql => "SELECT k.CONSTRAINT_NAME, k.TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, \
+                k.REFERENCED_COLUMN_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
+                FROM information_schema.KEY_COLUMN_USAGE k \
+                JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+                  ON rc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND rc.TABLE_NAME = k.TABLE_NAME \
+                WHERE k.TABLE_SCHEMA = DATABASE() AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+                ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
+        Dialect::Sqlite => "SELECT 'fk_' || m.name || '_' || f.id, m.name, f.\"from\", f.\"table\", f.\"to\", \
+                f.on_delete, f.on_update FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f \
+                WHERE m.type = 'table' ORDER BY m.name, f.id, f.seq",
+    }
+}
+
+/// [`fk_sql`] 的结果按表聚成外键列表(动作规范成大写关键字)。
+pub(crate) fn fks_from_rows(d: Dialect, rows: &Rows) -> BTreeMap<String, Vec<Fk>> {
+    match d {
+        Dialect::Pg => group_fks(rows, pg_fk_action),
+        _ => group_fks(rows, upper_action),
+    }
+}
+
 /// 视图、触发器、外键与表注释。
 async fn extras(state: &AppState, kind: &DbKind, id: &str, d: Dialect) -> AppResult<Extras> {
     let mut x = Extras::default();
@@ -782,18 +818,7 @@ async fn extras(state: &AppState, kind: &DbKind, id: &str, d: Dialect) -> AppRes
                 WHERE NOT t.tgisinternal AND n.nspname = 'public' ORDER BY 1").await? {
                 x.triggers.insert(cell(&r, 0), Trigger { table: cell(&r, 1), sql: cell(&r, 2) });
             }
-            let fk = rows(state, kind, id, "SELECT con.conname, rel.relname, att.attname, frel.relname, fatt.attname, \
-                con.confdeltype::text, con.confupdtype::text \
-                FROM pg_constraint con \
-                JOIN pg_class rel ON rel.oid = con.conrelid \
-                JOIN pg_class frel ON frel.oid = con.confrelid \
-                JOIN pg_namespace ns ON ns.oid = rel.relnamespace \
-                CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, fattnum, ord) \
-                JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k.attnum \
-                JOIN pg_attribute fatt ON fatt.attrelid = con.confrelid AND fatt.attnum = k.fattnum \
-                WHERE con.contype = 'f' AND ns.nspname = 'public' \
-                ORDER BY rel.relname, con.conname, k.ord").await?;
-            x.fks = group_fks(&fk, pg_fk_action);
+            x.fks = fks_from_rows(d, &rows(state, kind, id, fk_sql(d)).await?);
             for r in rows(state, kind, id, "SELECT c.relname, obj_description(c.oid, 'pg_class') FROM pg_class c \
                 JOIN pg_namespace n ON n.oid = c.relnamespace \
                 WHERE c.relkind IN ('r', 'p') AND n.nspname = 'public' AND obj_description(c.oid, 'pg_class') IS NOT NULL").await? {
@@ -824,14 +849,7 @@ async fn extras(state: &AppState, kind: &DbKind, id: &str, d: Dialect) -> AppRes
                 );
                 x.triggers.insert(name, Trigger { table, sql });
             }
-            let fk = rows(state, kind, id, "SELECT k.CONSTRAINT_NAME, k.TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, \
-                k.REFERENCED_COLUMN_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
-                FROM information_schema.KEY_COLUMN_USAGE k \
-                JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
-                  ON rc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND rc.TABLE_NAME = k.TABLE_NAME \
-                WHERE k.TABLE_SCHEMA = DATABASE() AND k.REFERENCED_TABLE_NAME IS NOT NULL \
-                ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION").await?;
-            x.fks = group_fks(&fk, upper_action);
+            x.fks = fks_from_rows(d, &rows(state, kind, id, fk_sql(d)).await?);
             for r in rows(state, kind, id, "SELECT TABLE_NAME, TABLE_COMMENT FROM information_schema.TABLES \
                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_COMMENT <> ''").await? {
                 x.table_comments.insert(cell(&r, 0), cell(&r, 1));
@@ -845,10 +863,7 @@ async fn extras(state: &AppState, kind: &DbKind, id: &str, d: Dialect) -> AppRes
                 x.triggers.insert(cell(&r, 0), Trigger { table: cell(&r, 1), sql: cell(&r, 2) });
             }
             // SQLite 的外键没有名字:按表内序号合成
-            let fk = rows(state, kind, id, "SELECT 'fk_' || m.name || '_' || f.id, m.name, f.\"from\", f.\"table\", f.\"to\", \
-                f.on_delete, f.on_update FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f \
-                WHERE m.type = 'table' ORDER BY m.name, f.id, f.seq").await?;
-            x.fks = group_fks(&fk, upper_action);
+            x.fks = fks_from_rows(d, &rows(state, kind, id, fk_sql(d)).await?);
         }
     }
     Ok(x)

@@ -25,6 +25,8 @@ import { JournalView } from "./Journal";
 import { SchemaDiff } from "./SchemaDiff";
 import { DataDiff } from "./DataDiff";
 import { isDataDiffModel } from "./dataDiffModel";
+import { Transfer } from "./Transfer";
+import { isTransferModel } from "./transferModel";
 import { advisorModelOf } from "./advisorModel";
 import { IndexAdvisor } from "./IndexAdvisor";
 import { RedisInsight } from "./RedisInsight";
@@ -138,6 +140,7 @@ export function TabBody(props: { tab: WorkTab }) {
   if (props.tab.kind === "diag") return <Diagnostics connId={props.tab.connId} />;
   if (props.tab.kind === "diff") return <SchemaDiff connId={props.tab.connId} />;
   if (props.tab.kind === "ddiff" && isDataDiffModel(props.tab.state)) return <DataDiff m={props.tab.state} />;
+  if (props.tab.kind === "xfer" && isTransferModel(props.tab.state)) return <Transfer m={props.tab.state} />;
   if (props.tab.kind === "index") {
     const am = advisorModelOf(props.tab);
     return am ? <IndexAdvisor m={am} /> : <Placeholder icon="scan-search" text={t("erd.wip")} />;

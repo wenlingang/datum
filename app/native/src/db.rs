@@ -635,6 +635,35 @@ impl Db {
         Ok(())
     }
 
+    /// 跨库迁移:规划(只读两边的结构)
+    /// `{ sourceKind, targetKind, targetEnv, tables, foreignKeys, sql, destructive, needsConfirm, blocked }`。
+    pub async fn transfer_plan(opts: JsonValue) -> Result<JsonValue, String> {
+        let opts: datum_core::transfer::Options = from(opts, "opts")?;
+        spawn(async move { service::transfer_plan(&state(), &opts).await })
+            .await?
+            .map_err(err)
+            .and_then(json)
+    }
+
+    /// 跨库迁移:后台开始,返回任务 id;用 `transfer_progress` 轮询。
+    pub async fn transfer_start(opts: JsonValue) -> Result<String, String> {
+        let opts: datum_core::transfer::Options = from(opts, "opts")?;
+        spawn(async move { service::transfer_start(&state(), opts).await })
+            .await?
+            .map_err(err)
+    }
+
+    /// 迁移进度 `{ tables, current, done, cancelled, error, fkErrors, ms }`;任务不存在为 null。
+    pub fn transfer_progress(job: String) -> Result<JsonValue, String> {
+        json(service::transfer_progress(&state(), &job))
+    }
+
+    /// 取消迁移:当前表回滚,已完成的表保留。
+    pub fn transfer_cancel(job: String) -> Result<(), String> {
+        service::transfer_cancel(&state(), &job);
+        Ok(())
+    }
+
     /// 数据对比的同步脚本(让目标表与源表一致);`include_deletes` 为 false 时 DELETE 被注释。
     pub fn data_diff_script(job: String, include_deletes: bool) -> Result<String, String> {
         state().data_diffs.script(&job, include_deletes).map_err(err)

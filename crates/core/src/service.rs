@@ -1062,6 +1062,26 @@ pub fn sqlite_import_cancel(state: &AppState, id: &str) {
     state.sqlite_imports.cancel(id)
 }
 
+/// 跨库数据迁移:规划(只读两边的结构),给出每张表的目标结构、类型映射、提示与预览 SQL。
+pub async fn transfer_plan(state: &AppState, opts: &crate::transfer::Options) -> AppResult<crate::transfer::TransferPlan> {
+    crate::transfer::plan(state, opts).await
+}
+
+/// 跨库数据迁移:后台开始,返回任务 id(用 `transfer_progress` 轮询)。
+pub async fn transfer_start(state: &AppState, opts: crate::transfer::Options) -> AppResult<String> {
+    state.transfers.start(state, opts).await
+}
+
+/// 迁移进度;任务不存在为 None。
+pub fn transfer_progress(state: &AppState, job: &str) -> Option<crate::transfer::run::Progress> {
+    state.transfers.progress(job)
+}
+
+/// 取消迁移:当前表的事务回滚,已完成的表保留。
+pub fn transfer_cancel(state: &AppState, job: &str) {
+    state.transfers.cancel(job)
+}
+
 /// 查看分析排行榜里的 key(集群模式下 `node` 是它所在的主节点)。
 pub async fn redis_key_on(state: &AppState, id: &str, node: Option<&str>, key: &str) -> AppResult<rds::client::KeyValue> {
     state.redis_pool.get_value_on(id, node, key).await

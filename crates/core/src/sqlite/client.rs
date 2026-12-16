@@ -32,7 +32,7 @@ pub struct SessionFlags {
 
 /// 把一个单元格的值统一成字符串(NULL → None)。二进制 BLOB 按 lossy UTF-8 呈现,
 /// 与 Redis 侧对二进制值的处理一致。
-fn cell(v: ValueRef<'_>) -> Option<String> {
+pub(crate) fn cell(v: ValueRef<'_>) -> Option<String> {
     match v {
         ValueRef::Null => None,
         ValueRef::Integer(i) => Some(i.to_string()),

@@ -52,6 +52,9 @@ import type {
   DataDiffProgress,
   DataDiffSide,
   DataDiffSpec,
+  TransferOptions,
+  TransferPlan,
+  TransferProgress,
   AlterOutcome,
   AlterPlan,
   AlterScript,
@@ -257,6 +260,12 @@ export const db = {
   dataDiffClose: (job: string) => Db.dataDiffClose(job) as void,
   /** 同步脚本(让目标表与源表一致);includeDeletes 为 false 时 DELETE 被注释。 */
   dataDiffScript: (job: string, includeDeletes: boolean) => Db.dataDiffScript(job, includeDeletes) as string,
+  /** 跨库迁移:规划(只读两边的结构),给出目标结构、类型映射、提示与预览脚本。 */
+  transferPlan: async (opts: TransferOptions) => (await Db.transferPlan(opts)) as TransferPlan,
+  /** 跨库迁移:后台开始,返回任务 id;用 transferProgress 轮询。 */
+  transferStart: (opts: TransferOptions) => Db.transferStart(opts) as Promise<string>,
+  transferProgress: (job: string) => Db.transferProgress(job) as TransferProgress | null,
+  transferCancel: (job: string) => Db.transferCancel(job) as void,
   /** 执行计划(树 + 原始输出);`analyze` 会真正执行,只接受只读语句。 */
   explainPlan: async (kind: DbKind, id: string, sql: string, analyze: boolean) =>
     (await Db.explainPlan(kind, id, sql, analyze)) as Plan,

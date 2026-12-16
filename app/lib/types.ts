@@ -1148,6 +1148,105 @@ export interface DataDiffProgress {
   report: DataDiffReport | null;
 }
 
+/** 跨库迁移:目标表已存在 / 不存在时怎么办。 */
+export type TransferMode = "create" | "createOrAppend" | "append" | "recreate";
+
+/** 迁移的一张表;`types` 为列名 → 手动改写的目标类型。 */
+export interface TransferTableChoice {
+  source: string;
+  target?: string | null;
+  mode?: TransferMode | null;
+  types?: Record<string, string>;
+}
+
+/** 一次迁移的选项(规划与执行用同一份)。 */
+export interface TransferOptions {
+  sourceId: string;
+  targetId: string;
+  tables: TransferTableChoice[];
+  mode: TransferMode;
+  includeIndexes: boolean;
+  includeForeignKeys: boolean;
+  batchSize?: number;
+  stopOnError: boolean;
+  /** 界面已确认写入 staging / prod */
+  confirmed: boolean;
+}
+
+export type TransferAction = "create" | "append" | "recreate";
+
+export interface TransferColumnPlan {
+  name: string;
+  targetName: string;
+  sourceType: string;
+  /** 实际使用的目标类型(含手动改写) */
+  targetType: string;
+  /** 自动映射出的类型 */
+  mappedType: string;
+  notNull: boolean;
+  autoInc: boolean;
+  default: string | null;
+  /** 追加时目标表里没有这一列,不复制 */
+  skipped: boolean;
+}
+
+export interface TransferTablePlan {
+  source: string;
+  target: string;
+  action: TransferAction;
+  targetExists: boolean;
+  columns: TransferColumnPlan[];
+  pk: string[];
+  createSql: string;
+  warnings: string[];
+  skippedColumns: string[];
+  estRows: number | null;
+  /** 规划时就知道做不了的原因 */
+  error: string | null;
+}
+
+/** 迁移规划:表按外键依赖排好序(被引用的在前)。 */
+export interface TransferPlan {
+  sourceKind: DbKind;
+  targetKind: DbKind;
+  targetEnv: Env;
+  tables: TransferTablePlan[];
+  foreignKeys: { table: string; sql: string }[];
+  /** 目标库上要执行的结构语句(数据复制以注释标出) */
+  sql: string;
+  destructive: boolean;
+  needsConfirm: boolean;
+  /** 不允许执行的原因(prod 上删除重建) */
+  blocked: string | null;
+}
+
+export type TransferStatus = "pending" | "running" | "done" | "failed" | "cancelled" | "skipped";
+
+export interface TransferTableProgress {
+  source: string;
+  target: string;
+  action: TransferAction;
+  status: TransferStatus;
+  rows: number;
+  total: number | null;
+  ms: number;
+  warnings: string[];
+  error: string | null;
+}
+
+/** 迁移后台任务的进度。 */
+export interface TransferProgress {
+  tables: TransferTableProgress[];
+  /** 正在复制的表(下标) */
+  current: number | null;
+  done: boolean;
+  cancelled: boolean;
+  /** 整体失败(连不上等) */
+  error: string | null;
+  fkErrors: string[];
+  ms: number;
+}
+
 /** SQLite 连接上会被脚本改动的设置(多语句执行出错后按它恢复)。 */
 export interface SqliteSessionFlags {
   legacyAlterTable: boolean;

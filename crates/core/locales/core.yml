@@ -1144,3 +1144,156 @@ core:
         en: "Couldn't read the AI reply as index suggestions."
         zh-CN: "看不懂 AI 的回复,没能得到索引建议。"
         zh-TW: "看不懂 AI 的回覆,沒能得到索引建議。"
+  transfer:
+    no_tables:
+      en: "Choose at least one table to transfer"
+      zh-CN: "至少选一张要迁移的表"
+      zh-TW: "至少選一張要遷移的資料表"
+    table_not_found:
+      en: "Table %{table} doesn't exist in the source database"
+      zh-CN: "源库里没有表 %{table}"
+      zh-TW: "來源資料庫裡沒有資料表 %{table}"
+    same_table:
+      en: "The target is the source table itself (%{table}); give it another name"
+      zh-CN: "目标就是源表本身(%{table}),请换一个表名"
+      zh-TW: "目標就是來源資料表本身(%{table}),請換一個表名"
+    target_is_source:
+      en: "%{table} is also being copied from in this database; give the target another name"
+      zh-CN: "%{table} 也是这次要复制的源表,请给目标换一个表名"
+      zh-TW: "%{table} 也是這次要複製的來源資料表,請給目標換一個表名"
+    internal_error:
+      en: "The copy stopped on an internal error; tables already copied are kept"
+      zh-CN: "迁移因内部错误中止,已完成的表保留"
+      zh-TW: "遷移因內部錯誤中止,已完成的資料表保留"
+    target_taken:
+      en: "Another selected table is already copied into %{table}; give this one another name"
+      zh-CN: "已有另一张选中的表写入 %{table},请给这张表换一个目标名"
+      zh-TW: "已有另一張選中的資料表寫入 %{table},請給這張資料表換一個目標名"
+    target_exists:
+      en: "Table %{table} already exists in the target; choose \"Create If Missing, Else Append\", \"Append\" or another name"
+      zh-CN: "目标库里已有表 %{table};可改用「不存在则新建,否则追加」「追加」或换个表名"
+      zh-TW: "目標資料庫裡已有資料表 %{table};可改用「不存在則新建,否則追加」「追加」或換個表名"
+    target_missing:
+      en: "Table %{table} doesn't exist in the target, so there's nothing to append to"
+      zh-CN: "目标库里没有表 %{table},无法追加"
+      zh-TW: "目標資料庫裡沒有資料表 %{table},無法追加"
+    no_matching_columns:
+      en: "None of the columns match the existing table %{table} by name"
+      zh-CN: "没有一列能按列名对上已有的表 %{table}"
+      zh-TW: "沒有一欄能按欄名對上已有的資料表 %{table}"
+    prod_recreate_blocked:
+      en: "\"Drop and Recreate\" isn't allowed on a production target. Use \"Create\" or \"Append\", or drop the tables yourself first."
+      zh-CN: "生产库不允许「删除后重建」。请改用「新建」或「追加」,或先自行删表。"
+      zh-TW: "正式環境不允許「刪除後重建」。請改用「新建」或「追加」,或先自行刪表。"
+    needs_confirm:
+      en: "Writing into a staging or production database must be confirmed first"
+      zh-CN: "写入 staging / 生产库需要先确认"
+      zh-TW: "寫入 staging / 正式環境資料庫需要先確認"
+    cancelled:
+      en: "Transfer cancelled"
+      zh-CN: "迁移已取消"
+      zh-TW: "遷移已取消"
+    index_failed:
+      en: "Couldn't create an index: %{error}"
+      zh-CN: "建索引失败:%{error}"
+      zh-TW: "建立索引失敗:%{error}"
+    serial_failed:
+      en: "Couldn't move the auto-increment of %{column} past the copied rows: %{error}"
+      zh-CN: "没能把 %{column} 的自增值拨到已复制数据之后:%{error}"
+      zh-TW: "沒能把 %{column} 的自動遞增值調到已複製資料之後:%{error}"
+    fk_failed:
+      en: "Couldn't add a foreign key on %{table}: %{error}"
+      zh-CN: "给 %{table} 加外键失败:%{error}"
+      zh-TW: "給 %{table} 加外鍵失敗:%{error}"
+    warn_downgrade:
+      en: "%{column}: %{from} → %{to} (%{why})"
+      zh-CN: "%{column}:%{from} → %{to}(%{why})"
+      zh-TW: "%{column}:%{from} → %{to}(%{why})"
+    why_utc:
+      en: "time zone dropped, stored as UTC"
+      zh-CN: "不带时区,按 UTC 存"
+      zh-TW: "不帶時區,按 UTC 存"
+    why_precision:
+      en: "precision may change"
+      zh-CN: "精度可能变化"
+      zh-TW: "精度可能變化"
+    why_mysql_key:
+      en: "MySQL keys can't use TEXT / BLOB; longer values will fail"
+      zh-CN: "MySQL 的主键不能用 TEXT / BLOB,更长的值会写入失败"
+      zh-TW: "MySQL 的主鍵不能用 TEXT / BLOB,更長的值會寫入失敗"
+    why_array:
+      en: "arrays are stored as JSON text"
+      zh-CN: "数组存成 JSON 文本"
+      zh-TW: "陣列存成 JSON 文字"
+    why_unsigned:
+      en: "values above 9223372036854775807 lose precision"
+      zh-CN: "超过 9223372036854775807 的值会丢精度"
+      zh-TW: "超過 9223372036854775807 的值會失去精度"
+    why_geometry:
+      en: "geometry is stored as WKT text"
+      zh-CN: "空间数据存成 WKT 文本"
+      zh-TW: "空間資料存成 WKT 文字"
+    warn_unknown:
+      en: "%{column}: unknown type %{from}, copied as text"
+      zh-CN: "%{column}:认不出的类型 %{from},按文本复制"
+      zh-TW: "%{column}:認不出的型別 %{from},按文字複製"
+    warn_default_dropped:
+      en: "%{column}: default %{default} has no equivalent in the target and was dropped"
+      zh-CN: "%{column}:默认值 %{default} 在目标库没有对应写法,已去掉"
+      zh-TW: "%{column}:預設值 %{default} 在目標資料庫沒有對應寫法,已去掉"
+    warn_on_update:
+      en: "%{column}: ON UPDATE clause dropped"
+      zh-CN: "%{column}:去掉了 ON UPDATE 子句"
+      zh-TW: "%{column}:去掉了 ON UPDATE 子句"
+    warn_generated:
+      en: "%{column}: generated column copied as plain values"
+      zh-CN: "%{column}:计算列按普通列复制算好的值"
+      zh-TW: "%{column}:計算欄按一般欄複製算好的值"
+    warn_index_skipped:
+      en: "Index %{index} not copied (expression, partial, full-text or unsupported column type)"
+      zh-CN: "索引 %{index} 没有复制(表达式 / 部分 / 全文索引,或列类型不支持)"
+      zh-TW: "索引 %{index} 沒有複製(表達式 / 部分 / 全文索引,或欄位型別不支援)"
+    warn_fk_skipped:
+      en: "Foreign key %{name} not added: %{table} isn't part of this transfer"
+      zh-CN: "外键 %{name} 没有加:被引用的 %{table} 不在本次迁移里"
+      zh-TW: "外鍵 %{name} 沒有加:被參照的 %{table} 不在本次遷移裡"
+    warn_index_prefix:
+      en: "Index %{index}: MySQL indexes only the first 191 characters of %{column}"
+      zh-CN: "索引 %{index}:MySQL 只对 %{column} 的前 191 个字符建索引"
+      zh-TW: "索引 %{index}:MySQL 只對 %{column} 的前 191 個字元建立索引"
+    warn_nulled:
+      en: "%{count} values can't be stored in the target (zero dates, infinity, NaN) and were written as NULL"
+      zh-CN: "%{count} 个值目标库存不下(零日期、无穷大、NaN),写成了 NULL"
+      zh-TW: "%{count} 個值目標資料庫存不下(零日期、無窮大、NaN),寫成了 NULL"
+    preview_header:
+      en: "Data transfer: %{source} → %{target} (%{count} tables)"
+      zh-CN: "数据迁移:%{source} → %{target}(%{count} 张表)"
+      zh-TW: "資料遷移:%{source} → %{target}(%{count} 張表)"
+    preview_drops:
+      en: "Drop the tables to recreate (dependents first)"
+      zh-CN: "删除要重建的表(引用方先删)"
+      zh-TW: "刪除要重建的資料表(參照方先刪)"
+    preview_table_error:
+      en: "%{table}: %{error}"
+      zh-CN: "%{table}:%{error}"
+      zh-TW: "%{table}:%{error}"
+    preview_create:
+      en: "%{source} → %{target}: create, ~%{rows} rows"
+      zh-CN: "%{source} → %{target}:新建,约 %{rows} 行"
+      zh-TW: "%{source} → %{target}:新建,約 %{rows} 列"
+    preview_append:
+      en: "%{source} → %{target}: append to the existing table, ~%{rows} rows"
+      zh-CN: "%{source} → %{target}:追加到已有的表,约 %{rows} 行"
+      zh-TW: "%{source} → %{target}:追加到已有的資料表,約 %{rows} 列"
+    preview_recreate:
+      en: "%{source} → %{target}: drop and recreate, ~%{rows} rows"
+      zh-CN: "%{source} → %{target}:删除后重建,约 %{rows} 行"
+      zh-TW: "%{source} → %{target}:刪除後重建,約 %{rows} 列"
+    preview_copy:
+      en: "data copied in batches, one transaction per table"
+      zh-CN: "分批复制数据,每张表一个事务"
+      zh-TW: "分批複製資料,每張表一個交易"
+    preview_fks:
+      en: "Foreign keys (after all data is copied)"
+      zh-CN: "外键(全部数据复制完后)"
+      zh-TW: "外鍵(全部資料複製完後)"

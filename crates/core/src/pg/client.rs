@@ -96,7 +96,7 @@ pub struct PgPool {
 /// tokio-postgres 的 Display 只输出错误类别(如 "db error"),服务器的真实报错
 /// (DbError,含 "syntax error"、"permission denied" 等)只在 source 链里。
 /// 展开整条链,拼成 "db error: ERROR: relation ... does not exist" 形态。
-fn describe(e: &tokio_postgres::Error) -> String {
+pub(crate) fn describe(e: &tokio_postgres::Error) -> String {
     use std::error::Error as _;
     let mut s = e.to_string();
     let mut src = e.source();
@@ -473,6 +473,15 @@ impl PgPool {
         let mut aux = conn.aux().await?;
         let client = aux.as_mut().expect("aux 已建立");
         run_read_only(client, sql, max_rows, timeout_ms).await
+    }
+
+    /// 按该连接的配置另建一条独立会话(数据迁移:长时间的读写不占用户会话与辅助会话)。
+    /// 返回的 Client 归调用方,丢弃即断开。
+    pub async fn dedicated(&self, id: &str) -> AppResult<Client> {
+        let conn = self.get(id)?;
+        dial(&conn.config, &conn.target, conn.ssl).await.map_err(|e| {
+            AppError::new(ErrorKind::Connection, t!("core.err.connect_failed", db = "PostgreSQL")).with_detail(e)
+        })
     }
 }
 

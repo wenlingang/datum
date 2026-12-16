@@ -9,7 +9,7 @@ import { type Connection, type DbKind, supportsSql } from "../lib/types";
 import { activate, conns, loadDatabases, loadTables, refreshTables } from "../store/conns";
 import { toast } from "../store/toast";
 import { workspace } from "../store/workspace";
-import { openDataDiff, openDiagnostics, openJournal, openRedisInsight, openRedisLive, openRedisLua, openSchemaDiff, openTable } from "../tab";
+import { openDataDiff, openDiagnostics, openJournal, openRedisInsight, openRedisLive, openRedisLua, openSchemaDiff, openTable, openTransfer } from "../tab";
 import { NewKeyDialog } from "../tab/RedisKeyEditor";
 import { MiddleEllipsis } from "../ui/ellipsis";
 import { color, EnvBadge, envLabel, envToken, Icon, IconButton, type IconName, SearchField, tip } from "../ui/kit";
@@ -74,6 +74,7 @@ function ConnMenuItems(props: { conn: Connection }) {
         <MItem label={t("sidebar.export_database")} onSelect={() => void exportDatabase(c.id)} />
         <MItem label={t("sidebar.schema_diff")} onSelect={() => openSchemaDiff(c.id)} />
         <MItem label={t("sidebar.data_diff")} onSelect={() => openDataDiff(c.id)} />
+        <MItem label={t("sidebar.transfer")} onSelect={() => openTransfer(c.id)} />
       </If>
       <MItem label={t("journal.menu")} onSelect={() => openJournal(c.id)} />
       <MSep />
@@ -97,6 +98,7 @@ function TableMenuItems(props: { connId: string; kind: DbKind; table: string }) 
       <MItem label={t("workspace.copy_table_name")} onSelect={() => void copyText(table)} />
       <MItem label={t("sidebar.view_ddl")} onSelect={() => void showDdl(connId, table)} />
       <MItem label={t("sidebar.data_diff_table")} onSelect={() => openDataDiff(connId, table)} />
+      <MItem label={t("sidebar.transfer_table")} onSelect={() => openTransfer(connId, table)} />
       <If when={kind === "sqlite"}>
         <MItem label={t("sidebar.alter_table")} onSelect={() => showAlterTable(connId, table)} />
       </If>
