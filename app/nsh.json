@@ -1,8 +1,8 @@
 {
   "name": "Datum",
   "id": "com.dbstudio.app",
-  "version": "0.2.7",
-  "build": 10,
+  "version": "0.2.8",
+  "build": 11,
   "icon": "assets/app-icon.png",
   "appearance": "system",
   "rust": "native",
