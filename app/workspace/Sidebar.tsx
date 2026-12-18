@@ -159,6 +159,14 @@ function Rail() {
                       class="pointer-events-none absolute -bottom-[3px] -right-[3px] size-[10px] rounded-full border-2 border-rail"
                       style={{ backgroundColor: color(envToken(c().env)) }}
                     />
+                    {/* 用户会话断了:右上角红点(右下角的环境色不变) */}
+                    <If when={conns.state(c().id) === "lost"}>
+                      <View
+                        testID={`rail-lost:${c().id}`}
+                        class="pointer-events-none absolute -top-[3px] -right-[3px] size-[10px] rounded-full border-2 border-rail"
+                        style={{ backgroundColor: color("negative") }}
+                      />
+                    </If>
                   </Button>
                 </View>
               }>

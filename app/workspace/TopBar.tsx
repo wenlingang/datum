@@ -12,6 +12,10 @@ import { toggleAi, toggleSidebar, workspace } from "../store/workspace";
 import { BrandLine, BrandWash, Dot, Icon, IconButton, tip, VSep } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import { copyText } from "./ops";
+import { conns } from "../store/conns";
+
+/** 当前连接状态 → 顶栏圆点颜色(none = 选中了但从未连接)。 */
+const STATE_DOT = { connected: "success", connecting: "fg-faint", lost: "negative", none: "fg-faint" } as const;
 
 /** 面包屑里的库名:SQLite 显示文件名,Redis 显示 db 编号。 */
 export function headDbLabel(c: Connection): string {
@@ -33,7 +37,7 @@ function PathPill() {
       testID="conn-path"
       class="h-7 min-w-0 shrink flex-row items-center gap-2 overflow-hidden rounded-full border border-border bg-raised px-3"
     >
-      <Dot color={head() ? "success" : "fg-faint"} />
+      <Dot color={head() ? STATE_DOT[conns.state(head()!.id) ?? "none"] : "fg-faint"} />
       <If
         when={head()}
         else={<Text class={`line-clamp-1 ${FS.sm} text-muted-foreground`}>{t("workspace.not_connected")}</Text>}

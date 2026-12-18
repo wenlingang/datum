@@ -32,9 +32,15 @@ pub fn state() -> Arc<AppState> {
 
 type JsResult = Result<Value, String>;
 
-/// core 错误 → 给用户看的文案。
+/// 断线错误的前缀标记:界面据此识别(`isConnectionLost`),显示前由 `errorText` 去掉。
+pub const LOST_MARK: &str = "\u{1}lost\u{1}";
+
+/// core 错误 → 给用户看的文案;用户会话断线的带上 [`LOST_MARK`]。
 pub fn err(e: AppError) -> String {
-    e.display()
+    match e.kind {
+        datum_core::error::ErrorKind::ConnectionLost => format!("{LOST_MARK}{}", e.display()),
+        _ => e.display(),
+    }
 }
 
 /// 序列化结果;序列化失败(理论上不会发生)也以错误返回。
@@ -57,3 +63,18 @@ where
 }
 
 use nsh_core::prelude::background;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datum_core::error::ErrorKind;
+
+    #[test]
+    fn err_marks_only_connection_lost() {
+        let lost = err(AppError::connection_lost("broken pipe"));
+        assert!(lost.starts_with(LOST_MARK), "{lost:?}");
+        assert!(lost.ends_with("broken pipe"));
+        let q = err(AppError::new(ErrorKind::Query, "boom"));
+        assert_eq!(q, "boom");
+    }
+}

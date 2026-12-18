@@ -226,7 +226,8 @@ export function ImportDataView(props: { connId: string; running: Signal<boolean>
       started: Date.now(),
     };
     try {
-      await db.connect(conn.kind, conn.id);
+      // 只在从未连接时建立连接:再 connect 会重开文件,编辑器里没提交的事务就没了
+      if (conns.state(conn.id) === undefined) await db.connect(conn.kind, conn.id);
       await db.sqliteImportStart(conn.id, {
         source: source(),
         table: target(),

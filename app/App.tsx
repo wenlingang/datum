@@ -7,7 +7,7 @@ import { t } from "nsh/i18n";
 import { DialogHost } from "./dialogs";
 import { persistSession, restoreSession } from "./tab/session";
 import { loadConversations, persistConversations } from "./store/ai";
-import { reloadConnections } from "./store/conns";
+import { reloadConnections, startWakeChecks } from "./store/conns";
 import { apply as applyPrefs } from "./store/prefs";
 import { dismissNewestToast, dismissToast, setToastsExpanded, toasts, toastsExpanded } from "./store/toast";
 import { CopyButton } from "./ui/error";
@@ -17,6 +17,7 @@ import { Workspace } from "./workspace/Workspace";
 
 applyPrefs();
 reloadConnections();
+startWakeChecks();
 // 恢复上次打开的标签与内容,之后有变化就保存
 restoreSession();
 persistSession();

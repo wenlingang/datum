@@ -34,7 +34,7 @@ import {
   supportsCancel,
   supportsSql,
 } from "../lib/types";
-import { conns, refreshTables } from "../store/conns";
+import { conns, refreshTables, reportError } from "../store/conns";
 import { forgetUndo, recordHistory } from "../store/history";
 import { journalIdsOf, newJournalId, recordWrite } from "../store/journal";
 import { maxRows } from "../store/prefs";
@@ -548,6 +548,7 @@ async function spawnQuery(
     batch(() => {
       m.running.set(false);
       m.err.set(errorText(e));
+      reportError(m.connId, e);
       m.result.set(null);
       m.gridSelection.set(null);
     });
@@ -742,6 +743,7 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
         recordWrite({ connId: m.connId, source: "editor", sql, ok: false, error: errorText(e), elapsedMs: Date.now() - started, batch: batchId });
       }
       if (token !== m.token) return;
+      reportError(m.connId, e);
       out.push({ sql, result: null, error: errorText(e), elapsedMs: null, isQuery, skipped: false });
       failed = true;
     }
@@ -864,6 +866,7 @@ async function runRedis(m: TabModel, cmd: string, skipHistory: boolean) {
     batch(() => {
       m.running.set(false);
       m.err.set(errorText(e));
+      reportError(m.connId, e);
       m.result.set(null);
     });
   }
@@ -937,6 +940,7 @@ async function runExplain(m: TabModel, sql: string, analyze: boolean) {
     batch(() => {
       m.running.set(false);
       m.err.set(errorText(e));
+      reportError(m.connId, e);
       m.result.set(null);
     });
   }
@@ -1042,6 +1046,7 @@ export async function refreshRedisKey(m: TabModel, key: string) {
     batch(() => {
       m.running.set(false);
       m.err.set(errorText(e));
+      reportError(m.connId, e);
     });
   }
 }
@@ -1070,6 +1075,7 @@ async function refreshTable(m: TabModel, table: string) {
     batch(() => {
       m.running.set(false);
       m.err.set(errorText(e));
+      reportError(m.connId, e);
     });
   }
 }
@@ -1140,6 +1146,7 @@ export async function commit(m: TabModel) {
     batch(() => {
       m.running.set(false);
       m.err.set(errorText(e));
+      reportError(m.connId, e);
     });
   }
 }

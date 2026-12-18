@@ -82,6 +82,31 @@ pub(super) fn qerr(e: redis::RedisError) -> AppError {
     AppError::new(ErrorKind::Query, t!("core.err.redis_command_failed")).with_detail(e.to_string())
 }
 
+/// 主连接(编辑器、key 浏览走的那条)上的错误:连接断了归「已断开」(之后一直如此,直到重新连接);
+/// 命令超时只是这一次失败,不算断线。专用连接(集群分析、实时会话、EVAL)用 [`qerr`]。
+pub(super) fn main_err(e: redis::RedisError) -> AppError {
+    if e.is_timeout() {
+        return AppError::new(ErrorKind::Query, t!("core.err.redis_timeout")).with_detail(e.to_string());
+    }
+    if e.is_connection_dropped() || e.is_io_error() {
+        return AppError::connection_lost(e.to_string());
+    }
+    qerr(e)
+}
+
+/// 应用自己发到主连接上的命令最多等多久(命令控制台里用户输入的命令不受限)。
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 集群里别的节点上的连接断了,不代表这个连接断了:降回普通错误。
+fn on_node<T>(node: Option<&str>, r: AppResult<T>) -> AppResult<T> {
+    match r {
+        Err(e) if node.is_some() && e.kind == ErrorKind::ConnectionLost => {
+            Err(AppError::new(ErrorKind::Query, t!("core.err.redis_command_failed")).with_detail(e.detail.unwrap_or(e.message)))
+        }
+        r => r,
+    }
+}
+
 /// 用给定参数尝试建立一次连接以验证可达性与认证(不缓存)。
 /// 构造连接串:redis://[user][:password]@host:port/db;加密用 rediss://。
 /// Redis 无法在同一端口协商加密,「优先」等同不加密;「必须」用 rediss 且不校验证书(#insecure)。
@@ -217,7 +242,7 @@ fn format_reply(v: &redis::Value) -> String {
 /// 读一个 key 的值,统一成表格。集合类最多取 [`MAX_ELEMENTS`] 个元素(hash / set 用 SCAN 分批取,
 /// 不用 HGETALL / SMEMBERS 一次读完),字符串最多 1 MB;超出时 `truncated`。
 async fn read_value(con: &mut MultiplexedConnection, key: &str) -> AppResult<KeyValue> {
-    let t: String = redis::cmd("TYPE").arg(key).query_async(con).await.map_err(qerr)?;
+    let t: String = redis::cmd("TYPE").arg(key).query_async(con).await.map_err(main_err)?;
     let max = MAX_ELEMENTS as i64;
     let mut truncated = false;
     // HSCAN / SSCAN 分批取到上限;返回的是扁平列表
@@ -232,7 +257,7 @@ async fn read_value(con: &mut MultiplexedConnection, key: &str) -> AppResult<Key
                 .arg(200)
                 .query_async(con)
                 .await
-                .map_err(qerr)?;
+                .map_err(main_err)?;
             out.extend(batch);
             cursor = next;
             if out.len() >= cap {
@@ -251,9 +276,9 @@ async fn read_value(con: &mut MultiplexedConnection, key: &str) -> AppResult<Key
             let len: i64 = redis::cmd("STRLEN").arg(key).query_async(con).await.unwrap_or(0);
             let v: Option<Vec<u8>> = if len as usize > MAX_STRING_BYTES {
                 truncated = true;
-                redis::cmd("GETRANGE").arg(key).arg(0).arg(MAX_STRING_BYTES as i64 - 1).query_async(con).await.map_err(qerr)?
+                redis::cmd("GETRANGE").arg(key).arg(0).arg(MAX_STRING_BYTES as i64 - 1).query_async(con).await.map_err(main_err)?
             } else {
-                redis::cmd("GET").arg(key).query_async(con).await.map_err(qerr)?
+                redis::cmd("GET").arg(key).query_async(con).await.map_err(main_err)?
             };
             (vec!["value".into()], vec![vec![v.unwrap_or_default()]])
         }
@@ -268,7 +293,7 @@ async fn read_value(con: &mut MultiplexedConnection, key: &str) -> AppResult<Key
         "list" => {
             let len: i64 = redis::cmd("LLEN").arg(key).query_async(con).await.unwrap_or(0);
             truncated = len > max;
-            let l: Vec<Vec<u8>> = redis::cmd("LRANGE").arg(key).arg(0).arg(max - 1).query_async(con).await.map_err(qerr)?;
+            let l: Vec<Vec<u8>> = redis::cmd("LRANGE").arg(key).arg(0).arg(max - 1).query_async(con).await.map_err(main_err)?;
             (
                 vec!["index".into(), "value".into()],
                 l.into_iter().enumerate().map(|(i, v)| vec![i.to_string().into_bytes(), v]).collect(),
@@ -289,7 +314,7 @@ async fn read_value(con: &mut MultiplexedConnection, key: &str) -> AppResult<Key
                 .arg("WITHSCORES")
                 .query_async(con)
                 .await
-                .map_err(qerr)?;
+                .map_err(main_err)?;
             (vec!["member".into(), "score".into()], z.into_iter().map(|(m, sc)| vec![m, sc.into_bytes()]).collect())
         }
         // stream 不在这里读:按 ID 范围分页浏览,见 edit::stream_range
@@ -305,8 +330,8 @@ async fn read_value(con: &mut MultiplexedConnection, key: &str) -> AppResult<Key
 }
 
 async fn read_detail(con: &mut MultiplexedConnection, key: &str) -> AppResult<KeyDetail> {
-    let t: String = redis::cmd("TYPE").arg(key).query_async(con).await.map_err(qerr)?;
-    let ttl: i64 = redis::cmd("TTL").arg(key).query_async(con).await.map_err(qerr)?;
+    let t: String = redis::cmd("TYPE").arg(key).query_async(con).await.map_err(main_err)?;
+    let ttl: i64 = redis::cmd("TTL").arg(key).query_async(con).await.map_err(main_err)?;
     let size_cmd = match t.as_str() {
         "string" => Some("STRLEN"),
         "hash" => Some("HLEN"),
@@ -406,18 +431,22 @@ impl RedisPool {
 
     /// 查看某个节点上的 key(集群分析的排行榜用;`node` 为 None 即当前连接)。
     pub async fn get_value_on(&self, id: &str, node: Option<&str>, key: &str) -> AppResult<KeyValue> {
-        read_value(&mut self.con_for(id, node).await?, key).await
+        on_node(node, read_value(&mut self.con_for(id, node).await?, key).await)
     }
 
     /// 删除一个 key:优先 UNLINK(后台释放内存,大 key 不阻塞实例),老版本退回 DEL。返回删掉的个数。
     pub async fn delete_key(&self, id: &str, node: Option<&str>, key: &str) -> AppResult<i64> {
+        on_node(node, self.delete_key_inner(id, node, key).await)
+    }
+
+    async fn delete_key_inner(&self, id: &str, node: Option<&str>, key: &str) -> AppResult<i64> {
         let mut con = self.con_for(id, node).await?;
         let n: i64 = match redis::cmd("UNLINK").arg(key).query_async(&mut con).await {
             Ok(n) => n,
             Err(e) if e.to_string().to_ascii_lowercase().contains("unknown command") => {
-                redis::cmd("DEL").arg(key).query_async(&mut con).await.map_err(qerr)?
+                redis::cmd("DEL").arg(key).query_async(&mut con).await.map_err(main_err)?
             }
-            Err(e) => return Err(qerr(e)),
+            Err(e) => return Err(main_err(e)),
         };
         if let Some(a) = self.analyses.lock().await.get(id) {
             a.forget(key, node);
@@ -426,13 +455,40 @@ impl RedisPool {
     }
 
     /// MultiplexedConnection 可廉价 clone,克隆出来避免在 await 期间持锁。
+    /// 应用自己发的命令带超时(超时只是这一次失败,见 [`main_err`])。
     async fn con(&self, id: &str) -> AppResult<MultiplexedConnection> {
+        let mut con = self.con_untimed(id).await?;
+        con.set_response_timeout(COMMAND_TIMEOUT);
+        Ok(con)
+    }
+
+    /// 不设命令超时的克隆:命令控制台里用户输入的命令可能本来就要等(如 `BLPOP k 0`)。
+    async fn con_untimed(&self, id: &str) -> AppResult<MultiplexedConnection> {
         self.conns
             .lock()
             .await
             .get(id)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.not_connected")))
+    }
+
+    /// 唤醒探测:主连接上 `PING`,超过 `PING_TIMEOUT` 没回应按断线处理。
+    pub async fn ping(&self, id: &str) -> AppResult<crate::service::PingResult> {
+        let mut con = self.con_untimed(id).await?;
+        let cmd = redis::cmd("PING");
+        let ping = cmd.query_async::<String>(&mut con);
+        match tokio::time::timeout(crate::service::PING_TIMEOUT, ping).await {
+            Ok(Ok(_)) => Ok(crate::service::PingResult::Ok),
+            Ok(Err(e)) => Err(main_err(e)),
+            Err(_) => Ok(crate::service::PingResult::Timeout),
+        }
+    }
+
+    /// 断开:移除主连接与建连参数(断开后再用报「未连接」,而不是留着一条坏连接)。
+    pub async fn disconnect(&self, id: &str) {
+        self.conns.lock().await.remove(id);
+        self.infos.lock().await.remove(id);
+        self.live_params.lock().await.remove(id);
     }
 
     /// SCAN 遍历匹配的 key,最多返回 2000 个(避免超大库卡死)。
@@ -449,7 +505,7 @@ impl RedisPool {
                 .arg(500)
                 .query_async(&mut con)
                 .await
-                .map_err(qerr)?;
+                .map_err(main_err)?;
             keys.extend(batch);
             cursor = next;
             if cursor == 0 || keys.len() >= 2000 {
@@ -470,12 +526,12 @@ impl RedisPool {
 
     /// 同 [`Self::key_detail`],集群模式下在 `node` 上读。
     pub async fn key_detail_on(&self, id: &str, node: Option<&str>, key: &str) -> AppResult<KeyDetail> {
-        read_detail(&mut self.con_for(id, node).await?, key).await
+        on_node(node, read_detail(&mut self.con_for(id, node).await?, key).await)
     }
 
     /// 元素级编辑(见 [`super::edit::KeyEdit`]);集群模式下在 key 所在的 `node` 上执行。
     pub async fn edit_key(&self, id: &str, node: Option<&str>, key: &str, edit: &super::edit::KeyEdit) -> AppResult<super::edit::EditResult> {
-        super::edit::apply(&mut self.con_for(id, node).await?, key, edit).await
+        on_node(node, super::edit::apply(&mut self.con_for(id, node).await?, key, edit).await)
     }
 
     /// 设置(`Some(秒)`)或移除(`None`)TTL。
@@ -506,7 +562,7 @@ impl RedisPool {
 
     /// PUBLISH(走共享连接,发布不需要专用连接),返回收到的订阅者数。
     pub async fn publish(&self, id: &str, channel: &str, message: &str) -> AppResult<i64> {
-        redis::cmd("PUBLISH").arg(channel).arg(message).query_async(&mut self.con(id).await?).await.map_err(qerr)
+        redis::cmd("PUBLISH").arg(channel).arg(message).query_async(&mut self.con(id).await?).await.map_err(main_err)
     }
 
     async fn live_params(&self, id: &str) -> AppResult<super::live::LiveParams> {
@@ -630,7 +686,7 @@ impl RedisPool {
 
     /// 执行任意命令(按空白拆分),返回可读文本。
     pub async fn exec(&self, id: &str, command: &str) -> AppResult<String> {
-        let mut con = self.con(id).await?;
+        let mut con = self.con_untimed(id).await?;
         let parts: Vec<&str> = command.split_whitespace().collect();
         if parts.is_empty() {
             return Ok(String::new());
@@ -639,7 +695,7 @@ impl RedisPool {
         for a in &parts[1..] {
             cmd.arg(*a);
         }
-        let val: redis::Value = cmd.query_async(&mut con).await.map_err(qerr)?;
+        let val: redis::Value = cmd.query_async(&mut con).await.map_err(main_err)?;
         Ok(format_reply(&val))
     }
 }
@@ -647,6 +703,16 @@ impl RedisPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_err_classifies() {
+        let dropped = redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(main_err(dropped).kind, ErrorKind::ConnectionLost);
+        let timeout = redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        assert_eq!(main_err(timeout).kind, ErrorKind::Query);
+        let server = redis::RedisError::from((redis::ErrorKind::ResponseError, "WRONGTYPE"));
+        assert_eq!(main_err(server).kind, ErrorKind::Query);
+    }
     fn url() -> String {
         std::env::var("DBSTUDIO_TEST_REDIS").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".into())
     }

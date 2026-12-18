@@ -5,13 +5,23 @@ import { Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { prefsStore } from "../lib/native";
 import { KIND_LABEL } from "../lib/types";
+import { conns, reconnect } from "../store/conns";
 import { workspace } from "../store/workspace";
 import { TabStatus } from "../tab";
-import { BrandLine, BrandWash, Dot } from "../ui/kit";
+import { BrandLine, BrandWash, Btn, Dot, Icon } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import { UpdatePill } from "./UpdatePill";
 
 const VERSION = prefsStore.appVersion();
+
+/** 连接状态 → 圆点颜色 / 文案(none = 选中了但从未连接)。 */
+const DOT = { connected: "success", connecting: "fg-faint", lost: "negative", none: "fg-faint" } as const;
+const LABEL = {
+  connected: "workspace.connected",
+  connecting: "workspace.status_connecting",
+  lost: "workspace.status_lost",
+  none: "workspace.status_not_connected",
+} as const;
 
 export function StatusBar() {
   return (
@@ -21,9 +31,16 @@ export function StatusBar() {
         <If when={workspace.headConn()}>
           {(c) => (
             <View class="shrink-0 flex-row items-center gap-1.5 pr-2.5" testID="status-conn">
-              <Dot color="success" />
-              <Text class={`${FS.xs} text-muted-foreground`}>{t("workspace.connected")}</Text>
+              <If when={conns.state(c().id) === "connecting"} else={<Dot color={DOT[conns.state(c().id) ?? "none"]} />}>
+                <Icon name="loader-circle" size={11} />
+              </If>
+              <Text class={`${FS.xs}`} classList={{ "text-negative": conns.state(c().id) === "lost", "text-muted-foreground": conns.state(c().id) !== "lost" }}>
+                {t(LABEL[conns.state(c().id) ?? "none"])}
+              </Text>
               <Text class={`${FS.xs} ${MONO} text-fg-faint`}>{KIND_LABEL[c().kind]}</Text>
+              <If when={conns.state(c().id) === "lost"}>
+                <Btn testID="status-reconnect" small variant="outline" icon="refresh-cw" label={t("workspace.reconnect")} onPress={() => void reconnect(c().id)} />
+              </If>
             </View>
           )}
         </If>

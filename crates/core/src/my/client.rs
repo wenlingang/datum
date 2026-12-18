@@ -17,6 +17,15 @@ struct Session {
     conn: Arc<Mutex<Option<mysql_async::Conn>>>,
     /// 会话连接的服务器线程号(「停止」时 KILL QUERY 它,不用拿会话锁)
     thread: std::sync::atomic::AtomicU32,
+    /// 会话已断开:之后一直报「连接已断开」,直到重新连接(不悄悄从池里换一条,免得事务、变量、临时表无声丢失)
+    lost: std::sync::atomic::AtomicBool,
+}
+
+/// 断开时最多等手上的语句多久。
+const DISCONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn lost_from(e: AppError) -> AppError {
+    AppError::connection_lost(e.detail.unwrap_or(e.message))
 }
 
 #[derive(Default)]
@@ -243,7 +252,19 @@ impl MyPool {
         ssl: SslMode,
     ) -> AppResult<()> {
         let pool = open_pool(target, user, pass, db, ssl).await?;
-        self.pools.lock().await.insert(id.to_string(), pool);
+        // 换掉旧的会话与连接池(重新连接后从干净的会话开始),旧的在后台关掉
+        let old_session = self.sessions.lock().unwrap().remove(id);
+        let old_pool = self.pools.lock().await.insert(id.to_string(), pool);
+        tokio::spawn(async move {
+            if let Some(s) = old_session {
+                if let Some(conn) = s.conn.lock().await.take() {
+                    let _ = conn.disconnect().await;
+                }
+            }
+            if let Some(p) = old_pool {
+                let _ = p.disconnect().await;
+            }
+        });
         Ok(())
     }
 
@@ -265,23 +286,34 @@ impl MyPool {
     /// 服务器侧会话随之结束 —— 删库前强制断开残留连接用。
     pub async fn disconnect(&self, id: &str) {
         let session = self.sessions.lock().unwrap().remove(id);
-        if let Some(session) = session {
-            // 等手上的语句结束;会话连接随之关闭(不归还连接池,池马上也要断开)
-            if let Some(conn) = session.conn.lock().await.take() {
-                let _ = conn.disconnect().await;
-            }
-        }
         let pool = self.pools.lock().await.remove(id);
-        if let Some(p) = pool {
-            let _ = p.disconnect().await;
-        }
+        // 等手上的语句结束;会话连接随之关闭(不归还连接池,池马上也要断开),再关连接池(它要等借出的连接都还回来)。
+        // 在后台任务里做,这里最多等 DISCONNECT_WAIT:半开连接上挂住的查询不能把断开也一起挂住,超时就让它在后台收尾
+        let closing = tokio::spawn(async move {
+            if let Some(session) = session {
+                if let Some(conn) = session.conn.lock().await.take() {
+                    let _ = conn.disconnect().await;
+                }
+            }
+            if let Some(p) = pool {
+                let _ = p.disconnect().await;
+            }
+        });
+        let _ = tokio::time::timeout(DISCONNECT_WAIT, closing).await;
     }
 
     /// 取出该连接的会话(没有或已断开就从连接池取一条),返回时持有会话锁。
     async fn session(&self, id: &str) -> AppResult<tokio::sync::OwnedMutexGuard<Option<mysql_async::Conn>>> {
         let pool = self.pool(id).await?;
         let session = self.sessions.lock().unwrap().entry(id.to_string()).or_default().clone();
+        if session.lost.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(AppError::connection_lost("connection closed"));
+        }
         let mut guard = session.conn.clone().lock_owned().await;
+        // 排队等锁期间前一条语句可能已发现会话断了(在持锁时置上标记):不能拿一条新连接接着执行
+        if session.lost.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(AppError::connection_lost("connection closed"));
+        }
         if guard.is_none() {
             let conn = pool.get_conn().await.map_err(qerr)?;
             session.thread.store(conn.id(), std::sync::atomic::Ordering::Relaxed);
@@ -290,13 +322,59 @@ impl MyPool {
         Ok(guard)
     }
 
-    /// 会话上的语句出错后:连接已断(服务器重启、网络中断、被 KILL)就丢掉,下次重新取。
-    async fn drop_if_dead(guard: &mut Option<mysql_async::Conn>) {
-        if let Some(conn) = guard.as_mut() {
-            if conn.ping().await.is_err() {
-                *guard = None;
-            }
+    /// 唤醒探测:会话连接上 `ping`。会话正忙就跳过;还没建过会话就探一条池里的连接。
+    pub async fn ping(&self, id: &str) -> AppResult<crate::service::PingResult> {
+        use crate::service::{PingResult, PING_TIMEOUT};
+        let pool = self.pool(id).await?;
+        let session = self.sessions.lock().unwrap().get(id).cloned();
+        let Some(session) = session else {
+            // 同下:在后台任务里跑完,不在中途打断
+            let probe = tokio::spawn(async move { pool.get_conn().await?.ping().await });
+            return match tokio::time::timeout(PING_TIMEOUT, probe).await {
+                Ok(Ok(Ok(()))) => Ok(PingResult::Ok),
+                Ok(Ok(Err(e))) => Err(AppError::connection_lost(e.to_string())),
+                Ok(Err(e)) => Err(AppError::connection_lost(e.to_string())),
+                Err(_) => Ok(PingResult::Timeout),
+            };
+        };
+        if session.lost.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(AppError::connection_lost("connection closed"));
         }
+        let Ok(mut guard) = session.conn.clone().try_lock_owned() else {
+            return Ok(PingResult::Busy);
+        };
+        if guard.is_none() {
+            return Ok(PingResult::Ok);
+        }
+        // ping 不能被超时打断:打断后服务器的回应留在连接里,下一条语句会把它当成自己的结果(静默返回错的数据)。
+        // 放进后台任务跑完(持着会话锁,之后的语句排在它后面);这里最多等 PING_TIMEOUT,等不到就算这次跳过
+        let probe = tokio::spawn(async move {
+            let ok = guard.as_mut().expect("会话已建立").ping().await.is_ok();
+            if !ok {
+                *guard = None;
+                session.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            ok
+        });
+        match tokio::time::timeout(PING_TIMEOUT, probe).await {
+            Ok(Ok(true)) => Ok(PingResult::Ok),
+            Ok(_) => Err(AppError::connection_lost("ping failed")),
+            // 没回应不等于断了(唤醒后网络可能还没恢复):这次跳过,会话留着
+            Err(_) => Ok(PingResult::Timeout),
+        }
+    }
+
+    /// 会话上的语句出错后:连接已断(服务器重启、网络中断、被 KILL)就丢掉并记下「已断开」,返回 true。
+    async fn drop_if_dead(&self, id: &str, guard: &mut Option<mysql_async::Conn>) -> bool {
+        let Some(conn) = guard.as_mut() else { return false };
+        if conn.ping().await.is_ok() {
+            return false;
+        }
+        *guard = None;
+        if let Some(s) = self.sessions.lock().unwrap().get(id) {
+            s.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
     }
 
     /// 只读执行(会话上):免确认执行、影响预估、撤销快照、AI 查询。
@@ -330,7 +408,9 @@ impl MyPool {
             Err(mysql_async::Error::Server(e)) if e.code == 1568 => true,
             Err(e) => {
                 let err = qerr(e);
-                Self::drop_if_dead(&mut guard).await;
+                if self.drop_if_dead(id, &mut guard).await {
+                    return Err(lost_from(err));
+                }
                 return Err(err);
             }
         };
@@ -345,10 +425,10 @@ impl MyPool {
         } else {
             read_only_on(conn, sql, max_rows, timeout_ms, true).await
         };
-        if result.is_err() {
-            Self::drop_if_dead(&mut guard).await;
+        match result {
+            Err(e) if self.drop_if_dead(id, &mut guard).await => Err(lost_from(e)),
+            r => r,
         }
-        result
     }
 
     /// 元数据 / 诊断的只读查询(连接池):不排在会话上的长查询后面,也不受会话里事务的影响。
@@ -410,10 +490,10 @@ impl MyPool {
     ) -> AppResult<QueryResult> {
         let mut guard = self.session(id).await?;
         let result = Self::run_capped(guard.as_mut().expect("会话已建立"), sql, max_rows).await;
-        if result.is_err() {
-            Self::drop_if_dead(&mut guard).await;
+        match result {
+            Err(e) if self.drop_if_dead(id, &mut guard).await => Err(lost_from(e)),
+            r => r,
         }
-        result
     }
 
     /// 停止会话上正在执行的语句:另取一条连接 `KILL QUERY` 会话线程(只中止语句,不断开连接)。

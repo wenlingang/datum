@@ -129,14 +129,21 @@ async fn dial(cfg: &Config, target: &Target, ssl: SslMode) -> Result<Client, Str
     }
 }
 
+/// 断开时最多等手上的语句多久。
+const DISCONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// 建连(含 TLS 握手与认证)最多等多久。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 async fn dial_inner(cfg: &Config, target: &Target, ssl: SslMode) -> Result<Client, String> {
     use tokio_postgres::tls::MakeTlsConnect;
-    // 空闲连接每分钟探测一次:NAT / 防火墙悄悄断开的连接能尽早发现
+    // 空闲一分钟后开始探测,每 10 秒一次、3 次没回应就判定断开:
+    // NAT / 防火墙悄悄断开的连接(半开)约 90 秒内报错,而不是挂上很久
     let mut cfg = cfg.clone();
-    cfg.keepalives(true).keepalives_idle(std::time::Duration::from_secs(60));
+    cfg.keepalives(true)
+        .keepalives_idle(std::time::Duration::from_secs(60))
+        .keepalives_interval(std::time::Duration::from_secs(10))
+        .keepalives_retries(3);
     let cfg = &cfg;
     if let Some(stream) = target.open_stream().await {
         let stream = stream.map_err(|e| e.display())?;
@@ -275,6 +282,24 @@ impl PgPool {
         })
     }
 
+    /// 唤醒探测:用户会话上 `SELECT 1`。会话正忙(有语句在跑)就跳过,不排队等锁;
+    /// 超过 `PING_TIMEOUT` 没回应按断线处理(半开连接)。
+    pub async fn ping(&self, id: &str) -> AppResult<crate::service::PingResult> {
+        let conn = self.get(id)?;
+        let Ok(client) = conn.session.try_lock() else {
+            return Ok(crate::service::PingResult::Busy);
+        };
+        if client.is_closed() {
+            return Err(AppError::connection_lost("connection closed"));
+        }
+        match tokio::time::timeout(crate::service::PING_TIMEOUT, client.simple_query("SELECT 1")).await {
+            Ok(Ok(_)) => Ok(crate::service::PingResult::Ok),
+            Ok(Err(e)) if client.is_closed() => Err(AppError::connection_lost(describe(&e))),
+            Ok(Err(e)) => Err(AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(describe(&e))),
+            Err(_) => Ok(crate::service::PingResult::Timeout),
+        }
+    }
+
     #[allow(dead_code)] // 目前仅测试使用,保留备将来重连/状态显示
     pub async fn is_connected(&self, id: &str) -> bool {
         self.conns.lock().unwrap().contains_key(id)
@@ -285,9 +310,13 @@ impl PgPool {
     pub async fn disconnect(&self, id: &str) {
         let conn = self.conns.lock().unwrap().remove(id);
         if let Some(conn) = conn {
-            // 等手上的语句跑完再返回,调用方(删库)依赖返回时会话已经结束
-            let _session = conn.session.lock().await;
-            let _aux = conn.aux.lock().await;
+            // 等手上的语句跑完再返回(删库要求返回时会话已经结束);
+            // 但最多等 DISCONNECT_WAIT:半开连接上挂住的查询不能把断开也一起挂住
+            let _ = tokio::time::timeout(DISCONNECT_WAIT, async {
+                let _session = conn.session.lock().await;
+                let _aux = conn.aux.lock().await;
+            })
+            .await;
         }
     }
 
@@ -299,74 +328,82 @@ impl PgPool {
         deletes: &[crate::pg::edit::RowDelete],
     ) -> AppResult<u64> {
         let conn = self.get(id)?;
-        let mut client = conn.session.lock().await;
-        let txn = client.transaction().await.map_err(|e| {
-            AppError::new(ErrorKind::Edit, t!("core.err.begin_tx_failed")).with_detail(describe(&e))
-        })?;
-        // 值一律走绑定参数,不拼进 SQL。参数按 text 传,再显式转成列的真实类型
-        // (类型名取自系统目录,不来自用户输入);标识符双引号转义。
-        let mut types: HashMap<(String, String), String> = HashMap::new();
-        let mut n = 0u64;
-        for e in edits {
-            let col_ty = column_type(&txn, &mut types, &e.table, &e.column).await?;
-            let pk_ty = column_type(&txn, &mut types, &e.table, &e.pk_col).await?;
-            let sql = format!(
-                "UPDATE {} SET {} = $1::text::{col_ty} WHERE {} = $2::text::{pk_ty}",
-                quote_ident(&e.table),
-                quote_ident(&e.column),
-                quote_ident(&e.pk_col),
-            );
-            let affected = txn
-                .execute(&sql, &[&e.new_value, &e.pk_value])
-                .await
-                .map_err(|err| {
-                    AppError::new(ErrorKind::Edit, t!("core.err.update_failed"))
+        let mut client = conn.session().await?;
+        let r = async {
+            let txn = client.transaction().await.map_err(|e| {
+                AppError::new(ErrorKind::Edit, t!("core.err.begin_tx_failed")).with_detail(describe(&e))
+            })?;
+            // 值一律走绑定参数,不拼进 SQL。参数按 text 传,再显式转成列的真实类型
+            // (类型名取自系统目录,不来自用户输入);标识符双引号转义。
+            let mut types: HashMap<(String, String), String> = HashMap::new();
+            let mut n = 0u64;
+            for e in edits {
+                let col_ty = column_type(&txn, &mut types, &e.table, &e.column).await?;
+                let pk_ty = column_type(&txn, &mut types, &e.table, &e.pk_col).await?;
+                let sql = format!(
+                    "UPDATE {} SET {} = $1::text::{col_ty} WHERE {} = $2::text::{pk_ty}",
+                    quote_ident(&e.table),
+                    quote_ident(&e.column),
+                    quote_ident(&e.pk_col),
+                );
+                let affected = txn
+                    .execute(&sql, &[&e.new_value, &e.pk_value])
+                    .await
+                    .map_err(|err| {
+                        AppError::new(ErrorKind::Edit, t!("core.err.update_failed"))
+                            .with_detail(describe(&err))
+                    })?;
+                n += affected;
+            }
+            for d in deletes {
+                let pk_ty = column_type(&txn, &mut types, &d.table, &d.pk_col).await?;
+                let sql = format!(
+                    "DELETE FROM {} WHERE {} = $1::text::{pk_ty}",
+                    quote_ident(&d.table),
+                    quote_ident(&d.pk_col),
+                );
+                let affected = txn.execute(&sql, &[&d.pk_value]).await.map_err(|err| {
+                    AppError::new(ErrorKind::Edit, t!("core.err.delete_failed"))
                         .with_detail(describe(&err))
                 })?;
-            n += affected;
-        }
-        for d in deletes {
-            let pk_ty = column_type(&txn, &mut types, &d.table, &d.pk_col).await?;
-            let sql = format!(
-                "DELETE FROM {} WHERE {} = $1::text::{pk_ty}",
-                quote_ident(&d.table),
-                quote_ident(&d.pk_col),
-            );
-            let affected = txn.execute(&sql, &[&d.pk_value]).await.map_err(|err| {
-                AppError::new(ErrorKind::Edit, t!("core.err.delete_failed"))
-                    .with_detail(describe(&err))
+                n += affected;
+            }
+            txn.commit().await.map_err(|e| {
+                AppError::new(ErrorKind::Edit, t!("core.err.commit_tx_failed"))
+                    .with_detail(describe(&e))
             })?;
-            n += affected;
+            Ok(n)
         }
-        txn.commit().await.map_err(|e| {
-            AppError::new(ErrorKind::Edit, t!("core.err.commit_tx_failed"))
-                .with_detail(describe(&e))
-        })?;
-        Ok(n)
+        .await;
+        lost_if_closed(&client, r)
     }
 
     /// 在单事务里逐条执行导入 SQL:全成功提交,任一失败整体回滚(错误标注第几条)。
     pub async fn import_sql(&self, id: &str, statements: &[String]) -> AppResult<usize> {
         let conn = self.get(id)?;
-        let mut client = conn.session.lock().await;
-        let txn = client.transaction().await.map_err(|e| {
-            AppError::new(ErrorKind::Query, t!("core.err.begin_tx_failed"))
-                .with_detail(describe(&e))
-        })?;
-        for (i, sql) in statements.iter().enumerate() {
-            txn.simple_query(sql).await.map_err(|e| {
-                AppError::new(
-                    ErrorKind::Query,
-                    t!("core.err.stmt_failed_all_rolled_back", n = i + 1),
-                )
-                .with_detail(describe(&e))
+        let mut client = conn.session().await?;
+        let r = async {
+            let txn = client.transaction().await.map_err(|e| {
+                AppError::new(ErrorKind::Query, t!("core.err.begin_tx_failed"))
+                    .with_detail(describe(&e))
             })?;
+            for (i, sql) in statements.iter().enumerate() {
+                txn.simple_query(sql).await.map_err(|e| {
+                    AppError::new(
+                        ErrorKind::Query,
+                        t!("core.err.stmt_failed_all_rolled_back", n = i + 1),
+                    )
+                    .with_detail(describe(&e))
+                })?;
+            }
+            txn.commit().await.map_err(|e| {
+                AppError::new(ErrorKind::Query, t!("core.err.commit_tx_failed"))
+                    .with_detail(describe(&e))
+            })?;
+            Ok(statements.len())
         }
-        txn.commit().await.map_err(|e| {
-            AppError::new(ErrorKind::Query, t!("core.err.commit_tx_failed"))
-                .with_detail(describe(&e))
-        })?;
-        Ok(statements.len())
+        .await;
+        lost_if_closed(&client, r)
     }
 
     /// 执行任意 SQL,文本协议返回。
@@ -384,8 +421,12 @@ impl PgPool {
         max_rows: Option<u32>,
     ) -> AppResult<QueryResult> {
         let conn = self.get(id)?;
-        let client = conn.session.lock().await;
-        run_capped(&client, sql, max_rows).await
+        let client = conn.session().await?;
+        let r = async {
+            run_capped(&client, sql, max_rows).await
+        }
+        .await;
+        lost_if_closed(&client, r)
     }
 
     /// 只读执行(用户会话上):切只读、执行、恢复在同一把锁里完成,
@@ -413,8 +454,12 @@ impl PgPool {
         timeout_ms: Option<u32>,
     ) -> AppResult<QueryResult> {
         let conn = self.get(id)?;
-        let client = conn.session.lock().await;
-        run_read_only(&client, sql, max_rows, timeout_ms).await
+        let client = conn.session().await?;
+        let r = async {
+            run_read_only(&client, sql, max_rows, timeout_ms).await
+        }
+        .await;
+        lost_if_closed(&client, r)
     }
 
     /// 取消用户会话上正在执行的语句(编辑器的「停止」)。返回服务器是否接受了取消请求;
@@ -501,6 +546,15 @@ impl PgPool {
 }
 
 impl PgConn {
+    /// 拿到用户会话(持有锁);已断开时直接报「连接已断开」—— 不悄悄换新会话,事务、临时表丢了用户要知道。
+    async fn session(&self) -> AppResult<tokio::sync::MutexGuard<'_, Client>> {
+        let client = self.session.lock().await;
+        if client.is_closed() {
+            return Err(AppError::connection_lost("connection closed"));
+        }
+        Ok(client)
+    }
+
     /// 拿到辅助会话(没建或已断开时先建),返回时持有它的锁,保证 Some。
     async fn aux(&self) -> AppResult<tokio::sync::MutexGuard<'_, Option<Client>>> {
         let mut aux = self.aux.lock().await;
@@ -590,6 +644,16 @@ async fn reset_session(client: &Client, timeout: bool) -> AppResult<()> {
     }
     run_capped(client, "RESET default_transaction_read_only", None).await?;
     Ok(())
+}
+
+/// 用户会话上的操作出错后:会话已断开就把错误换成「连接已断开」(SQL 错误、取消等会话仍在,照旧)。
+fn lost_if_closed<T>(client: &Client, r: AppResult<T>) -> AppResult<T> {
+    match r {
+        Err(e) if e.kind != ErrorKind::ConnectionLost && client.is_closed() => {
+            Err(AppError::connection_lost(e.detail.unwrap_or(e.message)))
+        }
+        r => r,
+    }
 }
 
 /// 在已拿到的连接上执行 SQL(调用方持有连接锁)。

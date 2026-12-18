@@ -1,9 +1,9 @@
 // 连接:列表、当前聚焦连接、每个连接懒加载的对象列表 / 列信息 / 库列表缓存。
 // 对应 GPUI 版 store.rs 的 ConnectionStore。
 
-import { batch, signal } from "nsh";
+import { batch, effect, signal, untracked, wakeCount } from "nsh";
 import { t } from "nsh/i18n";
-import { db, errorText, store } from "../lib/native";
+import { db, errorText, isConnectionLost, store } from "../lib/native";
 import { type ColumnsByTable, type Connection, type ForeignKey, supportsSql } from "../lib/types";
 import { forgetConnConvos } from "./ai";
 import { toast } from "./toast";
@@ -14,7 +14,9 @@ const tables = signal<Record<string, string[]>>({});
 const columns = signal<Record<string, ColumnsByTable>>({});
 const foreignKeys = signal<Record<string, ForeignKey[]>>({});
 const databases = signal<Record<string, string[]>>({});
-const connected = signal<Record<string, true>>({});
+/** 连接的真实状态;从未连接为 undefined。 */
+export type ConnState = "connecting" | "connected" | "lost";
+const states = signal<Record<string, ConnState>>({});
 const loading = signal<Record<string, true>>({});
 
 export const conns = {
@@ -29,7 +31,9 @@ export const conns = {
   /** 外键(物理 + 推断),补全 JOIN 的 ON 条件用;没加载完为 undefined。 */
   foreignKeys: (id: string) => foreignKeys()[id],
   databases: (id: string) => databases()[id],
-  isConnected: (id: string) => !!connected()[id],
+  /** 连接状态(从未连接为 undefined)。 */
+  state: (id: string): ConnState | undefined => states()[id],
+  isConnected: (id: string) => states()[id] === "connected",
   isLoading: (id: string) => !!loading()[id],
 };
 
@@ -55,25 +59,44 @@ function setKey<T>(s: { update(f: (v: Record<string, T>) => Record<string, T>): 
   });
 }
 
-/** 加载连接的表/key 列表;成功才标记已连接。关系库在后台顺带拉取整库列信息(失败静默)。 */
+/** 原生调用出错后上报:用户会话断了就把连接标为「已断开」,刚断开时提示一次(已是断开的不再提示)。 */
+export function reportError(id: string, e: unknown) {
+  if (!isConnectionLost(e)) return;
+  const was = states()[id];
+  setKey(states, id, "lost");
+  const conn = conns.get(id);
+  if (was !== "lost" && conn) toast.error(t("workspace.conn_lost_toast", { name: conn.name }));
+}
+
+/** 加载连接的表/key 列表。只有从未连接过时才建立连接:已连接(或已断开)时只重读表清单 ——
+ *  再 connect 会换掉用户会话,里面没提交的事务就悄悄没了;断开后要用户自己「重新连接」。
+ *  关系库在后台顺带拉取整库列信息(失败静默)。 */
 export async function loadTables(id: string): Promise<string[]> {
   const conn = conns.get(id);
   if (!conn) return [];
   if (loading()[id]) return tables()[id] ?? [];
   setKey(loading, id, true);
+  const fresh = states()[id] === undefined;
   let list: string[];
   try {
-    await db.connect(conn.kind, id);
+    if (fresh) {
+      setKey(states, id, "connecting");
+      await db.connect(conn.kind, id);
+    }
     list = await db.listObjects(conn.kind, id);
   } catch (e) {
-    setKey(loading, id, undefined);
-    toast.error(t("store.conn_load_failed", { name: conn.name, error: errorText(e) }));
+    batch(() => {
+      setKey(loading, id, undefined);
+      if (fresh && states()[id] === "connecting") setKey(states, id, undefined);
+    });
+    if (isConnectionLost(e)) reportError(id, e);
+    else toast.error(t("store.conn_load_failed", { name: conn.name, error: errorText(e) }));
     return [];
   }
   batch(() => {
     setKey(loading, id, undefined);
     setKey(tables, id, list);
-    setKey(connected, id, true);
+    if (fresh) setKey(states, id, "connected");
   });
   if (supportsSql(conn.kind)) {
     db.completionSchema(conn.kind, id)
@@ -105,7 +128,7 @@ export function forget(id: string) {
     setKey(tables, id, undefined);
     setKey(columns, id, undefined);
     setKey(databases, id, undefined);
-    setKey(connected, id, undefined);
+    setKey(states, id, undefined);
   });
 }
 
@@ -158,6 +181,49 @@ export function siblings(conn: Connection, database: string): Connection[] {
 export function forgetDatabase(id: string, database: string) {
   const list = databases()[id];
   if (list) setKey(databases, id, list.filter((d) => d !== database));
+}
+
+/** 重新连接(用户点「重新连接」):换一条新的用户会话、重读表清单。
+ *  PG / MySQL 提示会话状态(未提交的事务、会话变量、临时表)已丢失。 */
+export async function reconnect(id: string): Promise<boolean> {
+  const conn = conns.get(id);
+  if (!conn) return false;
+  setKey(states, id, "connecting");
+  let list: string[];
+  try {
+    await db.connect(conn.kind, id);
+    list = await db.listObjects(conn.kind, id);
+  } catch (e) {
+    setKey(states, id, "lost");
+    toast.error(t("workspace.reconnect_failed", { name: conn.name, error: errorText(e) }));
+    return false;
+  }
+  batch(() => {
+    setKey(tables, id, list);
+    setKey(states, id, "connected");
+  });
+  const stateful = conn.kind === "pg" || conn.kind === "mysql";
+  toast.success(t(stateful ? "workspace.reconnected_state_lost" : "workspace.reconnected", { name: conn.name }));
+  return true;
+}
+
+/** 唤醒后等这么久再探测:Wi-Fi 重新关联、VPN 重连常要几秒,马上探测容易超时。 */
+const WAKE_PROBE_DELAY_MS = 3000;
+
+/** 睡眠唤醒后对已连接的库各探测一次(会话正忙、没在时限内回应的都跳过);只在启动时调用一次。
+ *  effect 只依赖 wakeCount:连接列表、状态的变化不能触发探测(那就成了后台心跳)。 */
+export function startWakeChecks() {
+  effect(() => {
+    if (wakeCount() === 0) return;
+    setTimeout(() => {
+      untracked(() => {
+        for (const c of connections()) {
+          if (c.kind === "sqlite" || states()[c.id] !== "connected") continue;
+          db.ping(c.kind, c.id).catch((e) => reportError(c.id, e));
+        }
+      });
+    }, WAKE_PROBE_DELAY_MS);
+  });
 }
 
 /** 刷新对象列表(表结构变更后)。 */

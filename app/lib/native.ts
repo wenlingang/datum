@@ -143,6 +143,8 @@ export const store = {
 
 export const db = {
   connect: (kind: DbKind, id: string) => withHostTrust(() => Db.connect(kind, id) as Promise<void>),
+  /** 唤醒探测:会话正忙 "busy"、没在时限内回应 "timeout"(都算跳过);断了以断线错误抛出(见 isConnectionLost)。 */
+  ping: async (kind: DbKind, id: string) => (await Db.ping(kind, id)) as "ok" | "busy" | "timeout",
   disconnect: (kind: DbKind, id: string) => Db.disconnect(kind, id),
   listObjects: async (kind: DbKind, id: string) => (await Db.listObjects(kind, id)) as string[],
   listDatabases: async (kind: DbKind, id: string) => (await Db.listDatabases(kind, id)) as string[],
@@ -390,10 +392,23 @@ export const mask = {
   detectColumns: (connId: string, columns: ColumnsByTable | null) => Mask.detectColumns(connId, columns) as DetectedColumn[],
 };
 
-/** 原生调用抛出的错误 → 给用户看的文案。 */
-export function errorText(e: unknown): string {
+/** 原生层给用户会话断线的错误加的前缀(见 native/src/runtime.rs 的 LOST_MARK)。 */
+const LOST_MARK = "\u0001lost\u0001";
+
+function rawErrorText(e: unknown): string {
   if (e instanceof Error) return e.message;
   return String(e);
+}
+
+/** 原生调用抛出的错误 → 给用户看的文案。 */
+export function errorText(e: unknown): string {
+  const s = rawErrorText(e);
+  return s.startsWith(LOST_MARK) ? s.slice(LOST_MARK.length) : s;
+}
+
+/** 用户会话断线(之后要重新连接)。 */
+export function isConnectionLost(e: unknown): boolean {
+  return e !== null && e !== undefined && rawErrorText(e).startsWith(LOST_MARK);
 }
 
 // ==== chat ====

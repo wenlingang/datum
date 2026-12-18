@@ -61,6 +61,11 @@ if want workspace; then
   cp "$D/roastery.db" "$D/shop.db" "$K/"
   printf '[%s,%s]\n' "$(conn c-roastery roastery "$K/roastery.db")" "$(conn c-shop shop "$K/shop.db")" > "$K/connections.json"
   run workspace-keymap "$K" workspace/keymap.test.tsx
+  # 连接异常提示:两个假的 PG 连接(原生的连接 / 表清单 / 探测在测试里用替身,不连真实服务)
+  C="$ROOT/connection"; mkdir -p "$C"
+  pconn() { printf '{"id":"%s","name":"%s","kind":"pg","env":"local","host":"127.0.0.1","port":1,"user":"u","database":"d","sslMode":"disable"}' "$1" "$2"; }
+  printf '[%s,%s]\n' "$(pconn c-a a)" "$(pconn c-b b)" > "$C/connections.json"
+  run workspace-connection "$C" workspace/connection.test.tsx
   # 新版本提示:更新模块用测试替身;会写 ui_prefs.json(跳过的版本),用独立的配置目录
   U="$ROOT/update"; mkdir -p "$U"
   cp "$D/roastery.db" "$D/shop.db" "$U/"
@@ -121,6 +126,7 @@ if want tab; then
   run tab-grid-width "$D" tab/grid-width.test.tsx
   run tab-unit "$D" tab/placeholders.test.ts
   run tab-unit-privacy "$D" store/privacy.test.ts
+  run tab-unit-native "$D" lib/native.test.ts
   # 敏感数据遮罩:同一份库加一张客户表,连接的遮罩打开(本地连接默认不遮罩)
   D="$ROOT/tab-mask"; mkdir -p "$D"
   sqlite3 "$D/roastery.db" < "$HERE/roastery-seed.sql"

@@ -134,7 +134,8 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
     const write = !sql.isReadOnly(stmts.join(";\n"));
     const started = Date.now();
     try {
-      await db.connect(conn.kind, conn.id);
+      // 只在从未连接时建立连接:再 connect 会换掉用户会话(编辑器里没提交的事务就没了);已断开的要用户自己重新连接
+      if (conns.state(conn.id) === undefined) await db.connect(conn.kind, conn.id);
       const n = await db.importSql(conn.kind, conn.id, stmts);
       if (write) recordWrite({ connId: conn.id, source: "import", sql: stmts.join(";\n"), ok: true, elapsedMs: Date.now() - started });
       if (!alive) return;

@@ -7,7 +7,7 @@
 //! - 多步改动(改字段名、删列表元素)用 MULTI/EXEC 一次提交。多路复用连接被别的请求共用,不能 WATCH,
 //!   所以「核对旧值」与事务之间仍有极短的窗口;换来的是不依赖 Lua(不少托管实例禁用 EVAL)。
 
-use super::client::{cell_text, qerr};
+use super::client::{cell_text, main_err};
 use crate::error::{AppError, AppResult, ErrorKind};
 use redis::aio::MultiplexedConnection;
 use redis::Value;
@@ -133,7 +133,7 @@ fn invalid(msg: impl Into<String>) -> AppError {
 
 /// 核对 key 的当前类型:不存在或换了类型都报错。
 async fn expect_type(con: &mut MultiplexedConnection, key: &str, want: &str) -> AppResult<()> {
-    let actual: String = redis::cmd("TYPE").arg(key).query_async(con).await.map_err(qerr)?;
+    let actual: String = redis::cmd("TYPE").arg(key).query_async(con).await.map_err(main_err)?;
     if actual == want {
         Ok(())
     } else if actual == "none" {
@@ -154,7 +154,7 @@ fn check_score(s: &str) -> AppResult<&str> {
 
 /// 列表下标处的当前值须与界面上显示的一致,否则说明列表已被改动(插入 / 删除会让下标整体错位)。
 async fn expect_list_item(con: &mut MultiplexedConnection, key: &str, index: i64, old: &str) -> AppResult<()> {
-    let cur: Option<Vec<u8>> = redis::cmd("LINDEX").arg(key).arg(index).query_async(con).await.map_err(qerr)?;
+    let cur: Option<Vec<u8>> = redis::cmd("LINDEX").arg(key).arg(index).query_async(con).await.map_err(main_err)?;
     if cur.as_deref() == Some(old.as_bytes()) {
         Ok(())
     } else {
@@ -167,18 +167,18 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
         KeyEdit::StringSet { value } => {
             expect_type(con, key, "string").await?;
             // SET 会清掉 TTL:读出剩余毫秒,与 SET 放进同一事务里补回(KEEPTTL 要 6.0,这样老版本也行)
-            let pttl: i64 = redis::cmd("PTTL").arg(key).query_async(con).await.map_err(qerr)?;
+            let pttl: i64 = redis::cmd("PTTL").arg(key).query_async(con).await.map_err(main_err)?;
             let mut p = redis::pipe();
             p.atomic().cmd("SET").arg(key).arg(value.as_bytes()).arg("XX").ignore();
             if pttl > 0 {
                 p.cmd("PEXPIRE").arg(key).arg(pttl).ignore();
             }
-            let () = p.query_async(con).await.map_err(qerr)?;
+            let () = p.query_async(con).await.map_err(main_err)?;
             Ok(EditResult::n(1))
         }
         KeyEdit::HashAdd { field, value } => {
             expect_type(con, key, "hash").await?;
-            let n: i64 = redis::cmd("HSETNX").arg(key).arg(field.as_bytes()).arg(value.as_bytes()).query_async(con).await.map_err(qerr)?;
+            let n: i64 = redis::cmd("HSETNX").arg(key).arg(field.as_bytes()).arg(value.as_bytes()).query_async(con).await.map_err(main_err)?;
             if n == 0 {
                 return Err(invalid(t!("core.err.redis_field_exists", name = field)));
             }
@@ -188,7 +188,7 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
             expect_type(con, key, "hash").await?;
             match old_field.as_deref() {
                 Some(old) if old != field => {
-                    let exists: bool = redis::cmd("HEXISTS").arg(key).arg(field.as_bytes()).query_async(con).await.map_err(qerr)?;
+                    let exists: bool = redis::cmd("HEXISTS").arg(key).arg(field.as_bytes()).query_async(con).await.map_err(main_err)?;
                     if exists {
                         return Err(invalid(t!("core.err.redis_field_exists", name = field)));
                     }
@@ -198,23 +198,23 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
                         .cmd("HDEL").arg(key).arg(old.as_bytes()).ignore()
                         .query_async(con)
                         .await
-                        .map_err(qerr)?;
+                        .map_err(main_err)?;
                 }
                 _ => {
-                    let _: i64 = redis::cmd("HSET").arg(key).arg(field.as_bytes()).arg(value.as_bytes()).query_async(con).await.map_err(qerr)?;
+                    let _: i64 = redis::cmd("HSET").arg(key).arg(field.as_bytes()).arg(value.as_bytes()).query_async(con).await.map_err(main_err)?;
                 }
             }
             Ok(EditResult::n(1))
         }
         KeyEdit::HashDel { field } => {
             expect_type(con, key, "hash").await?;
-            let n: i64 = redis::cmd("HDEL").arg(key).arg(field.as_bytes()).query_async(con).await.map_err(qerr)?;
+            let n: i64 = redis::cmd("HDEL").arg(key).arg(field.as_bytes()).query_async(con).await.map_err(main_err)?;
             Ok(EditResult::n(n))
         }
         KeyEdit::ListSet { index, old, value } => {
             expect_type(con, key, "list").await?;
             expect_list_item(con, key, *index, old).await?;
-            let () = redis::cmd("LSET").arg(key).arg(*index).arg(value.as_bytes()).query_async(con).await.map_err(qerr)?;
+            let () = redis::cmd("LSET").arg(key).arg(*index).arg(value.as_bytes()).query_async(con).await.map_err(main_err)?;
             Ok(EditResult::n(1))
         }
         KeyEdit::ListPush { value, head } => {
@@ -224,7 +224,7 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
                 .arg(value.as_bytes())
                 .query_async(con)
                 .await
-                .map_err(qerr)?;
+                .map_err(main_err)?;
             if n == 0 {
                 return Err(invalid(t!("core.err.redis_key_gone", key = key)));
             }
@@ -242,12 +242,12 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
                 .cmd("LREM").arg(key).arg(1).arg(&tomb).ignore()
                 .query_async(con)
                 .await
-                .map_err(qerr)?;
+                .map_err(main_err)?;
             Ok(EditResult::n(1))
         }
         KeyEdit::SetAdd { member } => {
             expect_type(con, key, "set").await?;
-            let n: i64 = redis::cmd("SADD").arg(key).arg(member.as_bytes()).query_async(con).await.map_err(qerr)?;
+            let n: i64 = redis::cmd("SADD").arg(key).arg(member.as_bytes()).query_async(con).await.map_err(main_err)?;
             if n == 0 {
                 return Err(invalid(t!("core.err.redis_member_exists", name = member)));
             }
@@ -255,13 +255,13 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
         }
         KeyEdit::SetDel { member } => {
             expect_type(con, key, "set").await?;
-            let n: i64 = redis::cmd("SREM").arg(key).arg(member.as_bytes()).query_async(con).await.map_err(qerr)?;
+            let n: i64 = redis::cmd("SREM").arg(key).arg(member.as_bytes()).query_async(con).await.map_err(main_err)?;
             Ok(EditResult::n(n))
         }
         KeyEdit::ZsetAdd { member, score } => {
             let score = check_score(score)?;
             expect_type(con, key, "zset").await?;
-            let n: i64 = redis::cmd("ZADD").arg(key).arg("NX").arg(score).arg(member.as_bytes()).query_async(con).await.map_err(qerr)?;
+            let n: i64 = redis::cmd("ZADD").arg(key).arg("NX").arg(score).arg(member.as_bytes()).query_async(con).await.map_err(main_err)?;
             if n == 0 {
                 return Err(invalid(t!("core.err.redis_member_exists", name = member)));
             }
@@ -272,7 +272,7 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
             expect_type(con, key, "zset").await?;
             match old_member.as_deref() {
                 Some(old) if old != member => {
-                    let cur: Option<String> = redis::cmd("ZSCORE").arg(key).arg(member.as_bytes()).query_async(con).await.map_err(qerr)?;
+                    let cur: Option<String> = redis::cmd("ZSCORE").arg(key).arg(member.as_bytes()).query_async(con).await.map_err(main_err)?;
                     if cur.is_some() {
                         return Err(invalid(t!("core.err.redis_member_exists", name = member)));
                     }
@@ -282,17 +282,17 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
                         .cmd("ZREM").arg(key).arg(old.as_bytes()).ignore()
                         .query_async(con)
                         .await
-                        .map_err(qerr)?;
+                        .map_err(main_err)?;
                 }
                 _ => {
-                    let _: i64 = redis::cmd("ZADD").arg(key).arg(score).arg(member.as_bytes()).query_async(con).await.map_err(qerr)?;
+                    let _: i64 = redis::cmd("ZADD").arg(key).arg(score).arg(member.as_bytes()).query_async(con).await.map_err(main_err)?;
                 }
             }
             Ok(EditResult::n(1))
         }
         KeyEdit::ZsetDel { member } => {
             expect_type(con, key, "zset").await?;
-            let n: i64 = redis::cmd("ZREM").arg(key).arg(member.as_bytes()).query_async(con).await.map_err(qerr)?;
+            let n: i64 = redis::cmd("ZREM").arg(key).arg(member.as_bytes()).query_async(con).await.map_err(main_err)?;
             Ok(EditResult::n(n))
         }
         KeyEdit::StreamAdd { id, fields } => {
@@ -306,12 +306,12 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
             for (f, v) in fields {
                 c.arg(f.as_bytes()).arg(v.as_bytes());
             }
-            let new_id: String = c.query_async(con).await.map_err(qerr)?;
+            let new_id: String = c.query_async(con).await.map_err(main_err)?;
             Ok(EditResult { changed: 1, id: Some(new_id) })
         }
         KeyEdit::StreamDel { id } => {
             expect_type(con, key, "stream").await?;
-            let n: i64 = redis::cmd("XDEL").arg(key).arg(id).query_async(con).await.map_err(qerr)?;
+            let n: i64 = redis::cmd("XDEL").arg(key).arg(id).query_async(con).await.map_err(main_err)?;
             Ok(EditResult::n(n))
         }
     }
@@ -321,7 +321,7 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
 pub async fn set_ttl(con: &mut MultiplexedConnection, key: &str, seconds: Option<i64>) -> AppResult<()> {
     match seconds {
         Some(s) if s > 0 => {
-            let n: i64 = redis::cmd("EXPIRE").arg(key).arg(s).query_async(con).await.map_err(qerr)?;
+            let n: i64 = redis::cmd("EXPIRE").arg(key).arg(s).query_async(con).await.map_err(main_err)?;
             if n == 0 {
                 return Err(invalid(t!("core.err.redis_key_gone", key = key)));
             }
@@ -329,10 +329,10 @@ pub async fn set_ttl(con: &mut MultiplexedConnection, key: &str, seconds: Option
         }
         Some(_) => Err(invalid(t!("core.err.redis_bad_ttl"))),
         None => {
-            let n: i64 = redis::cmd("PERSIST").arg(key).query_async(con).await.map_err(qerr)?;
+            let n: i64 = redis::cmd("PERSIST").arg(key).query_async(con).await.map_err(main_err)?;
             if n == 0 {
                 // 0 既可能是本来就没有 TTL,也可能是 key 不在了
-                let exists: i64 = redis::cmd("EXISTS").arg(key).query_async(con).await.map_err(qerr)?;
+                let exists: i64 = redis::cmd("EXISTS").arg(key).query_async(con).await.map_err(main_err)?;
                 if exists == 0 {
                     return Err(invalid(t!("core.err.redis_key_gone", key = key)));
                 }
@@ -356,7 +356,7 @@ pub async fn rename(con: &mut MultiplexedConnection, key: &str, new_key: &str) -
         Err(e) if e.to_string().to_ascii_lowercase().contains("no such key") => {
             Err(invalid(t!("core.err.redis_key_gone", key = key)))
         }
-        Err(e) => Err(qerr(e)),
+        Err(e) => Err(main_err(e)),
     }
 }
 
@@ -387,10 +387,10 @@ pub async fn create(con: &mut MultiplexedConnection, spec: &NewKey) -> AppResult
         if let Some(s) = spec.ttl {
             c.arg("EX").arg(s);
         }
-        let ok: Option<String> = c.query_async(con).await.map_err(qerr)?;
+        let ok: Option<String> = c.query_async(con).await.map_err(main_err)?;
         return if ok.is_some() { Ok(()) } else { Err(exists_err()) };
     }
-    let exists: i64 = redis::cmd("EXISTS").arg(key).query_async(con).await.map_err(qerr)?;
+    let exists: i64 = redis::cmd("EXISTS").arg(key).query_async(con).await.map_err(main_err)?;
     if exists > 0 {
         return Err(exists_err());
     }
@@ -423,7 +423,7 @@ pub async fn create(con: &mut MultiplexedConnection, spec: &NewKey) -> AppResult
     if let Some(s) = spec.ttl {
         p.cmd("EXPIRE").arg(key).arg(s).ignore();
     }
-    let () = p.query_async(con).await.map_err(qerr)?;
+    let () = p.query_async(con).await.map_err(main_err)?;
     Ok(())
 }
 
@@ -511,17 +511,17 @@ pub async fn stream_range(con: &mut MultiplexedConnection, key: &str, q: &Stream
         .arg(count + 1)
         .query_async(con)
         .await
-        .map_err(qerr)?;
+        .map_err(main_err)?;
     let mut entries = parse_entries(&v);
     let next = if entries.len() > count { entries.pop().map(|e| e.id) } else { None };
-    let length: i64 = redis::cmd("XLEN").arg(key).query_async(con).await.map_err(qerr)?;
+    let length: i64 = redis::cmd("XLEN").arg(key).query_async(con).await.map_err(main_err)?;
     Ok(StreamPage { entries, next, length })
 }
 
 /// 消费组概况:XINFO GROUPS,每组再取 XINFO CONSUMERS 与 XPENDING 摘要(不取逐条待确认明细)。
 pub async fn stream_groups(con: &mut MultiplexedConnection, key: &str) -> AppResult<Vec<StreamGroup>> {
     expect_type(con, key, "stream").await?;
-    let v: Value = redis::cmd("XINFO").arg("GROUPS").arg(key).query_async(con).await.map_err(qerr)?;
+    let v: Value = redis::cmd("XINFO").arg("GROUPS").arg(key).query_async(con).await.map_err(main_err)?;
     let Value::Array(groups) = v else {
         return Ok(vec![]);
     };
@@ -529,7 +529,7 @@ pub async fn stream_groups(con: &mut MultiplexedConnection, key: &str) -> AppRes
     for g in &groups {
         let p = pairs(g);
         let name = get(&p, "name").map(text).unwrap_or_default();
-        let cv: Value = redis::cmd("XINFO").arg("CONSUMERS").arg(key).arg(&name).query_async(con).await.map_err(qerr)?;
+        let cv: Value = redis::cmd("XINFO").arg("CONSUMERS").arg(key).arg(&name).query_async(con).await.map_err(main_err)?;
         let consumer_list = match &cv {
             Value::Array(cs) => cs
                 .iter()
@@ -546,7 +546,7 @@ pub async fn stream_groups(con: &mut MultiplexedConnection, key: &str) -> AppRes
             _ => vec![],
         };
         // XPENDING 摘要:[总数, 最小 ID, 最大 ID, [[消费者, 数量]…]];没有待确认时后三项为 nil
-        let pv: Value = redis::cmd("XPENDING").arg(key).arg(&name).query_async(con).await.map_err(qerr)?;
+        let pv: Value = redis::cmd("XPENDING").arg(key).arg(&name).query_async(con).await.map_err(main_err)?;
         let (pending_min, pending_max) = match &pv {
             Value::Array(a) => (
                 a.get(1).filter(|x| !matches!(x, Value::Nil)).map(text),

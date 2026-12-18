@@ -31,6 +31,29 @@ pub async fn connect(state: &AppState, kind: &DbKind, id: &str) -> AppResult<()>
 }
 
 /// 断开并移除连接(服务器侧会话随之终止)。
+/// 唤醒探测的结果:连接正常;会话正忙(跳过,不排队等);没在时限内回应(跳过,不判断线 ——
+/// 唤醒后网络常要几秒才恢复,超时就判断线会误报,MySQL 还会因此丢掉一条健康的会话)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PingResult {
+    Ok,
+    Busy,
+    Timeout,
+}
+
+/// 探测最多等多久,超时算「这次跳过」。
+pub const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 唤醒后探测一次用户会话(只执行 `SELECT 1` / ping / `PING`);断了返回「连接已断开」。
+pub async fn ping(state: &AppState, kind: &DbKind, id: &str) -> AppResult<PingResult> {
+    match kind {
+        DbKind::Pg => state.pg_pool.ping(id).await,
+        DbKind::Mysql => state.my_pool.ping(id).await,
+        DbKind::Redis => state.redis_pool.ping(id).await,
+        DbKind::Sqlite => Ok(PingResult::Ok),
+    }
+}
+
 pub async fn disconnect(state: &AppState, kind: &DbKind, id: &str) {
     let tunnel_id = id;
     let id = id.to_string();
@@ -42,6 +65,7 @@ pub async fn disconnect(state: &AppState, kind: &DbKind, id: &str) {
             // 实时会话的专用连接可能经同一条隧道:先停掉它们(退订、关连接、结束后台任务)
             state.redis_pool.stop_lives(&id).await;
             state.redis_pool.abandon_evals(&id).await;
+            state.redis_pool.disconnect(&id).await;
             Ok(())
         }
     };

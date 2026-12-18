@@ -4,6 +4,7 @@
 import { Scroll, Text, View } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { t } from "nsh/i18n";
+import { ReconnectHint } from "./ReconnectHint";
 import { maxRows } from "../store/prefs";
 import { supportsSql } from "../lib/types";
 import { Btn, Dot, Hint, tip, EmptyState, Loading, Icon, SectionLabel } from "../ui/kit";
@@ -130,6 +131,7 @@ export function Results(props: { m: TabModel }) {
       </If>
       <If when={body() === "error"}>
         <ErrorText testID="query-error" mono class="p-3" text={m.err() ?? ""} />
+        <ReconnectHint connId={m.connId} />
         <If when={aiReady()}>
           <View class="flex-row px-3">
             <Btn testID="ai-fix-error" small icon="sparkles" label={t("tab.ai_fix_error")} onPress={() => aiFixError(m)} />

@@ -27,6 +27,15 @@ impl Db {
             .map_err(err)
     }
 
+    /// 唤醒探测:`"ok"`,或会话正忙跳过时 `"busy"`;断了以「连接已断开」报错。
+    pub async fn ping(kind: String, id: String) -> Result<JsonValue, String> {
+        let k = kind_of(&kind)?;
+        spawn(async move { service::ping(&state(), &k, &id).await })
+            .await?
+            .map_err(err)
+            .and_then(json)
+    }
+
     /// 断开连接。
     pub async fn disconnect(kind: String, id: String) -> Result<(), String> {
         let k = kind_of(&kind)?;

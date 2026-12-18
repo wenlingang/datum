@@ -4,6 +4,7 @@
 import { effect, Text, untracked, View } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { t } from "nsh/i18n";
+import { ReconnectHint } from "./ReconnectHint";
 import type { WorkTab } from "../store/workspace";
 import type { IconName } from "../ui/icons";
 import { Icon, Loading } from "../ui/kit";
@@ -76,6 +77,7 @@ function RedisKeyBody(props: { m: TabModel; tabId: string }) {
     <View class="min-h-0 flex-1 px-4 py-3">
       <If when={m.err() !== null && m.redisValue() === null}>
         <ErrorText testID="query-error" mono text={m.err() ?? ""} />
+        <ReconnectHint connId={m.connId} />
       </If>
       <If when={m.redisValue() !== null} else={<If when={m.err() === null}><Loading label={t("tab.running")} /></If>}>
         <RedisKeyEditor

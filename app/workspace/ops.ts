@@ -129,7 +129,8 @@ export async function exportDatabase(connId: string, cleanup?: string) {
     // 侧栏没展开过这个连接时表名还没加载,这里补一次
     let tables = conns.tables(connId) ?? [];
     if (tables.length === 0) {
-      await db.connect(conn.kind, connId);
+      // 只在从未连接时建立连接:再 connect 会换掉用户会话(没提交的事务就没了)
+      if (conns.state(connId) === undefined) await db.connect(conn.kind, connId);
       tables = await db.listObjects(conn.kind, connId);
     }
     if (tables.length === 0) {

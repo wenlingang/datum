@@ -41,7 +41,8 @@ export function SchemaDiff(props: { connId: string }) {
     try {
       // 两边都要先连上(目标库通常还没打开过)
       for (const c of [src, dst]) {
-        if (!conns.isConnected(c.id)) await db.connect(c.kind, c.id);
+        // 只在从未连接时建立连接:已断开的要用户自己「重新连接」(重连会换掉会话)
+        if (conns.state(c.id) === undefined) await db.connect(c.kind, c.id);
       }
       report.set(await db.schemaDiff(src.kind, src.id, dst.id));
     } catch (e) {

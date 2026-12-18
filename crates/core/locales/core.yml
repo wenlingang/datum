@@ -1,6 +1,14 @@
 _version: 2
 core:
   err:
+    redis_timeout:
+      en: "Redis didn't answer within 60 seconds"
+      zh-CN: "Redis 命令超过 60 秒没有响应"
+      zh-TW: "Redis 指令超過 60 秒沒有回應"
+    connection_lost:
+      en: "Connection lost"
+      zh-CN: "连接已断开"
+      zh-TW: "連線已中斷"
     ssh_proxy_jump_invalid:
       en: "Can't read the jump hosts (ProxyJump); write them as [user@]host[:port], separated by commas"
       zh-CN: "看不懂跳板设置(ProxyJump);写法是 [用户@]主机[:端口],多个用逗号隔开"

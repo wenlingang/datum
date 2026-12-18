@@ -108,6 +108,38 @@ workspace:
     en: "New SQL Query (⌘T)"
     zh-CN: "新建 SQL 查询 (⌘T)"
     zh-TW: "新增 SQL 查詢 (⌘T)"
+  status_connecting:
+    en: Connecting…
+    zh-CN: 正在连接…
+    zh-TW: 正在連線…
+  status_lost:
+    en: Connection lost
+    zh-CN: 连接已断开
+    zh-TW: 連線已中斷
+  status_not_connected:
+    en: Not connected
+    zh-CN: 未连接
+    zh-TW: 未連線
+  reconnect:
+    en: Reconnect
+    zh-CN: 重新连接
+    zh-TW: 重新連線
+  conn_lost_toast:
+    en: "Lost connection to %{name}"
+    zh-CN: "连接 %{name} 已断开"
+    zh-TW: "連線 %{name} 已中斷"
+  reconnected:
+    en: "Reconnected to %{name}"
+    zh-CN: "已重新连接 %{name}"
+    zh-TW: "已重新連線 %{name}"
+  reconnected_state_lost:
+    en: "Reconnected to %{name}. Uncommitted transactions, session variables and temporary tables were lost"
+    zh-CN: "已重新连接 %{name}:未提交的事务、会话变量、临时表已丢失"
+    zh-TW: "已重新連線 %{name}:未提交的交易、工作階段變數、暫存表已遺失"
+  reconnect_failed:
+    en: "Couldn't reconnect to %{name}: %{error}"
+    zh-CN: "重新连接 %{name} 失败:%{error}"
+    zh-TW: "重新連線 %{name} 失敗:%{error}"
   connected:
     en: Connected
     zh-CN: 已连接
