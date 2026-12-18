@@ -380,8 +380,11 @@ export interface AgentTarget {
  * 给了 `agent` 且当前模型支持工具时,AI 可自己列表、看表结构、跑只读查询;
  * 模型不支持工具(还没输出就报错)时自动改用普通对话,并在本次运行内记住。
  */
-export async function sendMessage(key: string, systemPrompt: string, text: string, agent?: AgentTarget) {
-  if (streamingKey() !== null || !text.trim()) return;
+/** 一次回复怎么结束的:完成、出错、用户停止;没发出去(已有回复在进行、内容为空)为 skipped。 */
+export type ReplyOutcome = "done" | "error" | "stopped" | "skipped";
+
+export async function sendMessage(key: string, systemPrompt: string, text: string, agent?: AgentTarget): Promise<ReplyOutcome> {
+  if (streamingKey() !== null || !text.trim()) return "skipped";
   let assistantId = 0;
   batch(() => {
     appendMessage(key, "user", text, false);
@@ -501,9 +504,11 @@ export async function sendMessage(key: string, systemPrompt: string, text: strin
   // 原生侧的事件经 post 排到 JS 的下一轮,让它们先到;仍没有终止事件时以累计文本收尾
   if (!finished) await new Promise((r) => setTimeout(r, 0));
   if (!finished) onEvent({ type: "done", full: "" });
-  if (stopRequested) markMessage(key, assistantId, { stopped: true });
+  const stopped = stopRequested;
+  if (stopped) markMessage(key, assistantId, { stopped: true });
   stopRequested = false;
   streamingKey.set(null);
+  return stopped ? "stopped" : errored ? "error" : "done";
 }
 
 refreshAi();

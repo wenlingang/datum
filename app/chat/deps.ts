@@ -13,6 +13,10 @@ import { activeSelectionText, insertAndRun, newQueryTab } from "../tab/index";
 import { copyText, saveRows } from "../workspace/ops";
 
 export const chatDeps = {
+  /** 切到某个连接(点通知回到那段对话时用)。 */
+  activate: (connId: string): void => activate(connId),
+  /** AI 面板此刻看得见(侧边打开或全屏工作台)。 */
+  panelVisible: (): boolean => workspace.aiOpen() || workspace.aiFullscreen(),
   /** 当前连接(当前 tab 的连接,否则侧栏聚焦的连接)。 */
   headConn: (): Connection | undefined => workspace.headConn(),
   /** 当前 tab 正在浏览的表(零成本的上下文来源)。 */

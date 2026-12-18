@@ -4,6 +4,7 @@
 import { signal } from "nsh";
 import { t } from "nsh/i18n";
 import { chat as chatNative, errorText, sql as sqlNative } from "../lib/native";
+import { notifyWhenAway, onNotificationPress } from "../lib/notify";
 import { type Connection, supportsSql, type TableDetail, type ToolDetail, type UndoPrep } from "../lib/types";
 import {
   aiStore,
@@ -12,6 +13,7 @@ import {
   type BoundConn,
   deleteConvo,
   newConvo,
+  type ReplyOutcome,
   selectConvo,
   sendMessage,
   setPendingRef,
@@ -124,7 +126,32 @@ async function prepareAndSend(key: string, to: BoundConn, text: string) {
     return;
   }
   // 关系库:AI 可以自己列表、看表结构、跑只读查询
-  await sendMessage(key, prompt, text, supportsSql(to.kind) ? { kind: to.kind, connId: to.connId } : undefined);
+  const outcome = await sendMessage(key, prompt, text, supportsSql(to.kind) ? { kind: to.kind, connId: to.connId } : undefined);
+  replyFinished(key, to, outcome);
+}
+
+/** 点通知:打开 AI 面板并切到那段对话。 */
+function openNotifiedConvo(id: string) {
+  const key = id.slice("ai:".length);
+  const connId = aiStore.convo(key)?.bound?.connId;
+  setAiOpen(true);
+  if (connId) {
+    chatDeps.activate(connId);
+    selectConvo(connId, key);
+  }
+}
+
+/** 回复结束:面板收着时给应用内提示;窗口不在前台时发系统通知。
+ *  只写连接名,不写回复内容:回复里常有查询出来的数据,系统通知会出现在锁屏与通知中心。用户自己停止的不提示。 */
+function replyFinished(key: string, to: BoundConn, outcome: ReplyOutcome) {
+  if (outcome === "stopped" || outcome === "skipped") return;
+  const text = outcome === "error" ? t("chat.reply_failed") : t("chat.reply_done");
+  if (!chatDeps.panelVisible()) {
+    if (outcome === "error") toast.error(text);
+    else toast.success(text);
+  }
+  onNotificationPress("ai:", openNotifiedConvo);
+  void notifyWhenAway(`ai:${key}`, text, to.label);
 }
 
 /** 「重新生成」/「重试」:去掉最后一轮,原样重发那条用户消息(引用的 SQL 已在正文里)。 */

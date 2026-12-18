@@ -289,3 +289,87 @@ test("回复里的图片不加载、HTML 不解析(防止表数据注入的内�
   await app.waitUntil(() => app.texts().some((s) => s.includes("<b>粗体标签</b>")), { timeout: 5_000 });
   app.dispose();
 });
+
+// ---------------------------------------------------------------- 回复结束的提示
+
+/** 系统通知的测试替身:记下发出的通知与「点通知」监听的注册次数。 */
+function notifyStub() {
+  const shown: { id: string; title: string; body?: string | null }[] = [];
+  let listens = 0;
+  const modules = {
+    nsh: {
+      "Notifications.permission": () => "granted",
+      "Notifications.requestPermission": () => "granted",
+      "Notifications.show": (o: { id: string; title: string; body?: string | null }) => {
+        shown.push(o);
+        return true;
+      },
+      "Notifications.on": (ev: string) => {
+        if (ev === "press") listens++;
+        return () => {};
+      },
+    },
+  };
+  return { shown, modules, listens: () => listens };
+}
+
+test("窗口在后台时回复完成:发系统通知,只写连接名、不写回复内容", async () => {
+  const n = notifyStub();
+  const app = await open("./testing/streaming.tsx", { ...SIZE, modules: n.modules });
+  await app.type("id:ai-input", "建一张 users 表");
+  await app.setLifecycle("background");
+  await app.press("id:ai-send");
+  await app.waitUntil(() => n.shown.length === 1, { timeout: 10_000 });
+  expect(n.shown[0].title).toBe("AI has replied");
+  expect(n.shown[0].body).toBe("local / shop");
+  expect(n.shown[0].id.startsWith("ai:")).toBe(true);
+  expect(n.listens()).toBe(1);
+  // 面板看得见:不再弹应用内提示
+  expect(app.texts()).not.toContain("AI has replied");
+  app.dispose();
+});
+
+test("窗口在前台时回复完成:不发系统通知", async () => {
+  const n = notifyStub();
+  const app = await open("./testing/streaming.tsx", { ...SIZE, modules: n.modules });
+  await app.type("id:ai-input", "建一张 users 表");
+  await app.press("id:ai-send");
+  await app.waitFor("text:/然后初始化几条数据/", { timeout: 10_000 });
+  await app.waitUntil(() => app.enabled("id:ai-send") || app.shows("id:ai-send"));
+  expect(n.shown.length).toBe(0);
+  app.dispose();
+});
+
+test("回复出错且窗口在后台:通知标题说明出错", async () => {
+  const n = notifyStub();
+  const app = await open("./testing/error.tsx", { ...SIZE, modules: n.modules });
+  await app.type("id:ai-input", "hi");
+  await app.setLifecycle("background");
+  await app.submit("id:ai-input");
+  await app.waitUntil(() => n.shown.length === 1, { timeout: 10_000 });
+  expect(n.shown[0].title).toBe("AI reply failed");
+  app.dispose();
+});
+
+test("用户自己停止的回复:不发通知", async () => {
+  const n = notifyStub();
+  const app = await open("./testing/slow.tsx", { ...SIZE, clock: {}, modules: n.modules });
+  const clock = app.clock!;
+  await app.type("id:ai-input", "讲讲这个库");
+  await app.setLifecycle("background");
+  await app.press("id:ai-send");
+  await clock.runFor(300);
+  await app.press("id:ai-stop");
+  await clock.runFor(500);
+  await app.waitFor("id:ai-stopped");
+  expect(n.shown.length).toBe(0);
+  app.dispose();
+});
+
+test("AI 面板收着时回复完成:给应用内提示", async () => {
+  const app = await open("./testing/hidden.tsx", SIZE);
+  await app.type("id:ai-input", "建一张 users 表");
+  await app.press("id:ai-send");
+  await app.waitUntil(() => app.texts().includes("AI has replied"), { timeout: 10_000 });
+  app.dispose();
+});

@@ -1,5 +1,13 @@
 _version: 2
 chat:
+  reply_done:
+    en: AI has replied
+    zh-CN: AI 已回复
+    zh-TW: AI 已回覆
+  reply_failed:
+    en: AI reply failed
+    zh-CN: AI 回复出错
+    zh-TW: AI 回覆出錯
   title:
     en: AI
     zh-CN: AI

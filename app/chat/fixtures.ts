@@ -65,6 +65,8 @@ export interface FakeOptions {
   agentError?: string;
   /** 事件间隔(毫秒) */
   delay?: number;
+  /** AI 面板看不见(收起)时的情形;默认看得见 */
+  panelHidden?: boolean;
   queries?: string[];
   inserted?: { sql: string; connId: string; confirmed: boolean }[];
   queryResult?: (sql: string) => QueryResult;
@@ -116,6 +118,8 @@ export function installFakes(o: FakeOptions = {}) {
   };
   chatDeps.headConn = () => FAKE_CONN;
   chatDeps.currentTable = () => null;
+  chatDeps.panelVisible = () => !o.panelHidden;
+  chatDeps.activate = () => {};
   chatDeps.tables = async () => ["users", "orders"];
   chatDeps.columns = () => ({ orders: [{ name: "total", dataType: "numeric" }] });
   chatDeps.tableDetail = async () => ({ columns: [], indexes: [] });
