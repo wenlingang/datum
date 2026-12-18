@@ -366,6 +366,63 @@ fn pg_passthrough_ok(c: &SrcColumn) -> bool {
     c.builtin && c.enum_values.is_empty()
 }
 
+/// 能原样拼进建表语句的类型写法:单词、`(数字[, 数字])`、`[]`(如 `timestamp(3) with time zone`、
+/// `decimal(10,2) unsigned`、`integer[]`);MySQL 另认 `enum(...)` / `set(...)`,每个值都得是完整的字符串字面量。
+/// 没有引号、分号、注释,也没有括号外的逗号,拼进去改变不了语句结构。
+fn safe_type_text(d: Dialect, raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        // SQLite 的列可以不写类型
+        return d == Dialect::Sqlite;
+    }
+    if d == Dialect::Mysql {
+        let lower = t.to_ascii_lowercase();
+        if let Some(list) = ["enum(", "set("].iter().find_map(|p| lower.starts_with(p).then(|| &t[p.len()..])) {
+            return quoted_list(list);
+        }
+    }
+    let mut depth = 0;
+    for ch in t.chars() {
+        match ch {
+            '(' if depth == 0 => depth = 1,
+            ')' if depth == 1 => depth = 0,
+            ',' | ' ' if depth == 1 => {}
+            c if depth == 1 && c.is_ascii_digit() => {}
+            c if depth == 0 && (c.is_ascii_alphanumeric() || c == '_' || c == ' ' || c == '[' || c == ']') => {}
+            _ => return false,
+        }
+    }
+    depth == 0
+}
+
+/// `'a','it''s')`:逗号隔开的完整字符串字面量,以右括号结束,后面什么都没有。
+fn quoted_list(s: &str) -> bool {
+    let mut chars = s.chars().peekable();
+    loop {
+        if chars.next() != Some('\'') {
+            return false;
+        }
+        loop {
+            match chars.next() {
+                Some('\'') if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                }
+                Some('\'') => break,
+                Some('\\') => {
+                    chars.next();
+                }
+                Some(_) => {}
+                None => return false,
+            }
+        }
+        match chars.next() {
+            Some(',') => continue,
+            Some(')') => return chars.next().is_none(),
+            _ => return false,
+        }
+    }
+}
+
 /// 目标列的类型:同种数据库原样照搬(PG 的自定义类型除外),否则按逻辑类型换写法。
 /// 返回 (类型写法, 逻辑类型, 提示)。
 pub fn target_type(src: Dialect, target: Dialect, c: &SrcColumn, ctx: Ctx) -> (String, Ty, Option<Warn>) {
@@ -375,7 +432,8 @@ pub fn target_type(src: Dialect, target: Dialect, c: &SrcColumn, ctx: Ctx) -> (S
             Dialect::Pg => pg_passthrough_ok(c),
             Dialect::Mysql | Dialect::Sqlite => true,
         };
-        if same {
+        // 照搬的是源库里的类型文本(SQLite 的声明类型可以是任意文本):不像类型名的不照搬
+        if same && safe_type_text(src, &c.raw_type) {
             return (c.raw_type.clone(), ty, None);
         }
     }
@@ -598,6 +656,26 @@ pub fn map_default(raw: Option<&str>, src: Dialect, ty: &Ty, target: Dialect, ta
 mod tests {
     use super::*;
     use Dialect::{Mysql, Pg, Sqlite};
+
+    #[test]
+    fn passthrough_types_must_look_like_type_names() {
+        let ctx = Ctx::default();
+        let tt = |d: Dialect, raw: &str, base: &str| target_type(d, d, &col(raw, base), ctx).0;
+        // 正常写法照搬
+        assert_eq!(tt(Dialect::Sqlite, "VARCHAR(50)", "varchar(50)"), "VARCHAR(50)");
+        assert_eq!(tt(Dialect::Pg, "timestamp(3) with time zone", "timestamptz"), "timestamp(3) with time zone");
+        assert_eq!(tt(Dialect::Pg, "numeric(10,2)", "numeric"), "numeric(10,2)");
+        assert_eq!(tt(Dialect::Pg, "integer[]", "int4"), "integer[]");
+        assert_eq!(tt(Dialect::Mysql, "decimal(10,2) unsigned", "decimal"), "decimal(10,2) unsigned");
+        assert_eq!(tt(Dialect::Mysql, "enum('a','it''s')", "enum"), "enum('a','it''s')");
+        // SQLite 的声明类型可以是任意文本:带分号、引号、注释的不能原样拼进建表语句
+        let evil = tt(Dialect::Sqlite, "a);drop table z;--", "a);drop table z;--");
+        assert!(!evil.contains("drop") && !evil.contains(';'), "{evil}");
+        let evil = tt(Dialect::Sqlite, "INT, extra TEXT", "int, extra text");
+        assert!(!evil.contains("extra"), "{evil}");
+        let evil = tt(Dialect::Mysql, "enum('a'),evil int,x enum('b')", "enum");
+        assert!(!evil.contains("evil"), "{evil}");
+    }
 
     fn col(raw: &str, base: &str) -> SrcColumn {
         SrcColumn { name: "c".into(), raw_type: raw.into(), base: base.into(), builtin: true, ..Default::default() }
