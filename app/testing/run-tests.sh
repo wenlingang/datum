@@ -66,6 +66,11 @@ if want workspace; then
   pconn() { printf '{"id":"%s","name":"%s","kind":"pg","env":"local","host":"127.0.0.1","port":1,"user":"u","database":"d","sslMode":"disable"}' "$1" "$2"; }
   printf '[%s,%s]\n' "$(pconn c-a a)" "$(pconn c-b b)" > "$C/connections.json"
   run workspace-connection "$C" workspace/connection.test.tsx
+  # 长任务完成提示:两个假的 PG 连接(原生用替身)+ 一个真实的 SQLite(慢查询、停止要真的在原生侧执行)
+  N="$ROOT/task-notify"; mkdir -p "$N"
+  sqlite3 "$N/slow.db" "create table t(x int);"
+  printf '[%s,%s,%s]\n' "$(pconn c-a a)" "$(pconn c-b b)" "$(conn c-s slow "$N/slow.db")" > "$N/connections.json"
+  run workspace-task-notify "$N" workspace/task-notify.test.tsx
   # 新版本提示:更新模块用测试替身;会写 ui_prefs.json(跳过的版本),用独立的配置目录
   U="$ROOT/update"; mkdir -p "$U"
   cp "$D/roastery.db" "$D/shop.db" "$U/"
@@ -101,7 +106,8 @@ if want workspace; then
   sqlite3 "$D/td.db" "create table categories(id integer primary key, name text not null unique); insert into categories(name) values('Beans'),('Gear');
     create table products(id integer primary key, category_id integer not null references categories(id), sku varchar(12) not null unique, name text not null, price numeric(8,2) check (price >= 0), status text not null check (status in ('active','draft','archived')), email text, created_at text, updated_at text);
     insert into products(category_id, sku, name, price, status) values(1,'SKU-1','Boquete',12,'active'),(2,'SKU-2','Grinder',99,'draft'),(1,'SKU-3','Nyeri',9,'active');
-    create table empty_parent(id integer primary key); create table orphan(id integer primary key, p_id integer not null references empty_parent(id));"
+    create table empty_parent(id integer primary key); create table orphan(id integer primary key, p_id integer not null references empty_parent(id));
+    create table notes(id integer primary key, body text);"
   printf '[%s]\n' "$(conn c-td testdata "$D/td.db")" > "$D/connections.json"
   # 「让 AI 推断各列」:假服务固定回一段生成器建议;请求里只能有表结构,不能有行数据
   printf '%s' '{"columns":[{"name":"sku","generator":"text","minLen":10,"maxLen":10},{"name":"price","generator":"decimal","min":5,"max":50},{"name":"status","generator":"pickList","values":["active","bogus"]},{"name":"ghost","generator":"email"}],"note":"ok"}' > "$D/reply.txt"

@@ -14,7 +14,8 @@ if (!/^\/(private\/)?(tmp|var\/folders)\//.test(CONFIG)) {
   throw new Error(`refusing to run against ${CONFIG}: set DATUM_CONFIG_DIR to a temporary directory`);
 }
 
-const start = () => open("./testing/Harness.tsx", { platform: "macos", width: 1200, height: 800 });
+const start = (modules?: Record<string, Record<string, unknown>>) =>
+  open("./testing/Harness.tsx", { platform: "macos", width: 1200, height: 800, ...(modules ? { modules: modules as never } : {}) });
 
 // 测试里 fs 受沙箱限制,经原生模块读落盘文件
 async function readJson(name: string): Promise<any> {
@@ -340,6 +341,35 @@ describe("import", () => {
     // 再导一次同名新表:建表失败,整体回滚
     await app.press("id:import-data-run");
     await app.waitFor("text:/^Import failed: Failed to create the table/", { timeout: 15_000 });
+    app.dispose();
+  });
+
+  test("CSV 导入在后台完成:发系统通知(只写连接名、行数与表名)", async () => {
+    const shown: { title: string; body?: string | null }[] = [];
+    const csv = `${CONFIG}/notify.csv`;
+    Store.writeTextFile(csv, "id,name\n1,Ann\n2,Bob\n3,Cy\n");
+    const app = await start({
+      nsh: {
+        "Notifications.permission": () => "granted",
+        "Notifications.requestPermission": () => "granted",
+        "Notifications.show": (o: { title: string; body?: string | null }) => {
+          shown.push(o);
+          return true;
+        },
+        "Notifications.on": () => () => {},
+      },
+    });
+    await app.waitFor("text:temp-sqlite");
+    await app.press("id:dev-import-data");
+    await app.type("id:import-data-path", csv);
+    await app.waitFor("text:/^CSV · Comma/");
+    await app.clear("id:import-data-table");
+    await app.type("id:import-data-table", "notify_imp");
+    await app.setLifecycle("background");
+    await app.press("id:import-data-run");
+    await app.waitUntil(() => shown.length === 1, { timeout: 15_000 });
+    expect(shown[0].title).toBe("Import finished");
+    expect(shown[0].body).toBe("temp-sqlite · 3 rows → notify_imp");
     app.dispose();
   });
 

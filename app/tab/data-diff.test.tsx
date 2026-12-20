@@ -15,8 +15,8 @@ function expectCounts(app: App) {
   }
 }
 
-async function openItems(table = "items"): Promise<App> {
-  const app = await open("../App.tsx", desktop);
+async function openItems(table = "items", modules?: Record<string, Record<string, unknown>>): Promise<App> {
+  const app = await open("../App.tsx", modules ? { ...desktop, modules: modules as never } : desktop);
   await app.press("id:rail-c-src");
   await app.waitFor(`id:table-list >> label:${table}`);
   await app.rightClick(`id:table-list >> label:${table}`);
@@ -83,5 +83,49 @@ test("没有主键也没有唯一键的表:说明原因,不能开始", async () 
   const app = await openItems("nopk");
   await app.waitFor("id:ddiff-no-key", { timeout: 10_000 });
   expect(app.enabled("id:ddiff-run")).toBe(false);
+  app.dispose();
+});
+
+/** 系统通知的测试替身:记下发出的通知。 */
+function notifyStub() {
+  const shown: { id: string; title: string; body?: string | null }[] = [];
+  const modules = {
+    nsh: {
+      "Notifications.permission": () => "granted",
+      "Notifications.requestPermission": () => "granted",
+      "Notifications.show": (o: { id: string; title: string; body?: string | null }) => {
+        shown.push(o);
+        return true;
+      },
+      "Notifications.on": () => () => {},
+    },
+  };
+  return { shown, modules };
+}
+
+test("窗口在后台时对比完成:发系统通知(只写表名)", async () => {
+  const n = notifyStub();
+  const app = await openItems("items", n.modules);
+  await app.waitUntil(() => app.enabled("id:ddiff-run"), { timeout: 10_000 });
+  await app.setLifecycle("background");
+  await app.press("id:ddiff-run");
+  await app.waitUntil(() => n.shown.length === 1, { timeout: 15_000 });
+  expect(n.shown[0].title).toBe("Data comparison finished");
+  expect(n.shown[0].body).toBe("src.items → dst.items · 4 differences");
+  app.dispose();
+});
+
+test("在前台切到别的 tab 时对比完成:应用内提示;正看着不提示", async () => {
+  const n = notifyStub();
+  const app = await openItems("items", n.modules);
+  await app.waitUntil(() => app.enabled("id:ddiff-run"), { timeout: 10_000 });
+  await app.press("id:ddiff-run");
+  await app.waitFor("id:ddiff-summary", { timeout: 15_000 });
+  expect(app.texts().some((x) => x.startsWith("Data comparison finished"))).toBe(false);
+  // 再跑一次,立刻新开一个查询 tab 切走
+  await app.press("id:ddiff-run");
+  await app.press("id:new-query-tab");
+  await app.waitUntil(() => app.texts().some((x) => x.startsWith("Data comparison finished")), { timeout: 15_000 });
+  expect(n.shown.length).toBe(0);
   app.dispose();
 });

@@ -362,6 +362,18 @@ tab:
     en: "Result %{n} · Not run"
     zh-CN: "结果 %{n} · 未执行"
     zh-TW: "結果 %{n} · 未執行"
+  query_done_notify:
+    en: Query finished
+    zh-CN: 查询完成
+    zh-TW: 查詢完成
+  query_failed_notify:
+    en: Query failed
+    zh-CN: 查询出错
+    zh-TW: 查詢出錯
+  query_notify_body:
+    en: "%{tab} · %{conn} · %{secs} s"
+    zh-CN: "%{tab} · %{conn} · 用时 %{secs} 秒"
+    zh-TW: "%{tab} · %{conn} · 用時 %{secs} 秒"
   stmt_skipped:
     en: "Not run: an earlier statement failed."
     zh-CN: "未执行:前面的语句出错了。"
@@ -1824,6 +1836,18 @@ plan:
     zh-CN: "实际执行耗时 %{ms} ms"
     zh-TW: "實際執行耗時 %{ms} ms"
 ddiff:
+  notify_done:
+    en: Data comparison finished
+    zh-CN: 数据对比完成
+    zh-TW: 資料比對完成
+  notify_failed:
+    en: Data comparison failed
+    zh-CN: 数据对比出错
+    zh-TW: 資料比對出錯
+  notify_body:
+    en: "%{tables} · %{n} differences"
+    zh-CN: "%{tables} · %{n} 处差异"
+    zh-TW: "%{tables} · %{n} 處差異"
   title:
     en: Compare Data
     zh-CN: 数据对比

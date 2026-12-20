@@ -21,7 +21,9 @@ import type {
   TdProgress,
 } from "../lib/types";
 import { aiStore } from "../store/ai";
+import { askNotifyPermission } from "../lib/notify";
 import { conns, refreshTables } from "../store/conns";
+import { notifyTaskDone } from "../store/taskDone";
 import { recordWrite } from "../store/journal";
 import { toast } from "../store/toast";
 import { findTableTab } from "../store/workspace";
@@ -286,6 +288,16 @@ function TestDataForm(props: { connId: string; table: string }) {
         elapsedMs: startedAt ? Date.now() - startedAt : 0,
       });
     }
+    if (!p.cancelled) {
+      // 对话框自己显示结果;窗口不在前台时发系统通知(只写连接名、行数与表名)
+      notifyTaskDone({
+        kind: "testdata",
+        title: t(p.error ? "testdata.notify_failed" : "testdata.notify_done"),
+        body: t("testdata.notify_body", { conn: conns.get(connId)?.name ?? "", n: p.committed.toLocaleString(), table }),
+        level: p.error ? "error" : "success",
+        toastInApp: false,
+      });
+    }
     if (p.cancelled) {
       report.set({
         ok: false,
@@ -313,6 +325,7 @@ function TestDataForm(props: { connId: string; table: string }) {
     progress.set(null);
     startedAt = Date.now();
     startedSeed = p.seed;
+    void askNotifyPermission();
     try {
       await testData.start(kind, connId, p);
     } catch (e) {

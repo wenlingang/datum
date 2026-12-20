@@ -5,7 +5,10 @@ import { batch, signal, type Signal } from "nsh";
 import { t } from "nsh/i18n";
 import { db, errorText } from "../lib/native";
 import type { DataDiffInspection, DataDiffKind, DataDiffProgress, DataDiffReport } from "../lib/types";
-import { conns, loadTables } from "../store/conns";
+import { askNotifyPermission } from "../lib/notify";
+import { activate, conns, loadTables } from "../store/conns";
+import { notifyTaskDone } from "../store/taskDone";
+import { focusTab, workspace } from "../store/workspace";
 
 /** 每边默认最多读的行数(与 core 的默认一致)。 */
 export const DEFAULT_MAX_ROWS = 1_000_000;
@@ -187,6 +190,7 @@ export async function runCompare(m: DataDiffModel) {
   if (!src || !st || !tc || !tt || !canRun(m)) return;
   resetResult(m);
   m.running.set(true);
+  void askNotifyPermission();
   try {
     const job = await db.dataDiffStart({
       kind: src.kind,
@@ -230,6 +234,30 @@ function poll(m: DataDiffModel) {
     m.category.set("all");
   });
   if (p?.done && p.report) refreshScript(m);
+  if (p?.done) compareFinished(m, p);
+}
+
+/** 对比结束(用户取消的除外):窗口不在前台发系统通知、不在这个 tab 上给应用内提示;
+ *  只写表名与差异数,不写数据。点通知切回这个 tab。 */
+function compareFinished(m: DataDiffModel, p: DataDiffProgress) {
+  if (p.cancelled || p.report?.cancelled) return;
+  const r = p.report;
+  const src = conns.get(m.sourceConn())?.name ?? "";
+  const dst = conns.get(m.targetConn() ?? "")?.name ?? "";
+  const tables = `${src}.${m.sourceTable() ?? ""} → ${dst}.${m.targetTable() ?? ""}`;
+  const tab = workspace.tabs().find((x) => x.state === m);
+  notifyTaskDone({
+    kind: "ddiff",
+    title: t(p.error ? "ddiff.notify_failed" : "ddiff.notify_done"),
+    body: r ? t("ddiff.notify_body", { tables, n: (r.onlySource + r.onlyTarget + r.different).toLocaleString() }) : tables,
+    level: p.error ? "error" : "success",
+    toastInApp: workspace.activeTab()?.state !== m,
+    onPress: () => {
+      if (!tab) return;
+      activate(tab.connId);
+      focusTab(tab);
+    },
+  });
 }
 
 export function cancelCompare(m: DataDiffModel) {

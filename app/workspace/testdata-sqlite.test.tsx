@@ -102,3 +102,33 @@ test("让 AI 推断各列:只发表结构,建议经本地校验后填进方案",
   expect(app.value("id:testdata-param-5-values")).toBe("active");
   app.dispose();
 });
+
+test("窗口在后台时生成完成:发系统通知(只写连接名、行数与表名)", async () => {
+  const shown: { title: string; body?: string | null }[] = [];
+  const app = await open("../App.tsx", {
+    ...desktop,
+    modules: {
+      nsh: {
+        "Notifications.permission": () => "granted",
+        "Notifications.requestPermission": () => "granted",
+        "Notifications.show": (o: { title: string; body?: string | null }) => {
+          shown.push(o);
+          return true;
+        },
+        "Notifications.on": () => () => {},
+      },
+    },
+  });
+  await app.press("id:rail-c-td");
+  await app.waitFor("id:table-list >> label:notes");
+  await openDialog(app, "notes");
+  await app.clear("id:testdata-rows");
+  await app.type("id:testdata-rows", "5");
+  await app.waitFor("id:testdata-run >> text:Generate 5 Rows");
+  await app.setLifecycle("background");
+  await app.press("id:testdata-run");
+  await app.waitUntil(() => shown.length === 1, { timeout: 15_000 });
+  expect(shown[0].title).toBe("Test data generated");
+  expect(shown[0].body).toBe("testdata · 5 rows → notes");
+  app.dispose();
+});

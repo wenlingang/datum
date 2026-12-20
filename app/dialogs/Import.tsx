@@ -7,7 +7,9 @@ import { Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import { db, dialogsNative, errorText, sql, store } from "../lib/native";
 import { supportsSql } from "../lib/types";
+import { askNotifyPermission } from "../lib/notify";
 import { conns, refreshTables } from "../store/conns";
+import { notifyTaskDone } from "../store/taskDone";
 import { recordWrite } from "../store/journal";
 import { Btn, DbIcon, color, SectionLabel } from "../ui/kit";
 import { editorText } from "../ui/editor";
@@ -133,17 +135,29 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
     // 写操作留痕:整段脚本记一条(超长的由写日志截断并标记);只读脚本不记
     const write = !sql.isReadOnly(stmts.join(";\n"));
     const started = Date.now();
+    void askNotifyPermission();
+    // 结束提示:对话框自己显示结果,只在窗口不在前台时发系统通知(只写连接名与条数)
+    const done = (ok: boolean, count: number) =>
+      notifyTaskDone({
+        kind: "import",
+        title: t(ok ? "import.notify_done" : "import.notify_failed"),
+        body: t("import.notify_body", { conn: conn.name, n: count }),
+        level: ok ? "success" : "error",
+        toastInApp: false,
+      });
     try {
       // 只在从未连接时建立连接:再 connect 会换掉用户会话(编辑器里没提交的事务就没了);已断开的要用户自己重新连接
       if (conns.state(conn.id) === undefined) await db.connect(conn.kind, conn.id);
       const n = await db.importSql(conn.kind, conn.id, stmts);
       if (write) recordWrite({ connId: conn.id, source: "import", sql: stmts.join(";\n"), ok: true, elapsedMs: Date.now() - started });
+      done(true, n);
       if (!alive) return;
       report.set({ ok: true, text: t("import.done", { count: n }) });
       // 结构可能已变:刷新侧栏表列表
       void refreshTables(conn.id);
     } catch (e) {
       if (write) recordWrite({ connId: conn.id, source: "import", sql: stmts.join(";\n"), ok: false, error: errorText(e), elapsedMs: Date.now() - started });
+      done(false, stmts.length);
       if (alive) report.set({ ok: false, text: t("import.failed", { error: errorText(e) }) });
     } finally {
       props.running.set(false);

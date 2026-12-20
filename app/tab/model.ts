@@ -34,13 +34,15 @@ import {
   supportsCancel,
   supportsSql,
 } from "../lib/types";
-import { conns, refreshTables, reportError } from "../store/conns";
+import { activate, conns, refreshTables, reportError } from "../store/conns";
+import { seconds, notifyTaskDone } from "../store/taskDone";
+import { askNotifyPermission } from "../lib/notify";
 import { forgetUndo, recordHistory } from "../store/history";
 import { journalIdsOf, newJournalId, recordWrite } from "../store/journal";
 import { maxRows } from "../store/prefs";
 import { hideInDemo } from "../store/privacy";
 import { toast } from "../store/toast";
-import type { WorkTab } from "../store/workspace";
+import { focusTab, type WorkTab, workspace } from "../store/workspace";
 import { openIndexAdvisor } from "./advisorModel";
 import { caretOf, primaryRange } from "./textpos";
 
@@ -222,6 +224,8 @@ export interface TabModel {
   pendingLoad: boolean;
   /** 递增:只有最新一次异步执行的结果生效 */
   token: number;
+  /** 用户点了「停止」:这次执行结束时不给完成提示 */
+  stopRequested: boolean;
   filterSeq: number;
   viewCache: { result: QueryResult | null; applied: FilterRow[]; conj: Conj; out: number[] } | null;
 }
@@ -316,6 +320,7 @@ export function createModel(kind: "table" | "query", connId: string, dbKind: DbK
     revealed: signal<{ of: QueryResult | null; keys: string[] }>({ of: null, keys: [] }),
     pendingLoad: false,
     token: 0,
+    stopRequested: false,
     filterSeq: 0,
     viewCache: null,
   };
@@ -530,20 +535,24 @@ async function spawnQuery(
   m.readOnlyNext = false;
   m.running.set(true);
   const started = Date.now();
+  const watch = watchLongQuery(m, token);
   try {
     const r = readOnly
       ? await db.queryReadOnly(m.dbKind, m.connId, sql, maxRows())
       : await db.query(m.dbKind, m.connId, sql, maxRows());
     onSettled?.(r, null, Date.now() - started);
+    clearTimeout(watch);
     if (token !== m.token) return;
     batch(() => {
       m.running.set(false);
       m.err.set(null);
       onOk(r, Date.now() - started);
     });
+    queryFinished(m, true, Date.now() - started);
   } catch (e) {
     // 写操作出错也留痕(界面上丢弃的过期结果不算:那次执行仍然发生了)
     onSettled?.(null, errorText(e), Date.now() - started);
+    clearTimeout(watch);
     if (token !== m.token) return;
     batch(() => {
       m.running.set(false);
@@ -552,7 +561,39 @@ async function spawnQuery(
       m.result.set(null);
       m.gridSelection.set(null);
     });
+    queryFinished(m, false, Date.now() - started);
   }
+}
+
+/** 查询跑到这么久才算「长查询」:结束时给完成提示(短的不打扰)。 */
+const LONG_QUERY_MS = 10_000;
+
+/** 开始执行时调用:清掉上次的「停止」;查询跑到 LONG_QUERY_MS 还没结束,就在这时问一次通知权限
+ *  (不在每次执行时问:短查询不该弹系统授权框)。返回的定时器在结束时清掉。 */
+function watchLongQuery(m: TabModel, token: number): ReturnType<typeof setTimeout> {
+  m.stopRequested = false;
+  return setTimeout(() => {
+    if (m.kind === "query" && m.running() && token === m.token) void askNotifyPermission();
+  }, LONG_QUERY_MS);
+}
+
+/** 查询 tab 的执行结束:跑了 LONG_QUERY_MS 以上、不是用户停止的,给完成提示。
+ *  通知只写 tab 标题、连接名、用时;正看着这个 tab 时不提示,点通知切回这个 tab。 */
+function queryFinished(m: TabModel, ok: boolean, elapsed: number) {
+  if (m.kind !== "query" || m.stopRequested || elapsed < LONG_QUERY_MS) return;
+  const tab = workspace.tabs().find((x) => x.state === m);
+  notifyTaskDone({
+    kind: "query",
+    title: t(ok ? "tab.query_done_notify" : "tab.query_failed_notify"),
+    body: t("tab.query_notify_body", { tab: tab?.title() ?? "", conn: conns.get(m.connId)?.name ?? "", secs: seconds(elapsed) }),
+    level: ok ? "success" : "error",
+    toastInApp: workspace.activeTab()?.state !== m,
+    onPress: () => {
+      if (!tab) return;
+      activate(tab.connId);
+      focusTab(tab);
+    },
+  });
 }
 
 function resetFilter(m: TabModel) {
@@ -570,6 +611,7 @@ function resetFilter(m: TabModel) {
  *  多语句执行随之停在这一条。只发请求,结果仍由原来的执行流程落到结果区。 */
 export function stop(m: TabModel) {
   if (!m.running() || !supportsCancel(m.dbKind)) return;
+  m.stopRequested = true;
   db.cancelQuery(m.dbKind, m.connId).catch((e) => m.err.set(errorText(e)));
 }
 
@@ -705,6 +747,8 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
     m.plan.set(null);
     m.lastRun.set({ sql: statements.join(";\n"), explain: false });
   });
+  const startedAll = Date.now();
+  const watch = watchLongQuery(m, token);
   // SQLite:脚本可能自己写了 BEGIN / PRAGMA(如结构对比生成的重建表脚本),中途出错停下会把连接留在
   // 未结束的事务里、legacy_alter_table / foreign_keys 停在改过的值;先记下,出错后善后
   const flags = m.dbKind === "sqlite" && !readOnly ? await db.sqliteSessionFlags(m.connId).catch(() => null) : null;
@@ -759,12 +803,14 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
       out[errorAt] = { ...item, error: `${item.error}\n${t("tab.sqlite_rolled_back")}` };
     }
   }
+  clearTimeout(watch);
   batch(() => {
     m.running.set(false);
     m.undo.set(combineUndo(undos));
     m.multi.set(out);
     selectResult(m, errorAt >= 0 ? errorAt : out.length - 1);
   });
+  queryFinished(m, errorAt < 0, Date.now() - startedAll);
   if (schemaChanged && conns.tables(m.connId)) void refreshTables(m.connId);
 }
 

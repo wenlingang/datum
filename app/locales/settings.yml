@@ -714,6 +714,18 @@ conn_form:
 
 # 导入数据库(dialogs/import.rs)
 import:
+  notify_done:
+    en: Import finished
+    zh-CN: 导入完成
+    zh-TW: 匯入完成
+  notify_failed:
+    en: Import failed
+    zh-CN: 导入失败
+    zh-TW: 匯入失敗
+  notify_body:
+    en: "%{conn} · %{n} statements"
+    zh-CN: "%{conn} · %{n} 条语句"
+    zh-TW: "%{conn} · %{n} 條語句"
   title:
     en: Import Database
     zh-CN: 导入数据库
@@ -773,6 +785,10 @@ import:
 
 # 导入 CSV / JSON 成 SQLite 表(dialogs/ImportData.tsx)
 import_data:
+  notify_body:
+    en: "%{conn} · %{n} rows → %{table}"
+    zh-CN: "%{conn} · %{n} 行 → %{table}"
+    zh-TW: "%{conn} · %{n} 列 → %{table}"
   title:
     en: "Import CSV / JSON"
     zh-CN: "导入 CSV / JSON"

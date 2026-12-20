@@ -16,7 +16,9 @@ import type {
   ImportQuote,
   ImportSource,
 } from "../lib/types";
+import { askNotifyPermission } from "../lib/notify";
 import { conns, loadTables, refreshTables } from "../store/conns";
+import { notifyTaskDone } from "../store/taskDone";
 import { recordWrite } from "../store/journal";
 import { formatBytes } from "../tab/RedisInsight";
 import { Btn, DbIcon, IconButton, TextField, color, EmptyState } from "../ui/kit";
@@ -199,6 +201,16 @@ export function ImportDataView(props: { connId: string; running: Signal<boolean>
       recordWrite({ connId: n.connId, source: "import", sql: n.sql, ok: !p.error, affected: p.error ? null : p.rows, error: p.error, elapsedMs: Date.now() - n.started });
     }
     journalNote = null;
+    if (!p.cancelled) {
+      // 对话框自己显示结果;窗口不在前台时发系统通知(只写连接名、行数与表名)
+      notifyTaskDone({
+        kind: "import",
+        title: t(p.error ? "import.notify_failed" : "import.notify_done"),
+        body: t("import_data.notify_body", { conn: conns.get(connId() ?? "")?.name ?? "", n: p.rows.toLocaleString(), table: target() }),
+        level: p.error ? "error" : "success",
+        toastInApp: false,
+      });
+    }
     if (p.cancelled) report.set({ ok: false, text: t("import_data.cancelled") });
     else if (p.error) report.set({ ok: false, text: t("import.failed", { error: p.error }) });
     else {
@@ -226,6 +238,7 @@ export function ImportDataView(props: { connId: string; running: Signal<boolean>
       started: Date.now(),
     };
     try {
+      void askNotifyPermission();
       // 只在从未连接时建立连接:再 connect 会重开文件,编辑器里没提交的事务就没了
       if (conns.state(conn.id) === undefined) await db.connect(conn.kind, conn.id);
       await db.sqliteImportStart(conn.id, {
