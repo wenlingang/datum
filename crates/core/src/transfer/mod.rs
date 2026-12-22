@@ -178,6 +178,8 @@ pub struct TransferPlan {
     pub sql: String,
     /// 有表要删除重建
     pub destructive: bool,
+    /// 源和目标是同一个库
+    pub same_db: bool,
     /// 目标是 staging / prod:执行前要确认
     pub needs_confirm: bool,
     /// 不允许执行的原因(prod 上删除重建)
@@ -209,7 +211,16 @@ fn same_database(a: &Connection, b: &Connection) -> bool {
             let canon = |p: &Option<String>| p.as_deref().and_then(|p| std::fs::canonicalize(p).ok());
             canon(&a.file_path).is_some() && canon(&a.file_path) == canon(&b.file_path)
         }
-        _ => a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.database == b.database && a.ssh.is_none() == b.ssh.is_none(),
+        _ => host_key(&a.host) == host_key(&b.host) && a.port == b.port && a.database == b.database && a.ssh.is_none() == b.ssh.is_none(),
+    }
+}
+
+/// 主机名比较用:本机的几种写法当成同一个(localhost 与 127.0.0.1 连的是同一个库,删除重建会删到源表)。
+fn host_key(host: &str) -> String {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    match h.as_str() {
+        "localhost" | "127.0.0.1" | "::1" | "" => "localhost".into(),
+        _ => h,
     }
 }
 
@@ -552,6 +563,15 @@ pub(crate) async fn plan_with(
             if columns.iter().all(|c| c.skipped) {
                 error = Some(t!("core.transfer.no_matching_columns", table = &target).to_string());
             }
+            // PG 显式写入自增 / 标识列不会推进序列,追加后要推进,否则之后业务插入主键冲突。
+            // 执行时先查这一列有没有序列,没有就跳过(见 run::reset_serial)。
+            if d == Dialect::Pg {
+                ddl.serial_cols = columns
+                    .iter()
+                    .filter(|c| !c.skipped && (c.auto_inc || src_table.pk.contains(&c.name)))
+                    .map(|c| c.target_name.clone())
+                    .collect();
+            }
         }
         if action != Action::Append {
             if action == Action::Recreate && target_exists {
@@ -626,6 +646,7 @@ pub(crate) async fn plan_with(
         foreign_keys,
         sql,
         destructive,
+        same_db,
         needs_confirm: dst_conn.env != Env::Local,
         blocked,
     })
@@ -668,20 +689,33 @@ fn conn_label(c: &Connection) -> String {
     }
 }
 
+/// 执行顺序。旧表在各自那张表的事务里才删,删表要引用方先删,
+/// 所以有删除重建的表时倒着复制(外键最后才加,复制顺序不影响数据)。
+pub(crate) fn exec_order(tables: &[TablePlan]) -> Vec<usize> {
+    if tables.iter().any(|t| t.ddl.drop.is_some()) {
+        (0..tables.len()).rev().collect()
+    } else {
+        (0..tables.len()).collect()
+    }
+}
+
+/// 追加到 PG 已有表后推进序列:只在列真有序列、且表里最大值已追上序列时才动,不把序列往回拨。
+pub(crate) fn pg_serial_bump(seq: &str, table: &str, column: &str) -> String {
+    let c = ident(column, Dialect::Pg);
+    let s = literal(seq, Dialect::Pg);
+    format!(
+        "SELECT setval({s}, MAX({c}), true) FROM {} HAVING MAX({c}) >= COALESCE(pg_sequence_last_value({s}::regclass), 0) AND MAX({c}) > 0",
+        ident(table, Dialect::Pg)
+    )
+}
+
 /// 预览脚本:目标库上会执行的结构语句,按执行顺序;复制数据与重置自增以注释标出。
 fn preview_sql(src: &Connection, dst: &Connection, d: Dialect, tables: &[TablePlan], fks: &[FkPlan]) -> String {
     let mut out = vec![format!(
         "-- {}",
         t!("core.transfer.preview_header", source = conn_label(src), target = conn_label(dst), count = tables.len())
     )];
-    let drops: Vec<&TablePlan> = tables.iter().rev().filter(|t| t.error.is_none() && t.ddl.drop.is_some()).collect();
-    if !drops.is_empty() {
-        out.push(format!("-- {}", t!("core.transfer.preview_drops")));
-        for t in drops {
-            out.push(format!("{};", t.ddl.drop.as_deref().unwrap_or_default()));
-        }
-    }
-    for tp in tables {
+    for tp in exec_order(tables).into_iter().map(|i| &tables[i]) {
         out.push(String::new());
         if let Some(e) = &tp.error {
             out.push(format!("-- {}", t!("core.transfer.preview_table_error", table = &tp.source, error = e)));
@@ -697,6 +731,9 @@ fn preview_sql(src: &Connection, dst: &Connection, d: Dialect, tables: &[TablePl
                 rows = rows
             )
         ));
+        if let Some(drop) = &tp.ddl.drop {
+            out.push(format!("{drop};"));
+        }
         if let Some(c) = &tp.ddl.create {
             out.push(format!("{c};"));
         }
@@ -712,6 +749,10 @@ fn preview_sql(src: &Connection, dst: &Connection, d: Dialect, tables: &[TablePl
         }
         for c in &tp.ddl.serial_cols {
             match d {
+                Dialect::Pg if tp.action == Action::Append => out.push(format!(
+                    "-- {};",
+                    pg_serial_bump(&format!("pg_get_serial_sequence({}, {})", ident(&tp.target, d), ident(c, d)), &tp.target, c)
+                )),
                 Dialect::Pg => out.push(format!("{};", pg_serial_reset(&tp.target, c))),
                 Dialect::Mysql => out.push(format!(
                     "-- ALTER TABLE {} AUTO_INCREMENT = <MAX({}) + 1>;",

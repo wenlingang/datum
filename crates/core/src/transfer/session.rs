@@ -54,9 +54,10 @@ impl Session {
                 let mut setup = vec!["SET NAMES utf8mb4", "SET time_zone = '+00:00'"];
                 match role {
                     Role::Source => setup.push("SET SESSION TRANSACTION READ ONLY"),
-                    // 字面量按默认的反斜杠转义规则写,关掉 NO_BACKSLASH_ESCAPES
-                    Role::Target => setup.push("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')"),
+                    Role::Target => {}
                 }
+                // 字面量(含源库翻页条件里的键值)按默认的反斜杠转义规则写,两边都关掉 NO_BACKSLASH_ESCAPES
+                setup.push("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
                 for s in setup {
                     conn.query_drop(s).await.map_err(qerr)?;
                 }
@@ -80,8 +81,15 @@ impl Session {
             AppError::new(ErrorKind::Connection, t!("core.err.sqlite_open_failed")).with_detail(e.to_string())
         })?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
-        if role == Role::Source {
-            let _ = conn.execute_batch("PRAGMA query_only = 1");
+        match role {
+            Role::Source => {
+                let _ = conn.execute_batch("PRAGMA query_only = 1");
+            }
+            // 和 PG / MySQL 一样外键不在写入时检查:删除重建是引用方先删先建,
+            // 开着外键时删被引用表的隐式 DELETE 会级联删掉刚复制好的子表数据。必须在任何事务之前设。
+            Role::Target => conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(|e| {
+                AppError::new(ErrorKind::Connection, t!("core.err.sqlite_open_failed")).with_detail(e.to_string())
+            })?,
         }
         Ok(Session::Lite { conn: Arc::new(Mutex::new(conn)), path: path.to_string() })
     }
