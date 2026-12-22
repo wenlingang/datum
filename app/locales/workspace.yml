@@ -204,6 +204,14 @@ workspace:
     en: "Downloading %{version} · %{pct}%"
     zh-CN: "下载 %{version} · %{pct}%"
     zh-TW: "下載 %{version} · %{pct}%"
+  update_downloading_unknown:
+    en: "Downloading %{version}…"
+    zh-CN: "下载 %{version}…"
+    zh-TW: "下載 %{version}…"
+  update_checking:
+    en: "Checking for updates…"
+    zh-CN: "正在检查更新…"
+    zh-TW: "正在檢查更新…"
   update_installing:
     en: "Installing, restarting soon…"
     zh-CN: "正在安装,即将重启…"

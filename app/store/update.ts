@@ -38,6 +38,8 @@ const status = Object.assign(() => statusSignal(), {
 
 /** 正在处理(下载 / 安装 / 失败)中的版本,失败后点「重试」要用。 */
 let lastVersion: string | null = null;
+/** 正在从失败标签重试的版本(重试检查期间标签保持显示)。 */
+let retrying: string | null = null;
 
 const panelOpen = signal(false);
 /** 手动检查找到的版本:即使被跳过过,这次也照样提示。 */
@@ -60,6 +62,9 @@ export function promptVersion(): string | null {
   switch (s.kind) {
     case "available":
       return s.update.version === skippedVersion() && s.update.version !== shownAnyway() ? null : s.update.version;
+    case "checking":
+      // 从失败标签点「重试」时,检查期间标签不消失
+      return retrying;
     case "downloading":
     case "installing":
       return lastVersion;
@@ -120,7 +125,7 @@ function message(e: unknown) {
 const check = () => checkForUpdate({ locale: localeTag() });
 
 /** 用户手动检查(无视跳过):有新版本时打开状态栏的更新面板。正在检查 / 下载 / 安装时什么都不做。 */
-export async function checkUpdatesManually(): Promise<"available" | "upToDate" | "failed" | "busy"> {
+export async function checkUpdatesManually(retryVersion?: string): Promise<"available" | "upToDate" | "failed" | "busy"> {
   if (busy(status())) return "busy";
   status.set({ kind: "checking" });
   try {
@@ -134,7 +139,8 @@ export async function checkUpdatesManually(): Promise<"available" | "upToDate" |
     panelOpen.set(true);
     return "available";
   } catch (e) {
-    status.set({ kind: "failed", error: message(e) || t("store.update_info_failed") });
+    // 从失败标签重试时带上原版本:标签不消失、仍可再重试
+    status.set({ kind: "failed", error: message(e) || t("store.update_info_failed"), version: retryVersion });
     return "failed";
   }
 }
@@ -147,6 +153,19 @@ export async function checkUpdatesAndReport() {
     const s = status();
     toast.error(t("settings.update_failed", { error: s.kind === "failed" ? s.error : "" }));
   }
+}
+
+/** 状态栏失败标签的「重试」:重新检查;再次失败时标签留着(仍可重试)并提示原因。 */
+export async function retryUpdate() {
+  const s = status();
+  if (s.kind !== "failed") return;
+  retrying = s.version ?? null;
+  const r = await checkUpdatesManually(s.version).finally(() => {
+    retrying = null;
+  });
+  if (r !== "failed") return;
+  const f = status();
+  toast.error(t("settings.update_failed", { error: f.kind === "failed" ? f.error : "" }));
 }
 
 /** 后台静默检查:失败与无更新都不改变状态。 */

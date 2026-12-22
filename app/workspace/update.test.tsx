@@ -31,12 +31,14 @@ function stub(first: Update | null) {
     downloads: 0,
     installs: 0,
     downloadFails: false,
+    checkFails: false,
   };
   const modules = {
     "nsh/updater": {
       shellInfo: { version: "0.2.8" },
       checkForUpdate: async () => {
         s.checks++;
+        if (s.checkFails) throw new Error("offline");
         return s.next;
       },
       downloadUpdate: async () => {
@@ -157,6 +159,27 @@ test("失败后重试", async () => {
   const before = s.checks;
   await app.press("id:update-pill");
   await app.waitUntil(() => s.checks > before);
+  await app.waitUntil(() => pillText(app).includes("New version"));
+  app.dispose();
+});
+
+test("重试时检查又失败:标签留着、可再次重试,并提示原因", async () => {
+  const { s, modules } = stub(v("0.2.11"));
+  s.downloadFails = true;
+  const { app } = await launch(modules);
+  await app.press("id:update-pill");
+  await app.press("id:update-install");
+  await app.waitUntil(() => pillText(app).includes("Retry"));
+  s.checkFails = true;
+  const before = s.checks;
+  await app.press("id:update-pill");
+  await app.waitUntil(() => s.checks > before);
+  await app.waitUntil(() => app.texts().some((x) => x.includes("offline")));
+  expect(pillText(app)).toContain("Retry");
+  // 网络恢复后再点重试照常
+  s.checkFails = false;
+  s.downloadFails = false;
+  await app.press("id:update-pill");
   await app.waitUntil(() => pillText(app).includes("New version"));
   app.dispose();
 });

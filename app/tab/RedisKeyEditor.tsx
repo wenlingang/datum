@@ -14,7 +14,7 @@ import { t } from "nsh/i18n";
 import { DialogFrame, Field, Segmented, ConfirmFrame } from "../dialogs/controls";
 import { db, errorText } from "../lib/native";
 import type { KeyDetail, RedisEdit, RedisKeyValue, RedisStreamGroup, RedisStreamPage } from "../lib/types";
-import { conns } from "../store/conns";
+import { conns, reportError } from "../store/conns";
 import { recordWrite } from "../store/journal";
 import { viewFormat } from "../store/redisFormats";
 import { toast } from "../store/toast";
@@ -87,6 +87,7 @@ function createGate(connId: string, node: () => string | null) {
       toast.success(op.done ?? t("rkey.saved"));
       return true;
     } catch (e) {
+      reportError(connId, e);
       recordWrite({ connId, source: "redis", sql: op.command, ok: false, error: errorText(e), elapsedMs: Date.now() - started });
       toast.error(errorText(e));
       return false;
@@ -779,12 +780,14 @@ function StreamBody(props: { ctx: Ctx; version: number }) {
       page.set(p);
       err.set(null);
     } catch (e) {
+      reportError(ctx.connId, e);
       if (alive) err.set(errorText(e));
     }
     try {
       const g = await db.redisStreamGroups(ctx.connId, ctx.node, k);
       if (alive) groups.set(g);
     } catch (e) {
+      reportError(ctx.connId, e);
       if (alive) err.set(errorText(e));
     }
   }

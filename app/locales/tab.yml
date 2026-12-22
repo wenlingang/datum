@@ -3538,10 +3538,6 @@ xfer:
     en: "Copy finished with errors: %{done} done, %{failed} failed"
     zh-CN: "迁移结束,有错误:完成 %{done} 张,失败 %{failed} 项"
     zh-TW: "遷移結束,有錯誤:完成 %{done} 張,失敗 %{failed} 項"
-  toast_cancelled:
-    en: "Copy stopped: %{done} tables done"
-    zh-CN: "迁移已停止:已完成 %{done} 张表"
-    zh-TW: "遷移已停止:已完成 %{done} 張資料表"
   toast_error:
     en: "Copy failed: %{error}"
     zh-CN: "迁移失败:%{error}"

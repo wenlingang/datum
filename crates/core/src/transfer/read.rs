@@ -366,20 +366,39 @@ pub async fn list_tables(s: &mut Session) -> AppResult<Vec<String>> {
 }
 
 /// 已有表的列名(追加模式按列名对齐)。
-pub async fn table_columns(s: &mut Session, table: &str) -> AppResult<Vec<String>> {
+/// 目标表已有的列(追加用):列名与类型(只填 name / raw_type / base / is_array,够算出逻辑类型)。
+pub async fn table_columns(s: &mut Session, table: &str) -> AppResult<Vec<SrcColumn>> {
     let sql = match s.dialect() {
         Dialect::Pg => format!(
-            "SELECT attname FROM pg_attribute WHERE attrelid = {} AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), \
+             CASE WHEN t.typcategory = 'A' THEN et.typname ELSE t.typname END, \
+             CASE WHEN t.typcategory = 'A' THEN 't' ELSE 'f' END \
+             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type et ON et.oid = t.typelem \
+             WHERE a.attrelid = {} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
             regclass(table)
         ),
         Dialect::Mysql => format!(
-            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {} \
-             ORDER BY ORDINAL_POSITION",
+            "SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, 'f' FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
             literal(table, Dialect::Mysql)
         ),
-        Dialect::Sqlite => format!("SELECT name FROM pragma_table_info({}) ORDER BY cid", literal(table, Dialect::Sqlite)),
+        Dialect::Sqlite => format!(
+            "SELECT name, type, type, 'f' FROM pragma_table_info({}) ORDER BY cid",
+            literal(table, Dialect::Sqlite)
+        ),
     };
-    Ok(s.rows(&sql).await?.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
+    Ok(s.rows(&sql)
+        .await?
+        .into_iter()
+        .filter_map(|r| {
+            let mut it = r.into_iter();
+            let name = it.next().flatten()?;
+            let raw_type = it.next().flatten().unwrap_or_default();
+            let base = it.next().flatten().unwrap_or_default().to_ascii_lowercase();
+            let is_array = it.next().flatten().as_deref() == Some("t");
+            Some(SrcColumn { name, raw_type, base, is_array, builtin: true, ..Default::default() })
+        })
+        .collect())
 }
 
 #[cfg(test)]

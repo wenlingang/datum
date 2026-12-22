@@ -8,7 +8,7 @@ import { askAiReviewSql } from "../chat/index";
 import { db, errorText, sql as sqlNative } from "../lib/native";
 import { tDyn } from "../lib/i18n";
 import type { DbKind, DiagAction, DiagResult, DiagSection } from "../lib/types";
-import { conns, loadTables } from "../store/conns";
+import { conns, loadTables, reportError } from "../store/conns";
 import { toast } from "../store/toast";
 import { Btn, EnvBadge, Hint, Icon, EmptyState, ToggleBtn } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
@@ -337,6 +337,7 @@ export function Diagnostics(props: { connId: string }) {
       const { [key]: _, ...rest } = errors();
       errors.set(rest);
     } catch (e) {
+      reportError(id, e);
       if (alive) errors.set({ ...errors(), [key]: errorText(e) });
     } finally {
       if (alive && loading() === key) loading.set(null);
@@ -372,6 +373,7 @@ export function Diagnostics(props: { connId: string }) {
       const s = current();
       if (s) void load(s.key);
     } catch (e) {
+      reportError(id, e);
       toast.error(errorText(e));
     } finally {
       busy.set(false);

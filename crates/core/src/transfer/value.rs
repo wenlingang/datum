@@ -20,6 +20,8 @@ pub enum Conv {
     Json,
     /// MySQL 空间类型:源端读成 WKT
     Geometry,
+    /// 只用于追加:数值列写进 PG boolean 列,非零为真
+    NumBool,
 }
 
 pub fn conv_of(ty: &Ty) -> Conv {
@@ -34,6 +36,18 @@ pub fn conv_of(ty: &Ty) -> Conv {
         Ty::Json | Ty::Array => Conv::Json,
         Ty::Geometry => Conv::Geometry,
         Ty::Char(_) | Ty::Varchar(_) | Ty::Text | Ty::Uuid | Ty::Enum(_) | Ty::Other(_) => Conv::Text,
+    }
+}
+
+/// 追加到已有表时写值的方式:只处理布尔和数值互换这一类(源列按布尔读、目标列是数值,或反过来写进 PG boolean),
+/// 其余一律按源列写,交给目标库自己转换,避免改动原本能写对的值。
+pub fn append_conv(src: Conv, dst: Conv, target: Dialect) -> Conv {
+    match (src, dst) {
+        // 如 MySQL tinyint(1) 读成布尔,追加进 PG integer:写 1 / 0
+        (Conv::Bool, Conv::Number) => Conv::Number,
+        // 整数追加进 PG boolean(MySQL / SQLite 的布尔就是整数,原样写即可)
+        (Conv::Number, Conv::Bool) if target == Dialect::Pg => Conv::NumBool,
+        _ => src,
     }
 }
 
@@ -195,6 +209,14 @@ pub fn literal(v: Option<&str>, conv: Conv, src: Dialect, dst: Dialect) -> Lit {
                 lit(quoted(t, dst))
             }
         }
+        Conv::NumBool => {
+            let t = v.trim();
+            match parse_bool(t).or_else(|| if is_number(t) { t.parse::<f64>().ok().map(|n| n != 0.0) } else { None }) {
+                Some(true) => lit("TRUE".into()),
+                Some(false) => lit("FALSE".into()),
+                None => lit(quoted(v, dst)),
+            }
+        }
         Conv::Bool => match parse_bool(v) {
             Some(b) => lit(match (dst, b) {
                 (Dialect::Pg, true) => "TRUE".into(),
@@ -287,6 +309,35 @@ mod tests {
         assert_eq!(l("1", Conv::Bool, Mysql, Pg), "TRUE");
         assert_eq!(l("0", Conv::Bool, Sqlite, Pg), "FALSE");
         assert_eq!(l("true", Conv::Bool, Sqlite, Mysql), "1");
+    }
+
+    #[test]
+    fn append_follows_target_column_type() {
+        // MySQL tinyint(1)(读成布尔)追加进 PG integer:写成 1 / 0,不能写 TRUE
+        let c = append_conv(Conv::Bool, Conv::Number, Pg);
+        assert_eq!(c, Conv::Number);
+        assert_eq!(l("1", c, Mysql, Pg), "1");
+        assert_eq!(l("0", c, Mysql, Pg), "0");
+        // PG boolean 追加进 MySQL INT
+        let c = append_conv(Conv::Bool, Conv::Number, Mysql);
+        assert_eq!(l("t", c, Pg, Mysql), "1");
+        assert_eq!(l("f", c, Pg, Mysql), "0");
+        // 整数追加进 PG boolean:非零即真
+        let c = append_conv(Conv::Number, Conv::Bool, Pg);
+        assert_eq!(c, Conv::NumBool);
+        assert_eq!(l("1", c, Mysql, Pg), "TRUE");
+        assert_eq!(l("0", c, Sqlite, Pg), "FALSE");
+        assert_eq!(l("2", c, Mysql, Pg), "TRUE");
+        // 整数追加进 MySQL tinyint(1):原样写,5 仍是 5
+        assert_eq!(append_conv(Conv::Number, Conv::Bool, Mysql), Conv::Number);
+        assert_eq!(l("5", Conv::Number, Mysql, Mysql), "5");
+        // 其余组合按源列写
+        assert_eq!(append_conv(Conv::Text, Conv::Number, Pg), Conv::Text);
+        assert_eq!(append_conv(Conv::Text, Conv::DateTimeTz, Pg), Conv::Text);
+        assert_eq!(append_conv(Conv::DateTimeTz, Conv::Date, Mysql), Conv::DateTimeTz);
+        assert_eq!(append_conv(Conv::Binary, Conv::Text, Pg), Conv::Binary);
+        // 建表 / 删除重建走 Bool:tinyint(1) 里的 2 原样写,不压成 1
+        assert_eq!(l("2", Conv::Bool, Mysql, Mysql), "'2'");
     }
 
     #[test]

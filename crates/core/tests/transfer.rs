@@ -668,6 +668,40 @@ async fn mysql_append_to_pg_serial_and_enum_pk() {
     assert_eq!(c.q(DbKind::Pg, &pg, "SELECT count(*)::text FROM tags").await[0][0].as_deref(), Some("5"));
 }
 
+/// 追加到已有表时值按目标列的类型写:MySQL tinyint(1)(读成布尔)进 PG integer、整数进 PG boolean,
+/// PG boolean 进 MySQL INT、文本里的数字进 PG numeric。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn append_converts_values_to_target_column_types() {
+    let c = ctx();
+    let tag = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let my = my_db(&c, &format!("xfer_myt_{tag}")).await;
+    let pg = pg_db(&c, &format!("xfer_pgt_{tag}")).await;
+    c.q(DbKind::Mysql, &my, "CREATE TABLE flags (id INT PRIMARY KEY, on_off TINYINT(1), n INT, amount VARCHAR(20))").await;
+    c.q(DbKind::Mysql, &my, "INSERT INTO flags VALUES (1, 1, 0, '1.50'), (2, 0, 2, '3'), (3, NULL, NULL, NULL)").await;
+    c.q(DbKind::Pg, &pg, "CREATE TABLE flags (id integer PRIMARY KEY, on_off integer, n boolean, amount numeric(10,2))").await;
+    c.q(DbKind::Pg, &pg, "CREATE TABLE marks (id integer PRIMARY KEY, ok boolean)").await;
+    c.q(DbKind::Pg, &pg, "INSERT INTO marks VALUES (1, TRUE), (2, FALSE)").await;
+    c.q(DbKind::Mysql, &my, "CREATE TABLE marks (id INT PRIMARY KEY, ok INT)").await;
+
+    let p = transfer(&c.st, opts(&my, &pg, &["flags"], Mode::Append)).await;
+    assert_all_done(&p);
+    let rows = c
+        .q(DbKind::Pg, &pg, "SELECT id::text, on_off::text, n::text, amount::text FROM flags ORDER BY id")
+        .await;
+    let want = |v: &[Option<&str>]| v.iter().map(|s| s.map(String::from)).collect::<Vec<_>>();
+    assert_eq!(rows[0], want(&[Some("1"), Some("1"), Some("false"), Some("1.50")]));
+    assert_eq!(rows[1], want(&[Some("2"), Some("0"), Some("true"), Some("3.00")]));
+    assert_eq!(rows[2], want(&[Some("3"), None, None, None]));
+
+    let p = transfer(&c.st, opts(&pg, &my, &["marks"], Mode::Append)).await;
+    assert_all_done(&p);
+    let rows = c.q(DbKind::Mysql, &my, "SELECT CAST(id AS CHAR), CAST(ok AS CHAR) FROM marks ORDER BY id").await;
+    assert_eq!(rows, vec![want(&[Some("1"), Some("1")]), want(&[Some("2"), Some("0")])]);
+    pg_drop(&c, &pg).await;
+    my_drop(&c, &my).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_recreate_with_cascade_fk_keeps_child_rows() {
     // 引用方先重建,再删被引用表:目标会话开着外键时,DROP 的隐式 DELETE 会级联删掉刚复制的子表
