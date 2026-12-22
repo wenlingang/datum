@@ -472,6 +472,11 @@ pub fn is_single_read(doc: &str) -> bool {
     if doc.contains("--") || doc.contains("/*") || doc.contains("*/") || doc.contains('#') {
         return false;
     }
+    // 带引号的函数名("pg_read_file"(…))与 PG 的 U& 转义名字,白名单不逐个推敲,一律不收
+    static QUOTED_CALL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)["`\]]\s*\(|\bu&\s*["']"#));
+    if QUOTED_CALL.is_match(doc) {
+        return false;
+    }
     let s = doc.trim().trim_matches(';').trim();
     READ_HEAD.is_match(s)
         && !s.to_ascii_lowercase().starts_with("pragma")
@@ -917,6 +922,10 @@ mod tests {
         assert!(!is_single_read(r#"SELECT pg_advisory_lock/**/(1) FROM "t""#));
         assert!(!is_single_read("SELECT set_config -- x\n('search_path', 'x', false), `a` FROM t"));
         assert!(!is_single_read("SELECT /*!GET_LOCK*/('x', 0), `a` FROM t"));
+        assert!(!is_single_read(r#"SELECT "pg_read_file"('/etc/passwd')"#));
+        assert!(!is_single_read("SELECT `load_file`('/etc/passwd')"));
+        assert!(!is_single_read(r#"SELECT pg_catalog."pg_read_file"('x')"#));
+        assert!(!is_single_read(r#"SELECT U&"pg\005fsleep"(10)"#));
     }
 
     #[test]
