@@ -666,3 +666,18 @@ async fn mysql_append_to_pg_serial_and_enum_pk() {
     assert_eq!(next[0][0].as_deref(), Some("51"));
     assert_eq!(c.q(DbKind::Pg, &pg, "SELECT count(*)::text FROM tags").await[0][0].as_deref(), Some("5"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_recreate_with_cascade_fk_keeps_child_rows() {
+    // 引用方先重建,再删被引用表:目标会话开着外键时,DROP 的隐式 DELETE 会级联删掉刚复制的子表
+    let schema = "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id) ON DELETE CASCADE);
+         INSERT INTO customers VALUES (1, 'a'), (2, 'b'); INSERT INTO orders VALUES (1, 1), (2, 2);";
+    let c = ctx();
+    c.sqlite("src", schema, Env::Local);
+    let dst = c.sqlite("dst", schema, Env::Local);
+    let p = transfer(&c.st, opts("src", "dst", &["customers", "orders"], Mode::Recreate)).await;
+    assert_all_done(&p);
+    assert_eq!(lite_rows(&dst, "SELECT count(*) FROM orders"), vec![vec!["2"]]);
+    assert_eq!(lite_rows(&dst, "SELECT count(*) FROM customers"), vec![vec!["2"]]);
+}
