@@ -255,6 +255,10 @@ impl Tools<'_> {
             return err("missing argument: sql");
         };
         // 三种词法规则下都必须是一条:各库对注释、引号、转义的解析不同,防止夹带第二条语句
+        // 块注释(PG 允许嵌套)在各库的解析差异最大:写语句里一律不收
+        if sql.contains("/*") || sql.contains("*/") {
+            return err("execute_sql does not accept /* */ comments; remove them and send the bare statement");
+        }
         if statement_count(sql) != Some(1) {
             return err("execute_sql accepts exactly one statement; send them one at a time");
         }

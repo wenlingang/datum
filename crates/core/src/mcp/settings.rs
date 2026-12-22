@@ -52,14 +52,8 @@ pub fn save(state: &AppState, s: &McpSettings) -> AppResult<()> {
         .map_err(|e| AppError::new(ErrorKind::Config, e.to_string()))?;
     let bytes = serde_json::to_vec_pretty(s).map_err(|e| AppError::new(ErrorKind::Config, e.to_string()))?;
     let p = path(state);
-    std::fs::write(&p, bytes).map_err(|e| AppError::new(ErrorKind::Config, e.to_string()))?;
-    // 令牌只给本机用户读
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    // 令牌只给本机用户读:建文件时就是 0600
+    crate::core::fsutil::write_private(&p, &bytes).map_err(|e| AppError::new(ErrorKind::Config, e.to_string()))
 }
 
 /// 打开或关闭总开关;第一次打开时生成令牌。
