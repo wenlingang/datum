@@ -40,9 +40,17 @@ impl Confirmer for UiConfirmer {
     }
 }
 
+/// 停掉服务:请求处理任务随之中止;还在等确认的写语句一律按拒绝作废,并通知界面撤下确认框。
 fn stop_server() {
     if let Some(h) = SERVER.lock().unwrap().take() {
         h.abort();
+    }
+    let pending: Vec<_> = PENDING.lock().unwrap().as_mut().map(|p| p.drain().collect()).unwrap_or_default();
+    for (id, tx) in pending {
+        let _ = tx.send(false);
+        if let Some(ui) = UI.lock().unwrap().as_ref() {
+            let _ = ui.send(serde_json::json!({ "id": id, "cancelled": true }));
+        }
     }
 }
 
@@ -120,7 +128,8 @@ impl Mcp {
     }
 
     /// 界面启动时调用一次:按设置启动服务,并持续收到等待确认的写语句
-    /// `{ id, client, connId, connName, env, kind, sql, risks: [{ level, kind }], affected }`。
+    /// `{ id, client, connId, connName, env, kind, sql, risks: [{ level, kind }], affected }`;
+    /// 服务停掉时,还没处理的请求会再发一次 `{ id, cancelled: true }`,界面据此撤下。
     /// 用 `respond(id, approved)` 回复;60 秒没回复按拒绝处理。
     pub async fn on_request(#[args(event)] on_request: Callback<JsonValue>) -> Result<(), String> {
         let (tx, mut rx) = mpsc::unbounded_channel();

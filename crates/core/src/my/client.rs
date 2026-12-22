@@ -268,6 +268,11 @@ impl MyPool {
         Ok(())
     }
 
+    /// 该连接是否已建立(在池里)。
+    pub async fn is_connected(&self, id: &str) -> bool {
+        self.pools.lock().await.contains_key(id)
+    }
+
     async fn pool(&self, id: &str) -> AppResult<Pool> {
         self.pools
             .lock()

@@ -30,6 +30,10 @@ function drop(id: string) {
 }
 
 function enqueue(r: McpRequest) {
+  if (r.cancelled) {
+    drop(r.id);
+    return;
+  }
   queue.update((q) => [...q, r]);
   // 原生侧到时已按拒绝处理:这里只移出队列,不再回复
   timers.set(r.id, setTimeout(() => drop(r.id), TIMEOUT_MS));

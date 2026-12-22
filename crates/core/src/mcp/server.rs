@@ -39,16 +39,24 @@ impl Server {
         TcpListener::bind(("127.0.0.1", self.port)).await
     }
 
-    /// 接受连接直到任务被中止。
+    /// 接受连接直到任务被中止。请求处理任务都挂在这个任务名下:服务被中止(关掉总开关、重置令牌)时
+    /// 一并中止,已经进来、还在等确认的请求随之作废。
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
+        let mut handlers = tokio::task::JoinSet::new();
         loop {
-            let Ok((stream, _)) = listener.accept().await else { continue };
-            let me = self.clone();
-            let permits = permits.clone();
-            tokio::spawn(async move {
-                let _ = me.handle(stream, permits).await;
-            });
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let me = self.clone();
+                    let permits = permits.clone();
+                    handlers.spawn(async move {
+                        let _ = me.handle(stream, permits).await;
+                    });
+                }
+                // 回收已结束的处理任务
+                Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
+            }
         }
     }
 

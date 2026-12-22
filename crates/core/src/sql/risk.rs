@@ -445,6 +445,51 @@ fn analyze_positions(doc: &str, strict: bool) -> Vec<(usize, RiskFinding)> {
     found
 }
 
+static READ_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)^(select|show|explain|desc|describe|values|table|with|pragma)\b"));
+static WRITE_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"(?i)\b(insert|update|delete|merge|replace|upsert|drop|alter|truncate|create|",
+        r"rename|grant|revoke|call|do|exec|execute|copy|load|lock|unlock|vacuum|reindex|",
+        r"cluster|refresh|comment|set|reset|into|outfile|dumpfile|nextval|setval|",
+        r"pg_terminate_backend|pg_cancel_backend|lo_unlink|dblink_exec|sleep|pg_sleep|",
+        r"benchmark|kill|shutdown|flush|purge|handler|attach|detach)\b"
+    ))
+});
+
+/// 给「数据库强制只读的会话」用的单条读语句判断(MCP 的 run_query):在 [`is_read_only`] 之外,
+/// 也放行带引号标识符(`"Orders"`、`` `order` ``)等写法的 SELECT。条件:三种词法规则下都只有一条语句、
+/// 以读关键字开头(不含 PRAGMA)、原文里没有写入/副作用关键字、只调用安全函数;
+/// 漏判的写入由只读会话拒绝,这里只挡只读会话管不到的副作用(sleep、INTO OUTFILE 等)。
+pub fn is_single_read(doc: &str) -> bool {
+    if is_read_only(doc) {
+        return true;
+    }
+    if statement_count(doc) != Some(1) {
+        return false;
+    }
+    let s = doc.trim().trim_end_matches(';').trim();
+    READ_HEAD.is_match(s)
+        && !s.to_ascii_lowercase().starts_with("pragma")
+        && !WRITE_WORD.is_match(s)
+        && calls_only_safe_functions(s)
+}
+
+/// 会改会话状态的语句(事务控制、SET / RESET、LOCK、USE、PRAGMA 等):在共享会话上执行后状态会一直留着,
+/// 之后的语句会落进没提交的事务或带着改过的设置,MCP 的 execute_sql 拒收。
+pub fn changes_session_state(stmt: &str) -> bool {
+    static LEAD: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)^(?:\s+|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|/\*.*?\*/|\()*"));
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| {
+        re(concat!(
+            r"(?i)^(begin|start|commit|end|rollback|abort|savepoint|release|set|reset|lock|unlock|",
+            r"use|discard|listen|unlisten|prepare|deallocate|execute|declare|close|fetch|move|",
+            r"pragma|attach|detach|handler|xa|load)\b"
+        ))
+    });
+    let rest = LEAD.find(stmt).map_or(stmt, |m| &stmt[m.end()..]);
+    HEAD.is_match(rest)
+}
+
 /// 是否能确定整段 SQL 都是只读语句。用于「免确认直接执行」的放行判断:
 /// 黑名单(analyze_sql)漏判的写法很多,放行只认白名单——开头是只读语句,
 /// 且全文(去掉字符串与注释后)不含任何写操作关键字;并且三种词法规则下都必须成立。
@@ -456,18 +501,6 @@ pub fn is_read_only(doc: &str) -> bool {
     if has_dialect_sensitive_syntax(doc) {
         return false;
     }
-    static READ_HEAD: LazyLock<Regex> = LazyLock::new(|| {
-        re(r"(?i)^(select|show|explain|desc|describe|values|table|with|pragma)\b")
-    });
-    static WRITE_WORD: LazyLock<Regex> = LazyLock::new(|| {
-        re(concat!(
-            r"(?i)\b(insert|update|delete|merge|replace|upsert|drop|alter|truncate|create|",
-            r"rename|grant|revoke|call|do|exec|execute|copy|load|lock|unlock|vacuum|reindex|",
-            r"cluster|refresh|comment|set|reset|into|outfile|dumpfile|nextval|setval|",
-            r"pg_terminate_backend|pg_cancel_backend|lo_unlink|dblink_exec|sleep|pg_sleep|",
-            r"benchmark|kill|shutdown|flush|purge|handler|attach|detach)\b"
-        ))
-    });
     ALL_RULES.iter().all(|&rules| {
         let stmts: Vec<String> = lex(doc, rules)
             .into_iter()
@@ -853,6 +886,32 @@ mod statement_count_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_read_allows_quoted_identifiers() {
+        assert!(is_single_read(r#"SELECT * FROM "Orders" LIMIT 5"#));
+        assert!(is_single_read("SELECT `name` FROM `order` WHERE id = 1;"));
+        assert!(is_single_read("SELECT 1"));
+        assert!(!is_single_read(r#"SELECT * FROM "a"; DELETE FROM b"#));
+        assert!(!is_single_read(r#"SELECT pg_sleep(10), "x" FROM t"#));
+        assert!(!is_single_read("SELECT * FROM `t` INTO OUTFILE '/tmp/x'"));
+        assert!(!is_single_read(r#"UPDATE "t" SET a = 1"#));
+        assert!(!is_single_read("PRAGMA \"main\".foreign_keys = off"));
+        assert!(!is_single_read("SELECT 1 # ;\nDELETE FROM t"));
+    }
+
+    #[test]
+    fn session_state_statements() {
+        for s in ["BEGIN", "begin;", "START TRANSACTION", "COMMIT", "ROLLBACK", "SET ROLE admin", "set search_path = x",
+            "RESET ALL", "LOCK TABLE t", "USE other", "/* x */ BEGIN", "-- c\nSAVEPOINT a", "PRAGMA foreign_keys = off",
+            "DISCARD ALL", "ATTACH 'x.db' AS x", "END"] {
+            assert!(changes_session_state(s), "{s}");
+        }
+        for s in ["UPDATE t SET a = 1", "DELETE FROM t", "INSERT INTO t VALUES (1)", "CREATE TABLE t (a int)",
+            "DROP TABLE t", "ALTER TABLE t ADD c int", "WITH x AS (SELECT 1) UPDATE t SET a = 1", "UPDATE settings SET v = 1"] {
+            assert!(!changes_session_state(s), "{s}");
+        }
+    }
 
     fn one(sql: &str) -> RiskFinding {
         let f = analyze_sql(sql);

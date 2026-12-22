@@ -1,7 +1,7 @@
 // MCP 写确认弹窗:AI 客户端要在某连接上执行写语句时弹出,显示来源、连接与环境、SQL、预计影响行数与风险标记。
 // 「执行」放行、「拒绝」或 Esc 拒绝;多条排队时先处理第一条。样式沿用 tab/RiskDialog 的风险徽章与只读编辑器。
 
-import { Text, View } from "nsh";
+import { cleanup, effect, signal, Text, View } from "nsh";
 import { Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import { ConfirmFrame } from "../dialogs/controls";
@@ -81,9 +81,24 @@ function Body(props: { r: McpRequest }) {
   );
 }
 
+/** 换到另一条请求后,「执行」要等这么久才可点:防止前一条超时被撤下的瞬间,误批准刚换上来、还没看过的那条。 */
+const ARM_DELAY_MS = 800;
+
 /** 挂在应用根部:队列里有请求就弹队首。 */
 export function McpConfirmDialog() {
   const head = () => mcpQueue.head();
+  // 「执行」只对已经显示满 ARM_DELAY_MS 的那条请求生效(按 id 绑定,不按点击时的队首)
+  const armedFor = signal<string | null>(null);
+  effect(() => {
+    const id = head()?.id ?? null;
+    if (!id) return;
+    const timer = setTimeout(() => armedFor.set(id), ARM_DELAY_MS);
+    cleanup(() => clearTimeout(timer));
+  });
+  const armed = () => {
+    const r = head();
+    return r !== null && armedFor() === r.id;
+  };
   const danger = () => head()?.risks.some((x) => x.level === "danger") ?? false;
   return (
     <ConfirmFrame
@@ -101,9 +116,10 @@ export function McpConfirmDialog() {
       confirmLabel={t("mcp.execute")}
       confirmTestID="mcp-execute"
       confirmVariant={danger() ? "danger" : "primary"}
+      confirmDisabled={!armed()}
       onConfirm={() => {
         const r = head();
-        if (r) respondMcp(r.id, true);
+        if (r && armed()) respondMcp(r.id, true);
       }}
     >
       {/* 按 id 重建:换到下一条时编辑器内容跟着换 */}

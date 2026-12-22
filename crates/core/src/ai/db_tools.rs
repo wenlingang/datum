@@ -185,7 +185,9 @@ impl DbTools<'_> {
             return fail(t!("ai.tool.missing_arg", arg = "sql").to_string());
         };
         let sql = sql.trim_end_matches(';').trim();
-        if !is_read_only(sql) {
+        // 辅助会话(MCP)另放行带引号标识符的单条 SELECT:写入由数据库只读会话拒绝
+        let read = if self.aux_session { crate::sql::risk::is_single_read(sql) } else { is_read_only(sql) };
+        if !read {
             let msg = t!("ai.tool.not_read_only").to_string();
             return ToolOutput {
                 for_model: "Error: run_query only accepts a single read-only statement. To change data, put the SQL in a ```sql code block in your reply so the user can review and run it.".into(),

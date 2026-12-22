@@ -177,6 +177,15 @@ fn server_db_flow(kind: DbKind, port: u16, user: &str, db: &str) {
     let (err, text) = c.call("run_query", json!({ "connection": "ro", "sql": "SELECT name FROM mcp_beans ORDER BY id" }));
     assert!(!err && text.contains("yirgacheffe"), "{text}");
 
+    // 带引号标识符(PG 双引号 / MySQL 反引号)的 SELECT 照常可查;BEGIN / SET 拒收
+    let quoted = if kind == DbKind::Pg { "SELECT \"name\" FROM \"mcp_beans\" WHERE id = 1" } else { "SELECT `name` FROM `mcp_beans` WHERE id = 1" };
+    let (err, text) = c.call("run_query", json!({ "connection": "ro", "sql": quoted }));
+    assert!(!err && text.contains("yirgacheffe"), "{text}");
+    for sql in ["BEGIN", "SET autocommit = 0", "START TRANSACTION"] {
+        let (err, text) = c.call("execute_sql", json!({ "connection": "dev", "sql": sql }));
+        assert!(err && text.contains("transaction control"), "{sql}: {text}");
+    }
+
     // 只读:run_query 在数据库只读会话里被拒,execute_sql 直接拒绝
     let (err, text) = c.call("run_query", json!({ "connection": "ro", "sql": "DELETE FROM mcp_beans" }));
     assert!(err, "{text}");
@@ -288,6 +297,13 @@ fn mcp_end_to_end_over_http() {
     assert!(err && text.contains("read-only"), "{text}");
     let (err, text) = c.call("execute_sql", json!({ "connection": "dev", "sql": "DELETE FROM beans WHERE id = 1; DELETE FROM beans" }));
     assert!(err && text.contains("exactly one"), "{text}");
+    // 带引号标识符的 SELECT 照常可查;改会话状态的语句拒收
+    let (err, text) = c.call("run_query", json!({ "connection": "shop", "sql": "SELECT \"name\" FROM \"beans\" WHERE id = 1" }));
+    assert!(!err && text.contains("yirgacheffe"), "{text}");
+    for sql in ["BEGIN", "PRAGMA foreign_keys = off", "SAVEPOINT a"] {
+        let (err, text) = c.call("execute_sql", json!({ "connection": "dev", "sql": sql }));
+        assert!(err && text.contains("transaction control"), "{sql}: {text}");
+    }
 
     // 本地库免确认:直接执行,写进日志(来源 mcp)
     let (err, text) = c.call("execute_sql", json!({ "connection": "dev", "sql": "UPDATE beans SET stock = 0 WHERE id = 1" }));

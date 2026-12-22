@@ -7,9 +7,8 @@ use crate::ai::agent::ToolRunner;
 use crate::ai::db_tools::{self, DbTools};
 use crate::core::connection::{Connection, McpAccess};
 use crate::core::journal::JournalEntry;
-use crate::error::ErrorKind;
 use crate::service;
-use crate::sql::risk::{analyze_sql, is_read_only, statement_count, RiskLevel};
+use crate::sql::risk::{analyze_sql, changes_session_state, is_single_read, statement_count, RiskLevel};
 use crate::AppState;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -165,16 +164,21 @@ impl Tools<'_> {
             Ok(c) => c,
             Err(e) => return e,
         };
-        let access = conn.mcp_access.effective(conn.env);
         let lock = self.locks.lock().unwrap().entry(conn.id.clone()).or_default().clone();
         let _queued = lock.lock().await;
+        // 排队期间用户可能改了档位(关闭 / 只读):拿到锁后按最新设置再取一次
+        let conn = match self.reload(&conn.id) {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let access = conn.mcp_access.effective(conn.env);
         if name == EXECUTE_SQL {
             return self.execute(&conn, access, args).await;
         }
         if name == RUN_QUERY {
             match str_arg(args, "sql") {
                 None => return err("missing argument: sql"),
-                Some(sql) if !is_read_only(sql.trim_end_matches(';')) => {
+                Some(sql) if !is_single_read(sql) => {
                     return err(if access.can_write() {
                         "run_query only accepts a single read-only statement; use execute_sql to change data."
                     } else {
@@ -238,16 +242,22 @@ impl Tools<'_> {
         }
     }
 
-    /// 没连上就先连(读取已保存的配置与密码,密码不出 datum)。
+    /// 按 id 重新读取连接的最新设置;已不再对 MCP 开放时报错。
+    fn reload(&self, id: &str) -> Result<Connection, CallResult> {
+        let conns = crate::commands::list_connections(self.state).map_err(|e| err(e.display()))?;
+        conns
+            .into_iter()
+            .find(|c| c.id == id && visible(c))
+            .ok_or_else(|| err("this connection is no longer shared with MCP in Datum"))
+    }
+
+    /// 没连上就先连(读取已保存的配置与密码,密码不出 datum)。已经连上的不碰:
+    /// 重新连接会替换用户正在用的会话,丢掉其中没提交的事务;会话本身出错由后面的查询报告。
     async fn ensure_connected(&self, c: &Connection) -> Result<(), CallResult> {
-        // 用一个极轻的只读语句探测:没连上时各驱动报 Connection 类错误
-        match service::query_meta_read_only_timeout(self.state, &c.kind, &c.id, "SELECT 1", 1, 5000).await {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind == ErrorKind::Connection => {
-                service::connect(self.state, &c.kind, &c.id).await.map_err(|e| err(e.display()))
-            }
-            Err(e) => Err(err(e.display())),
+        if service::is_connected(self.state, &c.kind, &c.id).await {
+            return Ok(());
         }
+        service::connect(self.state, &c.kind, &c.id).await.map_err(|e| err(e.display()))
     }
 
     async fn execute(&self, conn: &Connection, access: McpAccess, args: &Value) -> CallResult {
@@ -266,8 +276,14 @@ impl Tools<'_> {
         if !access.can_write() {
             return err("this connection is read-only in Datum; the user can change its MCP access in the connection settings");
         }
-        if is_read_only(&stmt) {
+        if is_single_read(&stmt) {
             return err("this statement is read-only; use run_query instead");
+        }
+        if changes_session_state(&stmt) {
+            return err(
+                "execute_sql does not accept transaction control or session settings (BEGIN / COMMIT / SET / LOCK / USE / PRAGMA …); \
+                 each statement runs and commits on its own",
+            );
         }
         if let Err(e) = self.ensure_connected(conn).await {
             return e;
@@ -277,7 +293,7 @@ impl Tools<'_> {
             .map(|f| RiskItem { level: if f.level == RiskLevel::Danger { "danger" } else { "warning" }, kind: f.kind })
             .collect();
         if access == McpAccess::ConfirmWrite {
-            let affected = service::write_impact(self.state, &conn.kind, &conn.id, &stmt).await.ok().flatten().map(|i| i.count);
+            let affected = service::write_impact_meta(self.state, &conn.kind, &conn.id, &stmt).await.ok().flatten().map(|i| i.count);
             let req = WriteRequest {
                 id: uuid::Uuid::new_v4().to_string(),
                 client: self.client.clone(),
@@ -292,8 +308,14 @@ impl Tools<'_> {
             if !self.confirmer.confirm(req).await {
                 return err("the user did not approve this statement in Datum (rejected or no answer within 60 s); it was not executed");
             }
+            // 等确认期间用户可能把档位改成了关闭或只读
+            match self.reload(&conn.id) {
+                Ok(c) if c.mcp_access.effective(c.env).can_write() => {}
+                Ok(_) => return err("this connection was made read-only in Datum; the statement was not executed"),
+                Err(e) => return e,
+            }
         }
-        let undo = service::undo_prepare(self.state, &conn.kind, &conn.id, &stmt).await.ok();
+        let undo = service::undo_prepare_meta(self.state, &conn.kind, &conn.id, &stmt).await.ok();
         let started = std::time::Instant::now();
         let result = service::query_meta(self.state, &conn.kind, &conn.id, &stmt, Some(WRITE_ROWS)).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;

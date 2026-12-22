@@ -109,7 +109,6 @@ impl SqlitePool {
         busy
     }
 
-    #[allow(dead_code)] // 目前仅测试使用,保留备将来重连/状态显示
     pub fn is_connected(&self, id: &str) -> bool {
         self.conns.lock().unwrap().contains_key(id)
     }

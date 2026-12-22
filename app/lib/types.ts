@@ -323,6 +323,8 @@ export interface McpRequest {
   risks: { level: "danger" | "warning"; kind: string }[];
   /** 预计影响行数;估不出为 null */
   affected: number | null;
+  /** 服务已停(关掉开关 / 重置令牌):这条请求作废,撤下即可 */
+  cancelled?: boolean;
 }
 
 export interface KnowledgeDoc {

@@ -30,6 +30,16 @@ pub async fn connect(state: &AppState, kind: &DbKind, id: &str) -> AppResult<()>
     }
 }
 
+/// 该连接是否已建立。只看池里有没有,不探测会话是否健康。
+pub async fn is_connected(state: &AppState, kind: &DbKind, id: &str) -> bool {
+    match kind {
+        DbKind::Pg => state.pg_pool.is_connected(id).await,
+        DbKind::Mysql => state.my_pool.is_connected(id).await,
+        DbKind::Sqlite => state.sqlite_pool.is_connected(id),
+        DbKind::Redis => false,
+    }
+}
+
 /// 断开并移除连接(服务器侧会话随之终止)。
 /// 唤醒探测的结果:连接正常;会话正忙(跳过,不排队等);没在时限内回应(跳过,不判断线 ——
 /// 唤醒后网络常要几秒才恢复,超时就判断线会误报,MySQL 还会因此丢掉一条健康的会话)。
@@ -156,8 +166,9 @@ async fn read_only_bounded(
     id: &str,
     sql: &str,
     max_rows: u32,
+    meta: bool,
 ) -> AppResult<QueryResult> {
-    query_read_only_timeout(state, kind, id, sql, max_rows, IMPACT_TIMEOUT_MS).await
+    read_only_timeout(state, kind, id, sql, max_rows, IMPACT_TIMEOUT_MS, meta).await
 }
 
 /// 只读会话 + 限时(PG / MySQL 由服务端限时;SQLite 在进度回调里检查期限),超时报 `impact_timeout` 文案。
@@ -249,13 +260,22 @@ pub async fn cancel_query(state: &AppState, kind: &DbKind, id: &str) -> AppResul
 /// 预估一条写语句的影响范围:改写成只读的 COUNT 与预览查询,在数据库强制只读的会话里执行。
 /// 改写不了的语句(一次改多张表、数据修改 CTE、INSERT 等)返回 None。
 pub async fn write_impact(state: &AppState, kind: &DbKind, id: &str, stmt: &str) -> AppResult<Option<WriteImpact>> {
+    write_impact_on(state, kind, id, stmt, false).await
+}
+
+/// 同 [`write_impact`],PG 走辅助会话(MCP 等不该看到、也不该等用户会话的调用方)。
+pub async fn write_impact_meta(state: &AppState, kind: &DbKind, id: &str, stmt: &str) -> AppResult<Option<WriteImpact>> {
+    write_impact_on(state, kind, id, stmt, true).await
+}
+
+async fn write_impact_on(state: &AppState, kind: &DbKind, id: &str, stmt: &str, meta: bool) -> AppResult<Option<WriteImpact>> {
     let Some(dialect) = Dialect::from_kind(kind) else {
         return Ok(None);
     };
     let Some(q) = crate::sql::impact::impact_query(stmt, dialect) else {
         return Ok(None);
     };
-    let counted = read_only_bounded(state, kind, id, &q.count_sql, 1).await?;
+    let counted = read_only_bounded(state, kind, id, &q.count_sql, 1, meta).await?;
     let count = counted
         .rows
         .first()
@@ -265,7 +285,7 @@ pub async fn write_impact(state: &AppState, kind: &DbKind, id: &str, stmt: &str)
     let preview = if count == 0 {
         QueryResult { columns: vec![], rows: vec![], affected: None }
     } else {
-        read_only_bounded(state, kind, id, &q.rows_sql, crate::sql::impact::PREVIEW_ROWS).await?
+        read_only_bounded(state, kind, id, &q.rows_sql, crate::sql::impact::PREVIEW_ROWS, meta).await?
     };
     Ok(Some(WriteImpact {
         count,
@@ -291,7 +311,7 @@ pub async fn alter_assess(
     let Some(parsed) = alter::parse(stmt) else {
         return Ok(None);
     };
-    let ro = |sql: String, max: u32| async move { read_only_bounded(state, kind, id, &sql, max).await };
+    let ro = |sql: String, max: u32| async move { read_only_bounded(state, kind, id, &sql, max, false).await };
     let cell = |r: &QueryResult, row: usize, col: usize| r.rows.get(row).and_then(|x| x.get(col).cloned().flatten());
     let base = ro("SELECT VERSION(), @@foreign_key_checks, DATABASE()".into(), 1).await?;
     let version = cell(&base, 0, 0).unwrap_or_default();
@@ -412,6 +432,16 @@ const UNDO_TIMEOUT_MS: u32 = 30_000;
 /// 执行写语句之前调用:逐条抓取会被改动的原始行,生成反向语句。
 /// 只读语句跳过;有一条写语句不能撤销,整段就不提供撤销(给出原因)。
 pub async fn undo_prepare(state: &AppState, kind: &DbKind, id: &str, sql: &str) -> AppResult<UndoPrep> {
+    undo_prepare_on(state, kind, id, sql, false).await
+}
+
+/// 同 [`undo_prepare`],快照走辅助会话:写入本身不在用户会话上执行时用(MCP),
+/// 否则会读到用户事务里没提交的值,也会排在用户会话的慢查询后面。
+pub async fn undo_prepare_meta(state: &AppState, kind: &DbKind, id: &str, sql: &str) -> AppResult<UndoPrep> {
+    undo_prepare_on(state, kind, id, sql, true).await
+}
+
+async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, meta: bool) -> AppResult<UndoPrep> {
     use crate::sql::undo::{self, Snapshot, Unsupported};
     let no = |reason: String| UndoPrep { statements: vec![], rows: 0, reason: Some(reason), snapshots: vec![] };
     let Some(dialect) = Dialect::from_kind(kind) else {
@@ -438,7 +468,7 @@ pub async fn undo_prepare(state: &AppState, kind: &DbKind, id: &str, sql: &str) 
             Some(det) => undo::binary_safe_snapshot(&q.snapshot_sql, &det.columns, dialect),
             None => (q.snapshot_sql.clone(), vec![]),
         };
-        let r = query_read_only_timeout(state, kind, id, &sql, max, UNDO_TIMEOUT_MS).await?;
+        let r = read_only_timeout(state, kind, id, &sql, max, UNDO_TIMEOUT_MS, meta).await?;
         if r.rows.len() > undo::MAX_ROWS {
             return Ok(no(unsupported_reason(Unsupported::TooManyRows)));
         }
