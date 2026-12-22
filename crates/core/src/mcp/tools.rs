@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 按连接 id 排队的锁:同一连接上的 MCP 调用依次执行。
@@ -146,6 +147,8 @@ pub struct Tools<'a> {
     /// 客户端名(确认框与日志里显示)
     pub client: String,
     pub locks: &'a ConnLocks,
+    /// 服务已停(关掉开关、重置令牌):排队、连接、确认这些等待之后再看一次,停了就不执行
+    pub stopped: &'a AtomicBool,
 }
 
 fn str_arg<'v>(args: &'v Value, name: &str) -> Option<&'v str> {
@@ -166,6 +169,9 @@ impl Tools<'_> {
         };
         let lock = self.locks.lock().unwrap().entry(conn.id.clone()).or_default().clone();
         let _queued = lock.lock().await;
+        if let Err(e) = self.check_running() {
+            return e;
+        }
         // 排队期间用户可能改了档位(关闭 / 只读):拿到锁后按最新设置再取一次
         let conn = match self.reload(&conn.id) {
             Ok(c) => c,
@@ -242,6 +248,13 @@ impl Tools<'_> {
         }
     }
 
+    fn check_running(&self) -> Result<(), CallResult> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(err("the Datum MCP server was stopped; the statement was not executed"));
+        }
+        Ok(())
+    }
+
     /// 按 id 重新读取连接的最新设置;已不再对 MCP 开放时报错。
     fn reload(&self, id: &str) -> Result<Connection, CallResult> {
         let conns = crate::commands::list_connections(self.state).map_err(|e| err(e.display()))?;
@@ -266,8 +279,9 @@ impl Tools<'_> {
         };
         // 三种词法规则下都必须是一条:各库对注释、引号、转义的解析不同,防止夹带第二条语句
         // 块注释(PG 允许嵌套)在各库的解析差异最大:写语句里一律不收
-        if sql.contains("/*") || sql.contains("*/") {
-            return err("execute_sql does not accept /* */ comments; remove them and send the bare statement");
+        // 行注释同理:会把关键字和后文隔开,让会话状态等检查认不出来
+        if sql.contains("/*") || sql.contains("*/") || sql.contains("--") || sql.contains('#') {
+            return err("execute_sql does not accept comments (/* */, --, #); remove them and send the bare statement");
         }
         if statement_count(sql) != Some(1) {
             return err("execute_sql accepts exactly one statement; send them one at a time");
@@ -314,6 +328,9 @@ impl Tools<'_> {
                 Ok(_) => return err("this connection was made read-only in Datum; the statement was not executed"),
                 Err(e) => return e,
             }
+        }
+        if let Err(e) = self.check_running() {
+            return e;
         }
         let undo = service::undo_prepare_meta(self.state, &conn.kind, &conn.id, &stmt).await.ok();
         let started = std::time::Instant::now();

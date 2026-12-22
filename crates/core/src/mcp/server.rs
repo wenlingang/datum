@@ -167,7 +167,7 @@ impl Server {
                 let client = session
                     .and_then(|s| self.sessions.lock().unwrap().get(s).cloned())
                     .unwrap_or_else(|| "MCP client".into());
-                let tools = Tools { state: &self.state, confirmer: self.confirmer.clone(), client, locks: &LOCKS };
+                let tools = Tools { state: &self.state, confirmer: self.confirmer.clone(), client, locks: &LOCKS, stopped: &self.stopped };
                 let r = tools.call(&name, &args).await;
                 json!({ "content": [{ "type": "text", "text": r.text }], "isError": r.is_error })
             }
