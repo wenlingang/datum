@@ -215,6 +215,23 @@ test("prod 连接:带 WHERE 的写语句也先确认并预估影响范围", asyn
     await app.waitFor("text:Review Destructive Statements");
     await app.waitFor("text:/^Can't estimate the affected rows/", { timeout: 15000 });
     await app.press("id:risk-cancel");
+    await app.waitFor("id:risk-dialog", { state: "gone" });
+    // 黑名单之外的写语句(REPLACE、INSERT……)在 prod 上也先确认;只读语句照常直接执行
+    const replace = "REPLACE INTO categories (id, name) VALUES (1, 'z')";
+    await app.press("text:WITH x AS (SELECT 1) INSERT INTO products (category_id, name) SELECT 1, 'z' FROM x");
+    await app.keyboard.press("mod+a");
+    await app.type("id:sql-editor", replace);
+    await app.press("id:run");
+    await app.waitFor("text:Review Destructive Statements");
+    expect(app.texts()).toContain("REPLACE on production");
+    await app.press("id:risk-cancel");
+    await app.waitFor("id:risk-dialog", { state: "gone" });
+    await app.press(`text:${replace}`);
+    await app.keyboard.press("mod+a");
+    await app.type("id:sql-editor", "SELECT name FROM categories WHERE id <= 2");
+    await app.press("id:run");
+    await app.waitUntil(() => hasText(app, "Query succeeded · 2 rows returned"), { timeout: 15000 });
+    expect(app.shows("id:risk-dialog")).toBe(false);
     app.dispose();
   } finally {
     Store.saveConnection(original, null);
