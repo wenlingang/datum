@@ -1,5 +1,8 @@
 //! MCP 服务端到端:真实起 HTTP 服务,按 MCP 客户端的方式握手、列工具、查询、写入。
 //! 用 SQLite 和隔离的配置目录,CI 可以跑:cargo test -p datum-core --test mcp
+//! PG / MySQL 需要本机数据库(无密码,127.0.0.1),默认忽略:
+//!   DATUM_TEST_PG_DB=<库名> [DATUM_TEST_PG_PORT=5432] DATUM_TEST_MYSQL_DB=<库名> [DATUM_TEST_MYSQL_PORT=3306] \
+//!   cargo test -p datum-core --test mcp -- --ignored
 
 use datum_core::commands::{self, AppState};
 use datum_core::core::connection::{Connection, DbKind, Env, McpAccess, SslMode};
@@ -102,6 +105,120 @@ impl Client {
     }
 }
 
+fn start(rt: &tokio::runtime::Runtime, st: &Arc<AppState>, port: u16, confirmer: Arc<Scripted>) {
+    let server = Server::new(st.clone(), TOKEN.into(), port, confirmer);
+    let listener = rt.block_on(server.bind()).unwrap();
+    rt.spawn(server.serve(listener));
+}
+
+/// 握手并返回客户端(给 PG / MySQL 用例;HTTP 细节在 SQLite 用例里逐项断言)。
+fn handshake(port: u16) -> Client {
+    let auth = format!("Bearer {TOKEN}");
+    let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "cursor", "version": "1" } } })
+    .to_string();
+    let (status, head, body) = http(port, "POST", &[("Authorization", &auth)], &init);
+    assert_eq!(status, 200, "{body}");
+    let session = head.lines().find_map(|l| l.strip_prefix("Mcp-Session-Id: ")).expect("session header").to_string();
+    let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string();
+    assert_eq!(http(port, "POST", &[("Authorization", &auth), ("Mcp-Session-Id", &session)], &note).0, 202);
+    Client { port, session, next: 10 }
+}
+
+fn server_conn(kind: DbKind, port: u16, user: &str, db: &str, name: &str, env: Env, access: McpAccess) -> Connection {
+    Connection {
+        id: format!("mcp-{kind:?}-{name}"),
+        name: name.into(),
+        kind,
+        env,
+        host: "127.0.0.1".into(),
+        port,
+        user: user.into(),
+        database: db.into(),
+        plaintext_password: None,
+        file_path: None,
+        ssl_mode: SslMode::Disable,
+        ssh: None,
+        mcp_access: access,
+    }
+}
+
+/// 同一个库配三条连接:本地免确认(建表、写入)、只读、生产(确认后执行)。
+fn server_db_flow(kind: DbKind, port: u16, user: &str, db: &str) {
+    let dir = temp_dir();
+    let st = Arc::new(AppState::new(dir.clone()));
+    let dev = server_conn(kind, port, user, db, "dev", Env::Local, McpAccess::AutoWrite);
+    let ro = server_conn(kind, port, user, db, "ro", Env::Staging, McpAccess::ReadOnly);
+    let prod = server_conn(kind, port, user, db, "prod", Env::Prod, McpAccess::AutoWrite);
+    let prod_id = prod.id.clone();
+    for c in [dev, ro, prod] {
+        commands::save_connection(&st, c, Some(String::new())).unwrap();
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let port = free_port();
+    let confirmer = Arc::new(Scripted { answer: true, seen: Mutex::default() });
+    start(&rt, &st, port, confirmer.clone());
+    let mut c = handshake(port);
+
+    for sql in [
+        "DROP TABLE IF EXISTS mcp_beans",
+        "CREATE TABLE mcp_beans (id INT PRIMARY KEY, name VARCHAR(40), stock INT)",
+        "INSERT INTO mcp_beans VALUES (1,'yirgacheffe',10),(2,'huila',5)",
+    ] {
+        let (err, text) = c.call("execute_sql", json!({ "connection": "dev", "sql": sql }));
+        assert!(!err, "{sql}: {text}");
+    }
+    assert!(confirmer.seen.lock().unwrap().is_empty());
+
+    let (err, text) = c.call("list_tables", json!({ "connection": "ro" }));
+    assert!(!err && text.contains("mcp_beans"), "{text}");
+    let (err, text) = c.call("describe_table", json!({ "connection": "ro", "table": "mcp_beans" }));
+    assert!(!err && text.contains("stock"), "{text}");
+    let (err, text) = c.call("run_query", json!({ "connection": "ro", "sql": "SELECT name FROM mcp_beans ORDER BY id" }));
+    assert!(!err && text.contains("yirgacheffe"), "{text}");
+
+    // 只读:run_query 在数据库只读会话里被拒,execute_sql 直接拒绝
+    let (err, text) = c.call("run_query", json!({ "connection": "ro", "sql": "DELETE FROM mcp_beans" }));
+    assert!(err, "{text}");
+    let (err, text) = c.call("execute_sql", json!({ "connection": "ro", "sql": "DELETE FROM mcp_beans" }));
+    assert!(err && text.contains("read-only"), "{text}");
+
+    // 生产:弹确认,同意后执行并记日志
+    let (err, text) = c.call("execute_sql", json!({ "connection": "prod", "sql": "UPDATE mcp_beans SET stock = 0 WHERE id = 2" }));
+    assert!(!err && text.contains("1 rows affected"), "{text}");
+    let seen = confirmer.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].client, "cursor");
+    assert_eq!(seen[0].affected, Some(1));
+    let log = commands::journal_list(&st, &prod_id, &JournalFilter::default());
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].source, "mcp");
+    let (_, text) = c.call("run_query", json!({ "connection": "ro", "sql": "SELECT stock FROM mcp_beans WHERE id = 2" }));
+    assert!(text.contains("\n0"), "{text}");
+
+    c.call("execute_sql", json!({ "connection": "dev", "sql": "DROP TABLE mcp_beans" }));
+    rt.shutdown_background();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+fn env_port(key: &str, default: u16) -> u16 {
+    std::env::var(key).ok().and_then(|p| p.parse().ok()).unwrap_or(default)
+}
+
+#[test]
+#[ignore]
+fn mcp_pg_over_http() {
+    let db = std::env::var("DATUM_TEST_PG_DB").expect("DATUM_TEST_PG_DB");
+    server_db_flow(DbKind::Pg, env_port("DATUM_TEST_PG_PORT", 5432), "postgres", &db);
+}
+
+#[test]
+#[ignore]
+fn mcp_mysql_over_http() {
+    let db = std::env::var("DATUM_TEST_MYSQL_DB").expect("DATUM_TEST_MYSQL_DB");
+    server_db_flow(DbKind::Mysql, env_port("DATUM_TEST_MYSQL_PORT", 3306), "root", &db);
+}
+
 #[test]
 fn mcp_end_to_end_over_http() {
     let dir = temp_dir();
@@ -117,9 +234,7 @@ fn mcp_end_to_end_over_http() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let port = free_port();
     let confirmer = Arc::new(Scripted { answer: false, seen: Mutex::default() });
-    let server = Server::new(st.clone(), TOKEN.into(), port, confirmer.clone());
-    let listener = rt.block_on(server.bind()).unwrap();
-    rt.spawn(server.serve(listener));
+    start(&rt, &st, port, confirmer.clone());
 
     // 令牌、Origin、Host 校验
     let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
