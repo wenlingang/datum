@@ -89,6 +89,7 @@ mod tests {
             plaintext_password: Some("pw".into()),
             file_path: None,
             ssl_mode: Default::default(),
+            mcp_access: Default::default(),
             ssh: None,
         }
     }

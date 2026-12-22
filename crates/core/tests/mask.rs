@@ -46,6 +46,7 @@ async fn state(masking: Option<bool>) -> AppState {
         plaintext_password: None,
         file_path: Some(file.display().to_string()),
         ssl_mode: SslMode::Disable,
+        mcp_access: Default::default(),
         ssh: None,
     };
     commands::save_connection(&st, c, Some(String::new())).unwrap();
@@ -59,7 +60,7 @@ async fn state(masking: Option<bool>) -> AppState {
 }
 
 fn runner(st: &AppState) -> DbTools<'_> {
-    DbTools { state: st, kind: DbKind::Sqlite, id: "crm".into(), allow_data: true }
+    DbTools { state: st, kind: DbKind::Sqlite, id: "crm".into(), allow_data: true, aux_session: false }
 }
 
 /// 工具查询:遮罩开着时,交给模型的文本和界面上的结果表都是遮罩后的值。

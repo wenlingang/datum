@@ -1,7 +1,7 @@
 // datum/native 的类型化封装:原生导出返回 `unknown`(JSON),这里断言成 lib/types 的形状。
 // 界面代码只从这里调用原生模块,不直接 import "datum/native"。
 
-import { Ai, Db, Erd, Journal, Mask, Prefs as NativePrefs, Sql, Store, TestData } from "datum/native";
+import { Ai, Db, Erd, Journal, Mask, Mcp, Prefs as NativePrefs, Sql, Store, TestData } from "datum/native";
 import { AlertDialog } from "nsh/base";
 import { t } from "nsh/i18n";
 import type {
@@ -48,6 +48,8 @@ import type {
   MaskKind,
   MaskOverride,
   MaskSettingsView,
+  McpRequest,
+  McpStatus,
   DataDiffInspection,
   DataDiffProgress,
   DataDiffSide,
@@ -369,6 +371,20 @@ export const ai = {
   /** 带工具的对话:AI 可在连接 `id` 上列表、看表结构、跑只读查询。 */
   agentChat: (kind: DbKind, id: string, messages: { role: string; content: string; parts?: unknown[] }[], onEvent: (e: AgentEvent) => void) =>
     Ai.agentChat(kind, id, messages, (e) => onEvent(e as AgentEvent)),
+};
+
+// ==== MCP 服务 ====
+
+export const mcp = {
+  status: () => Mcp.status() as McpStatus,
+  /** 打开 / 关闭本机 MCP 服务(同时启停),返回新状态 */
+  setEnabled: async (enabled: boolean) => (await Mcp.setEnabled(enabled)) as McpStatus,
+  /** 换新令牌,旧令牌立即失效 */
+  resetToken: async () => (await Mcp.resetToken()) as McpStatus,
+  /** 订阅等确认的写语句(应用启动时调一次);服务停止时 promise 结束 */
+  onRequest: (cb: (r: McpRequest) => void) => Mcp.onRequest((r) => cb(r as McpRequest)),
+  /** 回复一条写确认;原生侧 60 秒没回复按拒绝处理 */
+  respond: (id: string, approved: boolean) => Mcp.respond(id, approved) as void,
 };
 
 // ==== 敏感数据遮罩 ====

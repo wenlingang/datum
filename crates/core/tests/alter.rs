@@ -31,6 +31,7 @@ async fn connect(st: &AppState, port: u16, db: &str) -> String {
         plaintext_password: None,
         file_path: None,
         ssl_mode: SslMode::Disable,
+        mcp_access: Default::default(),
         ssh: None,
     };
     let id = c.id.clone();

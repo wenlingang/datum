@@ -32,7 +32,7 @@ function nullCells(rows: (string | null)[][]): DataTableCellClass[] {
   return out;
 }
 
-const SOURCES: JournalSource[] = ["editor", "ai", "grid", "undo", "import", "alter", "redis", "lua", "testdata"];
+const SOURCES: JournalSource[] = ["editor", "ai", "grid", "undo", "import", "alter", "redis", "lua", "testdata", "mcp"];
 
 const SOURCE_ICON: Record<JournalSource, IconName> = {
   editor: "terminal",
@@ -44,6 +44,7 @@ const SOURCE_ICON: Record<JournalSource, IconName> = {
   redis: "db-redis",
   lua: "code-xml",
   testdata: "wand-sparkles",
+  mcp: "network",
 };
 
 type Range = "all" | "today" | "7d" | "30d";

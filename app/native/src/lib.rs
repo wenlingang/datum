@@ -10,6 +10,7 @@ mod db;
 mod erd;
 mod journal;
 mod mask;
+mod mcp;
 mod dialogs;
 mod prefs;
 mod runtime;
@@ -26,6 +27,7 @@ pub use db::Db;
 pub use erd::Erd;
 pub use journal::Journal;
 pub use mask::Mask;
+pub use mcp::Mcp;
 pub use dialogs::Dialogs;
 pub use prefs::Prefs;
 pub use shell::Shell;
@@ -49,5 +51,6 @@ fn native(registry: &mut Registry) {
         .module::<Dialogs>()
         .module::<Grid>()
         .module::<Mask>()
+        .module::<Mcp>()
         .module::<TestData>();
 }

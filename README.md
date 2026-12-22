@@ -27,6 +27,14 @@ A lightweight, fast-starting desktop database client for **PostgreSQL**, **MySQL
   </tr>
 </table>
 
+## Use with Claude Code / Cursor (MCP)
+
+While Datum is open it can serve MCP on `127.0.0.1`, so Claude Code and Cursor can query the connections you configured in Datum; passwords never leave Datum.
+
+1. Turn it on in Settings › MCP and copy the Claude Code command or the Cursor config.
+2. Set "MCP access" to read-only or read-write on the connections you want to share; the default is off (invisible to AI).
+3. Writes need your approval in Datum (SQL, estimated rows and risks are shown), are logged in the journal and can be undone when possible. Only local databases can skip the approval.
+
 ## Download
 
 Get the package for your platform from [Releases](https://github.com/wenlingang/datum/releases/latest); installation notes are on [the website](https://wenlingang.github.io/datum/#install).

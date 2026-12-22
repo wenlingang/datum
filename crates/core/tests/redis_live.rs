@@ -26,6 +26,7 @@ async fn setup(id: &str) -> Option<AppState> {
         plaintext_password: None,
         file_path: None,
         ssl_mode: SslMode::Disable,
+        mcp_access: Default::default(),
         ssh: None,
     };
     commands::save_connection(&st, c, Some(String::new())).unwrap();

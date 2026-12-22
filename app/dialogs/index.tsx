@@ -27,14 +27,15 @@ export function openConnectionForm(conn?: Connection, opts?: { database?: string
   showConnForm(conn, opts?.database);
 }
 
-const SECTION: Record<"general" | "ai" | "about", SettingsSection> = {
+const SECTION: Record<"general" | "ai" | "mcp" | "about", SettingsSection> = {
   general: "appearance",
   ai: "ai",
+  mcp: "mcp",
   about: "about",
 };
 
-/** 设置(偏好、AI 服务商、知识库、关于与更新)。 */
-export function openSettings(section?: "general" | "ai" | "about") {
+/** 设置(偏好、AI 服务商、知识库、MCP、关于与更新)。 */
+export function openSettings(section?: "general" | "ai" | "mcp" | "about") {
   showSettings(SECTION[section ?? "ai"]);
 }
 

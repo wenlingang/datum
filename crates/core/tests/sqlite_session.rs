@@ -33,6 +33,7 @@ fn connect(st: &AppState, dir: &std::path::Path, name: &str) -> String {
         plaintext_password: None,
         file_path: Some(file.to_string_lossy().into_owned()),
         ssl_mode: SslMode::Disable,
+        mcp_access: Default::default(),
         ssh: None,
     };
     commands::save_connection(st, c, None).unwrap();

@@ -486,6 +486,17 @@ pub fn is_read_only(doc: &str) -> bool {
     })
 }
 
+/// 按三种数据库的词法规则各切一遍语句:都切出同样条数时返回条数,否则 None。
+/// 用于「只接受单条语句」的判断:各库对注释、引号、转义的解析不同,
+/// 只要有一种规则下不是一条,就不能当作单条语句执行。
+pub fn statement_count(doc: &str) -> Option<usize> {
+    let mut counts = ALL_RULES
+        .iter()
+        .map(|&rules| lex(doc, rules).into_iter().filter(|l| !l.clean.trim().is_empty()).count());
+    let first = counts.next()?;
+    counts.all(|n| n == first).then_some(first)
+}
+
 /// 是否含有在不同数据库里解析结果可能不同的写法。
 fn has_dialect_sensitive_syntax(doc: &str) -> bool {
     doc.contains(['\\', '#', '$', '[', ']', '"', '`'])
@@ -823,6 +834,21 @@ pub fn analyze_redis(cmd: &str) -> Vec<RiskFinding> {
     }
 }
 
+
+#[cfg(test)]
+mod statement_count_tests {
+    use super::statement_count;
+
+    #[test]
+    fn counts_agree_across_dialects_or_none() {
+        assert_eq!(statement_count("UPDATE t SET a = 1 WHERE id = 1;"), Some(1));
+        assert_eq!(statement_count("DELETE FROM t; DELETE FROM u"), Some(2));
+        // 注释里的引号:按 PG / MySQL 规则是三条
+        assert_ne!(statement_count("DELETE FROM t WHERE id=1 /* ' */; DROP TABLE x; /* ' */"), Some(1));
+        // 反斜杠转义:MySQL 下字符串在 \' 之前结束
+        assert_ne!(statement_count(r"UPDATE t SET a='\' WHERE b=';DROP TABLE x;--'"), Some(1));
+    }
+}
 
 #[cfg(test)]
 mod tests {

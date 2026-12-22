@@ -1,0 +1,79 @@
+_version: 2
+# 设置 › MCP 与 MCP 写确认弹窗
+mcp:
+  section:
+    en: MCP
+    zh-CN: MCP
+    zh-TW: MCP
+  enabled:
+    en: Enable MCP server
+    zh-CN: 启用 MCP 服务
+    zh-TW: 啟用 MCP 服務
+  status_off:
+    en: "Off: Claude Code, Cursor and other MCP clients can't reach Datum"
+    zh-CN: 已关闭:Claude Code、Cursor 等 MCP 客户端连不上 Datum
+    zh-TW: 已關閉:Claude Code、Cursor 等 MCP 用戶端連不上 Datum
+  status_running:
+    en: "Running on %{addr}"
+    zh-CN: "运行中 · %{addr}"
+    zh-TW: "執行中 · %{addr}"
+  status_stopped:
+    en: Not running
+    zh-CN: 未运行
+    zh-TW: 未執行
+  status_busy:
+    en: Applying…
+    zh-CN: 正在切换…
+    zh-TW: 正在切換…
+  hint:
+    en: "Each connection's MCP access is set in its connection form (off by default). Datum must be open for clients to connect."
+    zh-CN: 每个连接的 MCP 访问在连接表单里设置(默认关闭)。客户端使用时 Datum 需要开着。
+    zh-TW: 每個連線的 MCP 存取在連線表單裡設定(預設關閉)。用戶端使用時 Datum 需要開著。
+  token:
+    en: Token
+    zh-CN: 令牌
+    zh-TW: 權杖
+  token_reset:
+    en: Reset token (the old one stops working immediately)
+    zh-CN: 重置令牌(旧令牌立即失效)
+    zh-TW: 重設權杖(舊權杖立即失效)
+  token_reset_done:
+    en: Token reset; update the configuration in your MCP clients
+    zh-CN: 令牌已重置,请更新 MCP 客户端里的配置
+    zh-TW: 權杖已重設,請更新 MCP 用戶端裡的設定
+  confirm_title:
+    en: AI wants to run a write statement
+    zh-CN: AI 请求执行写操作
+    zh-TW: AI 請求執行寫入操作
+  confirm_source:
+    en: "%{client} wants to run this on %{conn}"
+    zh-CN: "%{client} 请求在 %{conn} 上执行"
+    zh-TW: "%{client} 請求在 %{conn} 上執行"
+  confirm_affected:
+    en: "About %{count} rows affected"
+    zh-CN: "预计影响 %{count} 行"
+    zh-TW: "預計影響 %{count} 列"
+  confirm_timeout:
+    en: Rejected automatically after 60 seconds without a response
+    zh-CN: 60 秒内不处理按拒绝
+    zh-TW: 60 秒內不處理視為拒絕
+  confirm_queue:
+    en: "%{count} more waiting"
+    zh-CN: "还有 %{count} 条待确认"
+    zh-TW: "還有 %{count} 條待確認"
+  reject:
+    en: Reject
+    zh-CN: 拒绝
+    zh-TW: 拒絕
+  execute:
+    en: Run
+    zh-CN: 执行
+    zh-TW: 執行
+  notify_title:
+    en: AI is waiting for your confirmation
+    zh-CN: AI 在等你确认写操作
+    zh-TW: AI 在等你確認寫入操作
+  notify_body:
+    en: "%{client} · %{conn}"
+    zh-CN: "%{client} · %{conn}"
+    zh-TW: "%{client} · %{conn}"

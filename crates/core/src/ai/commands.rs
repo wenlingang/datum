@@ -289,7 +289,7 @@ pub async fn ai_agent_chat(
         }
     }
     let tools = crate::ai::db_tools::specs_for(allow_data);
-    let runner = crate::ai::db_tools::DbTools { state, kind, id, allow_data };
+    let runner = crate::ai::db_tools::DbTools { state, kind, id, allow_data, aux_session: false };
     if let Err(e) = agent::run(&ep, &messages, &tools, &runner, &cancel, &on_event).await {
         on_event(AgentEvent::Error { message: e.clone() });
         return Err(e);

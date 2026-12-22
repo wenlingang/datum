@@ -4,7 +4,7 @@
 import { signal } from "nsh";
 import type { Connection } from "../lib/types";
 
-export type SettingsSection = "ai" | "knowledge" | "privacy" | "appearance" | "keymap" | "about";
+export type SettingsSection = "ai" | "knowledge" | "privacy" | "mcp" | "appearance" | "keymap" | "about";
 
 export interface ConnFormRequest {
   key: number;

@@ -175,6 +175,97 @@ describe("connection form", () => {
   });
 });
 
+describe("connection form · MCP", () => {
+  test("MCP 访问:默认关闭;免确认只在本地出现,换到非本地退回逐条确认;prod 提示数据外发", async () => {
+    const app = await start();
+    await app.press("id:dev-new-conn");
+    await app.waitFor("label:MCP Access");
+    expect(app.shows("id:conn-mcp >> text:Off")).toBe(true);
+    await app.press("label:MCP Access");
+    await app.press("text:Writable (no confirmation)");
+    await app.waitFor("id:conn-mcp >> text:Writable (no confirmation)");
+    await app.press("text:STAGING");
+    await app.waitFor("id:conn-mcp >> text:Writable (confirm each)");
+    await app.press("label:MCP Access");
+    await app.waitFor("text:Read-only");
+    expect(app.shows("text:Writable (no confirmation)")).toBe(false);
+    await app.press("text:Read-only");
+    expect(app.shows("id:conn-mcp-prod-warning")).toBe(false);
+    await app.press("text:PROD");
+    await app.waitFor("id:conn-mcp-prod-warning");
+    app.dispose();
+  });
+
+  test("MCP 访问随连接保存", async () => {
+    const app = await start();
+    await app.press("id:dev-new-conn");
+    await app.press("label:Type");
+    await app.press("text:SQLite");
+    await app.type("id:conn-name", "mcp-sqlite");
+    await app.type("id:conn-file", SQLITE);
+    await app.press("label:MCP Access");
+    await app.press("text:Read-only");
+    await app.press("id:conn-save");
+    await app.waitFor("id:conn-form", { state: "gone" });
+    const saved = (await readJson("connections.json")) as any;
+    const list: any[] = Array.isArray(saved) ? saved : (saved.connections ?? []);
+    expect(list.find((c) => c.name === "mcp-sqlite")?.mcpAccess).toBe("readOnly");
+    app.dispose();
+  });
+});
+
+describe("settings · MCP", () => {
+  test("显示运行状态、打码的令牌与接入命令,复制的是完整令牌", async () => {
+    const copied: string[] = [];
+    const status = { enabled: true, port: 47821, token: "tok-secret-9f3a", running: true, error: null };
+    const app = await start({
+      "datum/native": { "Mcp.status": () => status },
+      nsh: { "Clipboard.writeText": (s: string) => void copied.push(s) },
+    });
+    await app.press("id:dev-settings");
+    await app.press("id:settings-section-mcp");
+    await app.waitFor("text:Running on 127.0.0.1:47821");
+    await app.waitFor("id:mcp-token >> text:••••••••9f3a");
+    await app.waitFor(
+      'id:mcp-claude >> text:claude mcp add --transport http datum http://127.0.0.1:47821/mcp --header "Authorization: Bearer ••••••••9f3a"',
+    );
+    await app.waitFor(
+      'id:mcp-cursor >> text:{"mcpServers":{"datum":{"url":"http://127.0.0.1:47821/mcp","headers":{"Authorization":"Bearer ••••••••9f3a"}}}}',
+    );
+    expect(app.texts().some((x) => x.includes("tok-secret"))).toBe(false);
+    await app.press("id:mcp-claude-copy");
+    await app.waitUntil(() => copied.length === 1);
+    expect(copied[0]).toBe(
+      'claude mcp add --transport http datum http://127.0.0.1:47821/mcp --header "Authorization: Bearer tok-secret-9f3a"',
+    );
+    app.dispose();
+  });
+
+  test("总开关:默认关闭,打开时启动服务", async () => {
+    const calls: boolean[] = [];
+    let status = { enabled: false, port: 47821, token: "", running: false, error: null as string | null };
+    const app = await start({
+      "datum/native": {
+        "Mcp.status": () => status,
+        "Mcp.setEnabled": (on: boolean) => {
+          calls.push(on);
+          status = { ...status, enabled: on, running: on, token: on ? "tok-new-0001" : "" };
+          return status;
+        },
+      },
+    });
+    await app.press("id:dev-settings");
+    await app.press("id:settings-section-mcp");
+    await app.waitFor("id:mcp-status");
+    expect(app.shows("id:mcp-claude")).toBe(false);
+    await app.press("id:mcp-enabled");
+    await app.waitFor("text:Running on 127.0.0.1:47821");
+    expect(calls).toEqual([true]);
+    await app.waitFor("id:mcp-claude");
+    app.dispose();
+  });
+});
+
 describe("settings", () => {
   test("appearance changes are written to ui_prefs.json", async () => {
     const app = await start();

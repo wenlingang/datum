@@ -31,6 +31,7 @@ async fn connect(st: &AppState, kind: DbKind, env: &str, user: &str, db: &str) -
         plaintext_password: None,
         file_path: None,
         ssl_mode: SslMode::Disable,
+        mcp_access: Default::default(),
         ssh: None,
     };
     commands::save_connection(st, c, Some(String::new())).unwrap();

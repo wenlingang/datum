@@ -27,6 +27,14 @@
   </tr>
 </table>
 
+## 在 Claude Code / Cursor 裡使用(MCP)
+
+Datum 開著時可以在本機 `127.0.0.1` 提供 MCP 服務,讓 Claude Code、Cursor 用你在 Datum 裡設定好的連線查資料庫,密碼不離開 Datum。
+
+1. 設定 › MCP 打開開關,複製 Claude Code 指令或 Cursor 設定。
+2. 在連線表單裡把要共享的連線設成「唯讀」或「可寫」;預設「關閉」,AI 看不到。
+3. 寫入語句會在 Datum 裡跳出確認框(顯示 SQL、預計影響列數與風險),執行後進操作紀錄,能復原的可以復原;只有本機資料庫可以設成免確認。
+
 ## 下載
 
 從 [Releases](https://github.com/wenlingang/datum/releases/latest) 下載對應平台的安裝檔,安裝說明見[介紹頁](https://wenlingang.github.io/datum/#install)。

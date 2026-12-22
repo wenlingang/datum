@@ -32,6 +32,7 @@ fn conn(kind: DbKind, port: u16, user: &str, db: &str, ssl: SslMode) -> Connecti
         plaintext_password: None,
         file_path: None,
         ssl_mode: ssl,
+        mcp_access: Default::default(),
         ssh: None,
     }
 }

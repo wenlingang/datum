@@ -1,11 +1,11 @@
-// 设置:AI 服务商(多服务商 + 模型)/ 知识库 / 外观(语言、主题、字体、字号、粗细、行数上限)/ 快捷键 / 关于与更新。
+// 设置:AI 服务商(多服务商 + 模型)/ 知识库 / 数据与隐私 / MCP 服务 / 外观(语言、主题、字体、字号、粗细、行数上限)/ 快捷键 / 关于与更新。
 // 对应 GPUI 版 dialogs/settings.rs。
 
 import { cleanup, Scroll, signal, Text, View, type JSX, type KeyEvent, type Signal, type ViewRef } from "nsh";
 import { AlertDialog, Avatar, Button } from "nsh/base";
 import { t, type TranslationKey } from "nsh/i18n";
-import { ai, chat, dialogsNative, errorText, journal } from "../lib/native";
-import type { LanguagePreference, ProviderConfig, ThemePreference } from "../lib/types";
+import { ai, chat, dialogsNative, errorText, journal, mcp } from "../lib/native";
+import type { LanguagePreference, McpStatus, ProviderConfig, ThemePreference } from "../lib/types";
 import {
   currentPrefs,
   FONT_FAMILIES,
@@ -53,6 +53,7 @@ const SECTIONS: { id: SettingsSection; icon: IconName; key: TranslationKey }[] =
   { id: "ai", icon: "sparkles", key: "settings.section_ai" },
   { id: "knowledge", icon: "file-text", key: "settings.section_knowledge" },
   { id: "privacy", icon: "lock", key: "settings.section_privacy" },
+  { id: "mcp", icon: "terminal", key: "mcp.section" },
   { id: "appearance", icon: "type", key: "settings.section_appearance" },
   { id: "keymap", icon: "key-round", key: "settings.section_keymap" },
   { id: "about", icon: "info", key: "settings.section_about" },
@@ -122,6 +123,9 @@ function SettingsView(props: { section: SettingsSection }) {
               </If>
               <If when={section() === "privacy"}>
                 <PrivacySection ctx={ctx} />
+              </If>
+              <If when={section() === "mcp"}>
+                <McpSection />
               </If>
               <If when={section() === "appearance"}>
                 <AppearanceSection />
@@ -774,6 +778,127 @@ function JournalCard(props: { ctx: Ctx }) {
       <Hint>{t("journal.settings_hint")}</Hint>
       <View class="flex-row">
         <Btn testID="journal-clear-all" small variant="outline" icon="trash" label={t("journal.settings_clear_all")} onPress={() => void clearAll()} />
+      </View>
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------- MCP 服务
+
+/** Claude Code 的接入命令。 */
+export function claudeCodeCommand(port: number, token: string): string {
+  return `claude mcp add --transport http datum http://127.0.0.1:${port}/mcp --header "Authorization: Bearer ${token}"`;
+}
+
+/** Cursor 的 ~/.cursor/mcp.json 片段。 */
+export function cursorConfig(port: number, token: string): string {
+  return JSON.stringify({
+    mcpServers: { datum: { url: `http://127.0.0.1:${port}/mcp`, headers: { Authorization: `Bearer ${token}` } } },
+  });
+}
+
+/** 界面上显示的令牌:只露末 4 位(复制按钮仍复制完整内容)。 */
+const maskToken = (token: string) => (token.length > 4 ? `••••••••${token.slice(-4)}` : "••••••••");
+
+/** 本机 MCP 服务:总开关、运行状态、令牌,以及 Claude Code / Cursor 的一键复制接入配置。 */
+function McpSection() {
+  const status = signal<McpStatus | null>(null);
+  const error = signal<string | null>(null);
+  const busy = signal(false);
+  try {
+    status.set(mcp.status());
+  } catch (e) {
+    error.set(errorText(e));
+  }
+
+  async function setEnabled(on: boolean) {
+    busy.set(true);
+    error.set(null);
+    try {
+      // 写确认的订阅在应用启动时已建立(store/mcp),启停服务不用重新订阅
+      status.set(await mcp.setEnabled(on));
+    } catch (e) {
+      error.set(errorText(e));
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  async function resetToken() {
+    error.set(null);
+    try {
+      status.set(await mcp.resetToken());
+      toast.success(t("mcp.token_reset_done"));
+    } catch (e) {
+      error.set(errorText(e));
+    }
+  }
+
+  const s = () => status();
+  const statusLine = () => {
+    const v = s();
+    if (!v?.enabled) return t("mcp.status_off");
+    if (v.running) return t("mcp.status_running", { addr: `127.0.0.1:${v.port}` });
+    return t("mcp.status_stopped");
+  };
+
+  return (
+    <View class="gap-3">
+      <SwitchField
+        testID="mcp-enabled"
+        checked={s()?.enabled ?? false}
+        onChange={(v) => void setEnabled(v)}
+        label={t("mcp.enabled")}
+      />
+      <View class="flex-row items-center gap-1.5">
+        <If when={s()?.running}>
+          <View class="shrink-0 rounded-full bg-success" style={{ width: 7, height: 7 }} />
+        </If>
+        <Text testID="mcp-status" class={`${FS.sm} text-muted-foreground`}>
+          {busy() ? t("mcp.status_busy") : statusLine()}
+        </Text>
+      </View>
+      <If when={error() ?? s()?.error ?? null}>{(e) => <ErrorText testID="mcp-error" text={e()} />}</If>
+      <Hint>{t("mcp.hint")}</Hint>
+      <If when={s()?.enabled && s()?.token ? s() : null}>
+        {(v) => (
+          <>
+            <Row label={t("mcp.token")}>
+              <View class="flex-row items-center gap-1">
+                <Text testID="mcp-token" class={`${FS.sm} ${MONO} min-w-0 flex-1 text-foreground line-clamp-1`}>
+                  {maskToken(v().token)}
+                </Text>
+                <CopyButton testID="mcp-token-copy" text={v().token} />
+                <IconButton testID="mcp-token-reset" icon="rotate-ccw" size={13} tooltip={t("mcp.token_reset")} onPress={() => void resetToken()} />
+              </View>
+            </Row>
+            <McpSnippet
+              testID="mcp-claude"
+              title="Claude Code"
+              shown={claudeCodeCommand(v().port, maskToken(v().token))}
+              copy={claudeCodeCommand(v().port, v().token)}
+            />
+            <McpSnippet
+              testID="mcp-cursor"
+              title="Cursor · ~/.cursor/mcp.json"
+              shown={cursorConfig(v().port, maskToken(v().token))}
+              copy={cursorConfig(v().port, v().token)}
+            />
+          </>
+        )}
+      </If>
+    </View>
+  );
+}
+
+/** 一段接入配置:显示时令牌打码,复制按钮复制完整内容。 */
+function McpSnippet(props: { testID: string; title: string; shown: string; copy: string }) {
+  return (
+    <Card title={props.title} class="gap-2" right={<><View class="flex-1" /><CopyButton testID={`${props.testID}-copy`} text={props.copy} /></>}>
+      <View class="rounded-(--radius) border border-border bg-background px-3 py-2">
+        <Text testID={props.testID} class={`${FS.xs} ${MONO} text-foreground`}>
+          {props.shown}
+        </Text>
       </View>
     </Card>
   );

@@ -2,7 +2,7 @@
 // 对应 GPUI 版 dialogs/connection_form.rs 里不涉及界面的部分。
 
 import { t } from "nsh/i18n";
-import { type Connection, type DbKind, type Env, KIND_SCHEME, type SshAuth, type SslMode } from "../lib/types";
+import { type Connection, type DbKind, type Env, KIND_SCHEME, type McpAccess, type SshAuth, type SslMode } from "../lib/types";
 
 /** 表单草稿:输入框里的原文(端口也是文本)。 */
 export interface ConnDraft {
@@ -27,6 +27,8 @@ export interface ConnDraft {
   sshSecret: string;
   /** 先经过的跳板(ProxyJump 写法) */
   sshProxyJump: string;
+  /** MCP 访问档位 */
+  mcpAccess: McpAccess;
 }
 
 const NO_SSH = {
@@ -54,6 +56,7 @@ export function emptyDraft(): ConnDraft {
     database: "postgres",
     filePath: "",
     ...NO_SSH,
+    mcpAccess: "off",
   };
 }
 
@@ -75,6 +78,7 @@ export function draftFrom(conn: Connection | undefined, database?: string): Conn
     password: "",
     database: db,
     filePath: conn.filePath ?? "",
+    mcpAccess: mcpAccessFor(conn.mcpAccess ?? "off", conn.env),
     ...(conn.ssh
       ? {
           ssh: true,
@@ -99,6 +103,11 @@ export function defaultSsl(kind: DbKind, env: Env): SslMode {
 /** 切换环境 / 类型后的草稿:用户没手动选过 SSL 时跟着换成该组合的默认档。 */
 export function withSslDefault(d: ConnDraft, sslTouched: boolean): ConnDraft {
   return sslTouched || d.kind === "sqlite" ? d : { ...d, ssl: defaultSsl(d.kind, d.env) };
+}
+
+/** 「可写(免确认)」只给本地库:换到 staging / prod 时退回「可写(逐条确认)」。 */
+export function mcpAccessFor(access: McpAccess, env: Env): McpAccess {
+  return access === "autoWrite" && env !== "local" ? "confirmWrite" : access;
 }
 
 /** 切换类型:按类型填入惯用默认值(SQLite 只能是本地)。 */
@@ -133,6 +142,7 @@ export function buildConnection(d: ConnDraft, id: string): Connection {
     plaintextPassword: null,
     filePath: sqlite ? d.filePath.trim() : null,
     sslMode: d.ssl,
+    mcpAccess: mcpAccessFor(d.mcpAccess, d.env),
     ssh:
       sqlite || !d.ssh
         ? null
