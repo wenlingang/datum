@@ -6,6 +6,7 @@ use datum_core::mcp::{self, ConfirmFuture, Confirmer, WriteRequest};
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -20,32 +21,60 @@ static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static UI: Mutex<Option<mpsc::UnboundedSender<JsonValue>>> = Mutex::new(None);
 /// 等待用户选择的写语句:请求 id → 回传通道。
 static PENDING: Mutex<Option<HashMap<String, oneshot::Sender<bool>>>> = Mutex::new(None);
+/// 服务的代次:每次停服务加一。旧服务收进来的请求(还没走到确认、或正在等确认)一律按拒绝处理,
+/// 关掉开关、重置令牌之后不会再弹出旧请求的确认框,也不会因为晚到的点击而执行。
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-struct UiConfirmer;
+struct UiConfirmer {
+    generation: u64,
+}
+
+impl UiConfirmer {
+    fn current(&self) -> bool {
+        GENERATION.load(Ordering::SeqCst) == self.generation
+    }
+}
 
 impl Confirmer for UiConfirmer {
     fn confirm(&self, req: WriteRequest) -> ConfirmFuture {
+        let generation = self.generation;
+        let current = move || GENERATION.load(Ordering::SeqCst) == generation;
+        if !self.current() {
+            return Box::pin(async { false });
+        }
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
             let id = req.id.clone();
             let Ok(payload) = serde_json::to_value(&req) else { return false };
-            PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.clone(), tx);
+            {
+                // 与 stop_server 的清空互斥:登记时服务已停就不再登记
+                let mut pending = PENDING.lock().unwrap();
+                if !current() {
+                    return false;
+                }
+                pending.get_or_insert_with(HashMap::new).insert(id.clone(), tx);
+            }
             let sent = UI.lock().unwrap().as_ref().is_some_and(|ui| ui.send(payload).is_ok());
             let approved = sent && matches!(tokio::time::timeout(CONFIRM_TIMEOUT, rx).await, Ok(Ok(true)));
             if let Some(p) = PENDING.lock().unwrap().as_mut() {
                 p.remove(&id);
             }
-            approved
+            approved && current()
         })
     }
 }
 
-/// 停掉服务:请求处理任务随之中止;还在等确认的写语句一律按拒绝作废,并通知界面撤下确认框。
+/// 停掉服务:不再接受新请求;还在等确认的写语句一律按拒绝作废,并通知界面撤下确认框。
+/// 已经批准、正在执行的写入让它跑完(记日志与撤销信息)。
 fn stop_server() {
     if let Some(h) = SERVER.lock().unwrap().take() {
         h.abort();
     }
-    let pending: Vec<_> = PENDING.lock().unwrap().as_mut().map(|p| p.drain().collect()).unwrap_or_default();
+    let pending: Vec<_> = {
+        let mut p = PENDING.lock().unwrap();
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        p.as_mut().map(|p| p.drain().collect()).unwrap_or_default()
+    };
     for (id, tx) in pending {
         let _ = tx.send(false);
         if let Some(ui) = UI.lock().unwrap().as_ref() {
@@ -67,7 +96,8 @@ async fn apply() {
     if !s.enabled || s.token.is_empty() {
         return;
     }
-    let server = mcp::Server::new(st, s.token, s.port, Arc::new(UiConfirmer));
+    let confirmer = UiConfirmer { generation: GENERATION.load(Ordering::SeqCst) };
+    let server = mcp::Server::new(st, s.token, s.port, Arc::new(confirmer));
     let bound = background(async move {
         // 刚停掉的旧服务可能还没释放端口:稍等重试几次
         let mut last = None;

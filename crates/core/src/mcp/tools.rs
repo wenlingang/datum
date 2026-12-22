@@ -272,7 +272,7 @@ impl Tools<'_> {
         if statement_count(sql) != Some(1) {
             return err("execute_sql accepts exactly one statement; send them one at a time");
         }
-        let stmt = sql.trim_end_matches(';').trim().to_string();
+        let stmt = sql.trim().trim_matches(';').trim().to_string();
         if !access.can_write() {
             return err("this connection is read-only in Datum; the user can change its MCP access in the connection settings");
         }
@@ -281,8 +281,8 @@ impl Tools<'_> {
         }
         if changes_session_state(&stmt) {
             return err(
-                "execute_sql does not accept transaction control or session settings (BEGIN / COMMIT / SET / LOCK / USE / PRAGMA …); \
-                 each statement runs and commits on its own",
+                "execute_sql does not accept transaction control or session settings (BEGIN / COMMIT / SET / LOCK / USE / PRAGMA, \
+                 session locks, user variables, temporary tables, CALL / DO …); each statement runs and commits on its own",
             );
         }
         if let Err(e) = self.ensure_connected(conn).await {

@@ -468,26 +468,39 @@ pub fn is_single_read(doc: &str) -> bool {
     if statement_count(doc) != Some(1) {
         return false;
     }
-    let s = doc.trim().trim_end_matches(';').trim();
+    // 注释能把函数名和括号隔开(`pg_sleep/**/(1)`),让函数白名单失效;MySQL 的 /*! */ 还会被执行
+    if doc.contains("--") || doc.contains("/*") || doc.contains("*/") || doc.contains('#') {
+        return false;
+    }
+    let s = doc.trim().trim_matches(';').trim();
     READ_HEAD.is_match(s)
         && !s.to_ascii_lowercase().starts_with("pragma")
         && !WRITE_WORD.is_match(s)
         && calls_only_safe_functions(s)
 }
 
-/// 会改会话状态的语句(事务控制、SET / RESET、LOCK、USE、PRAGMA 等):在共享会话上执行后状态会一直留着,
-/// 之后的语句会落进没提交的事务或带着改过的设置,MCP 的 execute_sql 拒收。
+/// 会改会话状态的语句(事务控制、SET / RESET、LOCK、USE、PRAGMA、会话级锁与变量、临时表等):
+/// 在共享会话上执行后状态会一直留着,之后的语句会落进没提交的事务、带着改过的设置或一直持锁,
+/// MCP 的 execute_sql 拒收。函数与变量按名字在全文里找(不要求紧跟括号:注释隔开也认得出)。
 pub fn changes_session_state(stmt: &str) -> bool {
-    static LEAD: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)^(?:\s+|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|/\*.*?\*/|\()*"));
+    static LEAD: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?s)^(?:\s+|;|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|/\*.*?\*/|\()*"));
     static HEAD: LazyLock<Regex> = LazyLock::new(|| {
         re(concat!(
             r"(?i)^(begin|start|commit|end|rollback|abort|savepoint|release|set|reset|lock|unlock|",
             r"use|discard|listen|unlisten|prepare|deallocate|execute|declare|close|fetch|move|",
-            r"pragma|attach|detach|handler|xa|load)\b"
+            r"pragma|attach|detach|handler|xa|load|flush|do|call)\b"
+        ))
+    });
+    static ANYWHERE: LazyLock<Regex> = LazyLock::new(|| {
+        re(concat!(
+            r"(?i)\b(set_config|pg_advisory_lock\w*|pg_try_advisory_lock\w*|pg_advisory_xact_lock\w*|",
+            r"get_lock|release_lock|release_all_locks|dblink\w*)\b|",
+            r"\binto\s+@|\bcreate\s+(?:global\s+|local\s+)?temp(?:orary)?\b"
         ))
     });
     let rest = LEAD.find(stmt).map_or(stmt, |m| &stmt[m.end()..]);
-    HEAD.is_match(rest)
+    HEAD.is_match(rest) || ANYWHERE.is_match(stmt)
 }
 
 /// 是否能确定整段 SQL 都是只读语句。用于「免确认直接执行」的放行判断:
@@ -898,13 +911,19 @@ mod tests {
         assert!(!is_single_read(r#"UPDATE "t" SET a = 1"#));
         assert!(!is_single_read("PRAGMA \"main\".foreign_keys = off"));
         assert!(!is_single_read("SELECT 1 # ;\nDELETE FROM t"));
+        assert!(!is_single_read(r#"SELECT pg_advisory_lock/**/(1) FROM "t""#));
+        assert!(!is_single_read("SELECT set_config -- x\n('search_path', 'x', false), `a` FROM t"));
+        assert!(!is_single_read("SELECT /*!GET_LOCK*/('x', 0), `a` FROM t"));
     }
 
     #[test]
     fn session_state_statements() {
         for s in ["BEGIN", "begin;", "START TRANSACTION", "COMMIT", "ROLLBACK", "SET ROLE admin", "set search_path = x",
             "RESET ALL", "LOCK TABLE t", "USE other", "/* x */ BEGIN", "-- c\nSAVEPOINT a", "PRAGMA foreign_keys = off",
-            "DISCARD ALL", "ATTACH 'x.db' AS x", "END"] {
+            "DISCARD ALL", "ATTACH 'x.db' AS x", "END", ";BEGIN", " ; SET search_path = x",
+            "SELECT set_config('search_path', 'x', false)", "SELECT pg_advisory_lock/**/(1)", "DO GET_LOCK('x', 0)",
+            "SELECT GET_LOCK('x', 0)", "FLUSH TABLES WITH READ LOCK", "SELECT 1 INTO @v", "CREATE TEMP TABLE x (a int)",
+            "CREATE TEMPORARY TABLE x (a int)", "CALL p()"] {
             assert!(changes_session_state(s), "{s}");
         }
         for s in ["UPDATE t SET a = 1", "DELETE FROM t", "INSERT INTO t VALUES (1)", "CREATE TABLE t (a int)",
