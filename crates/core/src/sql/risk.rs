@@ -497,7 +497,9 @@ pub fn changes_session_state(stmt: &str) -> bool {
             r"(?i)\b(set_config|pg_advisory_lock\w*|pg_try_advisory_lock\w*|pg_advisory_xact_lock\w*|",
             r"get_lock|release_lock|release_all_locks|dblink\w*)\b|",
             r"\binto\s+@|:=|\binto\s+(?:global\s+|local\s+)?(?:temp|temporary|unlogged)\b|",
-            r"\bcreate\s+(?:or\s+replace\s+)?(?:global\s+|local\s+)?temp(?:orary)?\b|[\s.,("`\[](?:pg_temp\w*|temp)["`\]]?\s*\."
+            r#"\bcreate\s+(?:or\s+replace\s+)?(?:global\s+|local\s+)?temp(?:orary)?\b|[\s.,("'`\[](?:pg_temp\w*|temp)["'`\]]?\s*\.|"#,
+            // PG 的 U&"..." / U&'...' 能用转义拼出任意名字(U&"set\005fconfig"),一律不收
+            r#"(?i)\bu&\s*["']"#
         ))
     });
     let rest = LEAD.find(stmt).map_or(stmt, |m| &stmt[m.end()..]);
@@ -927,7 +929,8 @@ mod tests {
             "CREATE TEMPORARY TABLE x (a int)", "CALL p()", "SELECT * INTO TEMP t FROM x", "CREATE TABLE pg_temp.x (a int)",
             "CREATE OR REPLACE TEMP VIEW v AS SELECT 1", "CREATE TABLE temp.x (a)", "UPDATE t SET a = (@v := a + 1)",
             "CREATE TABLE \"pg_temp\".x (a int)", "CREATE TABLE `temp`.x (a)", "CREATE TABLE [temp].x (a)",
-            "SELECT * INTO LOCAL TEMP t FROM x"] {
+            "SELECT * INTO LOCAL TEMP t FROM x", r#"SELECT U&"set\005fconfig"('a', 'b', false)"#,
+            r#"CREATE TABLE U&"pg\005ftemp".x (a int)"#, "CREATE TABLE 'temp'.x (a)"] {
             assert!(changes_session_state(s), "{s}");
         }
         for s in ["UPDATE t SET a = 1", "DELETE FROM t", "INSERT INTO t VALUES (1)", "CREATE TABLE t (a int)",

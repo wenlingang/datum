@@ -329,10 +329,10 @@ impl Tools<'_> {
                 Err(e) => return e,
             }
         }
+        let undo = service::undo_prepare_meta(self.state, &conn.kind, &conn.id, &stmt).await.ok();
         if let Err(e) = self.check_running() {
             return e;
         }
-        let undo = service::undo_prepare_meta(self.state, &conn.kind, &conn.id, &stmt).await.ok();
         let started = std::time::Instant::now();
         let result = service::query_meta(self.state, &conn.kind, &conn.id, &stmt, Some(WRITE_ROWS)).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
