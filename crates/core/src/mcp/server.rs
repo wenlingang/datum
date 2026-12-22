@@ -8,7 +8,8 @@ pub use super::tools::{ConfirmFuture, Confirmer, WriteRequest};
 use crate::AppState;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -25,13 +26,26 @@ pub struct Server {
     pub confirmer: Arc<dyn Confirmer>,
     /// 会话 id → 客户端名(握手时记下,确认框与日志显示)
     sessions: Mutex<HashMap<String, String>>,
-    /// 同一连接上的工具调用排队执行
-    locks: tools::ConnLocks,
+    /// 已停(关掉开关、重置令牌):还没开始的请求与批量里剩下的调用一律拒绝
+    stopped: AtomicBool,
 }
+
+/// 同一连接上的工具调用排队执行。跨服务实例共享:重启服务时旧服务还在跑的调用也要排在一起。
+static LOCKS: LazyLock<tools::ConnLocks> = LazyLock::new(Mutex::default);
 
 impl Server {
     pub fn new(state: Arc<AppState>, token: String, port: u16, confirmer: Arc<dyn Confirmer>) -> Arc<Self> {
-        Arc::new(Self { state, token, port, confirmer, sessions: Mutex::default(), locks: Mutex::default() })
+        Arc::new(Self { state, token, port, confirmer, sessions: Mutex::default(), stopped: AtomicBool::new(false) })
+    }
+
+    /// 停用这个服务实例:之后到达的请求(含已连上、还在读请求的)与批量里尚未执行的调用都被拒绝;
+    /// 正在执行的那一条跑完。接受循环由调用方中止。
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 
     /// 绑定 127.0.0.1:port。端口被占用等错误直接返回给界面。
@@ -68,6 +82,9 @@ impl Server {
 
     /// 处理一个 HTTP 请求,返回状态码、额外响应头与响应体。
     pub async fn route(&self, req: &Request) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        if self.is_stopped() {
+            return (503, vec![], b"stopped".to_vec());
+        }
         if !self.host_ok(req.header("host")) || !origin_ok(req.header("origin")) {
             return (403, vec![], b"forbidden".to_vec());
         }
@@ -122,6 +139,9 @@ impl Server {
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or_default().to_string();
         let id = id?; // 通知(没有 id)与客户端发来的响应都不用回
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        if self.is_stopped() {
+            return Some(rpc_error(id, -32000, "the Datum MCP server was stopped"));
+        }
         let result = match method.as_str() {
             "initialize" => {
                 let client = params["clientInfo"]["name"].as_str().unwrap_or("MCP client").to_string();
@@ -147,7 +167,7 @@ impl Server {
                 let client = session
                     .and_then(|s| self.sessions.lock().unwrap().get(s).cloned())
                     .unwrap_or_else(|| "MCP client".into());
-                let tools = Tools { state: &self.state, confirmer: self.confirmer.clone(), client, locks: &self.locks };
+                let tools = Tools { state: &self.state, confirmer: self.confirmer.clone(), client, locks: &LOCKS };
                 let r = tools.call(&name, &args).await;
                 json!({ "content": [{ "type": "text", "text": r.text }], "isError": r.is_error })
             }

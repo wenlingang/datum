@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 正在跑的服务(停止用)与最近一次启动失败的原因。
-static SERVER: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
+static SERVER: Mutex<Option<(tokio::task::AbortHandle, Arc<mcp::Server>)>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 /// 界面的订阅:等待确认的写语句发到这里。
 static UI: Mutex<Option<mpsc::UnboundedSender<JsonValue>>> = Mutex::new(None);
@@ -67,7 +67,8 @@ impl Confirmer for UiConfirmer {
 /// 停掉服务:不再接受新请求;还在等确认的写语句一律按拒绝作废,并通知界面撤下确认框。
 /// 已经批准、正在执行的写入让它跑完(记日志与撤销信息)。
 fn stop_server() {
-    if let Some(h) = SERVER.lock().unwrap().take() {
+    if let Some((h, server)) = SERVER.lock().unwrap().take() {
+        server.stop();
         h.abort();
     }
     let pending: Vec<_> = {
@@ -113,8 +114,8 @@ async fn apply() {
     .await;
     match bound {
         Ok(Ok((server, listener))) => {
-            let task = background(server.serve(listener));
-            *SERVER.lock().unwrap() = Some(task.abort_handle());
+            let task = background(server.clone().serve(listener));
+            *SERVER.lock().unwrap() = Some((task.abort_handle(), server));
         }
         Ok(Err(e)) => *LAST_ERROR.lock().unwrap() = Some(e),
         Err(e) => *LAST_ERROR.lock().unwrap() = Some(e.to_string()),

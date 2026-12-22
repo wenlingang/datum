@@ -496,7 +496,8 @@ pub fn changes_session_state(stmt: &str) -> bool {
         re(concat!(
             r"(?i)\b(set_config|pg_advisory_lock\w*|pg_try_advisory_lock\w*|pg_advisory_xact_lock\w*|",
             r"get_lock|release_lock|release_all_locks|dblink\w*)\b|",
-            r"\binto\s+@|\bcreate\s+(?:global\s+|local\s+)?temp(?:orary)?\b"
+            r"\binto\s+@|:=|\binto\s+(?:temp|temporary|unlogged)\b|",
+            r"\bcreate\s+(?:or\s+replace\s+)?(?:global\s+|local\s+)?temp(?:orary)?\b|\b(?:pg_temp\w*|temp)\s*\."
         ))
     });
     let rest = LEAD.find(stmt).map_or(stmt, |m| &stmt[m.end()..]);
@@ -923,7 +924,8 @@ mod tests {
             "DISCARD ALL", "ATTACH 'x.db' AS x", "END", ";BEGIN", " ; SET search_path = x",
             "SELECT set_config('search_path', 'x', false)", "SELECT pg_advisory_lock/**/(1)", "DO GET_LOCK('x', 0)",
             "SELECT GET_LOCK('x', 0)", "FLUSH TABLES WITH READ LOCK", "SELECT 1 INTO @v", "CREATE TEMP TABLE x (a int)",
-            "CREATE TEMPORARY TABLE x (a int)", "CALL p()"] {
+            "CREATE TEMPORARY TABLE x (a int)", "CALL p()", "SELECT * INTO TEMP t FROM x", "CREATE TABLE pg_temp.x (a int)",
+            "CREATE OR REPLACE TEMP VIEW v AS SELECT 1", "CREATE TABLE temp.x (a)", "UPDATE t SET a = (@v := a + 1)"] {
             assert!(changes_session_state(s), "{s}");
         }
         for s in ["UPDATE t SET a = 1", "DELETE FROM t", "INSERT INTO t VALUES (1)", "CREATE TABLE t (a int)",
