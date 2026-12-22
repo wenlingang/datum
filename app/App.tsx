@@ -7,12 +7,14 @@ import { t } from "nsh/i18n";
 import { DialogHost } from "./dialogs";
 import { persistSession, restoreSession } from "./tab/session";
 import { loadConversations, persistConversations } from "./store/ai";
+import { startMcpRequests } from "./store/mcp";
 import { reloadConnections, startWakeChecks } from "./store/conns";
 import { apply as applyPrefs } from "./store/prefs";
 import { dismissNewestToast, dismissToast, setToastsExpanded, toasts, toastsExpanded } from "./store/toast";
 import { CopyButton } from "./ui/error";
 import { Icon, IconButton } from "./ui/kit";
 import { FS } from "./ui/text";
+import { McpConfirmDialog } from "./workspace/McpConfirmDialog";
 import { Workspace } from "./workspace/Workspace";
 
 applyPrefs();
@@ -24,6 +26,8 @@ persistSession();
 // AI 对话同样跨重启保留
 loadConversations();
 persistConversations();
+// MCP:AI 客户端发来的写语句在这里排队等确认(MCP 没开时什么也不做)
+startMcpRequests();
 
 const TOAST_ICON = { success: "circle-check", error: "circle-alert", info: "info" } as const;
 const TOAST_COLOR = { success: "success", error: "destructive", info: "info" } as const;
@@ -93,6 +97,7 @@ function App() {
     <View class={`flex-1 bg-background ${FS.sm}`}>
       <Workspace />
       <DialogHost />
+      <McpConfirmDialog />
       <Toasts />
     </View>
   );

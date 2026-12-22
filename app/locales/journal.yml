@@ -97,6 +97,10 @@ journal:
       en: "Test Data"
       zh-CN: "测试数据"
       zh-TW: "測試資料"
+    mcp:
+      en: "MCP"
+      zh-CN: "MCP"
+      zh-TW: "MCP"
   range_all:
     en: "Any Time"
     zh-CN: "全部时间"

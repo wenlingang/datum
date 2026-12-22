@@ -445,6 +445,72 @@ fn analyze_positions(doc: &str, strict: bool) -> Vec<(usize, RiskFinding)> {
     found
 }
 
+static READ_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)^(select|show|explain|desc|describe|values|table|with|pragma)\b"));
+static WRITE_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"(?i)\b(insert|update|delete|merge|replace|upsert|drop|alter|truncate|create|",
+        r"rename|grant|revoke|call|do|exec|execute|copy|load|lock|unlock|vacuum|reindex|",
+        r"cluster|refresh|comment|set|reset|into|outfile|dumpfile|nextval|setval|",
+        r"pg_terminate_backend|pg_cancel_backend|lo_unlink|dblink_exec|sleep|pg_sleep|",
+        r"benchmark|kill|shutdown|flush|purge|handler|attach|detach)\b"
+    ))
+});
+
+/// 给「数据库强制只读的会话」用的单条读语句判断(MCP 的 run_query):在 [`is_read_only`] 之外,
+/// 也放行带引号标识符(`"Orders"`、`` `order` ``)等写法的 SELECT。条件:三种词法规则下都只有一条语句、
+/// 以读关键字开头(不含 PRAGMA)、原文里没有写入/副作用关键字、只调用安全函数;
+/// 漏判的写入由只读会话拒绝,这里只挡只读会话管不到的副作用(sleep、INTO OUTFILE 等)。
+pub fn is_single_read(doc: &str) -> bool {
+    if is_read_only(doc) {
+        return true;
+    }
+    if statement_count(doc) != Some(1) {
+        return false;
+    }
+    // 注释能把函数名和括号隔开(`pg_sleep/**/(1)`),让函数白名单失效;MySQL 的 /*! */ 还会被执行
+    if doc.contains("--") || doc.contains("/*") || doc.contains("*/") || doc.contains('#') {
+        return false;
+    }
+    // 带引号的函数名("pg_read_file"(…))与 PG 的 U& 转义名字,白名单不逐个推敲,一律不收
+    static QUOTED_CALL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)["`\]]\s*\(|\bu&\s*["']"#));
+    if QUOTED_CALL.is_match(doc) {
+        return false;
+    }
+    let s = doc.trim().trim_matches(';').trim();
+    READ_HEAD.is_match(s)
+        && !s.to_ascii_lowercase().starts_with("pragma")
+        && !WRITE_WORD.is_match(s)
+        && calls_only_safe_functions(s)
+}
+
+/// 会改会话状态的语句(事务控制、SET / RESET、LOCK、USE、PRAGMA、会话级锁与变量、临时表等):
+/// 在共享会话上执行后状态会一直留着,之后的语句会落进没提交的事务、带着改过的设置或一直持锁,
+/// MCP 的 execute_sql 拒收。函数与变量按名字在全文里找(不要求紧跟括号:注释隔开也认得出)。
+pub fn changes_session_state(stmt: &str) -> bool {
+    static LEAD: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?s)^(?:\s+|;|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|/\*.*?\*/|\()*"));
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| {
+        re(concat!(
+            r"(?i)^(begin|start|commit|end|rollback|abort|savepoint|release|set|reset|lock|unlock|",
+            r"use|discard|listen|unlisten|prepare|deallocate|execute|declare|close|fetch|move|",
+            r"pragma|attach|detach|handler|xa|load|flush|do|call)\b"
+        ))
+    });
+    static ANYWHERE: LazyLock<Regex> = LazyLock::new(|| {
+        re(concat!(
+            r"(?i)\b(set_config|pg_advisory_lock\w*|pg_try_advisory_lock\w*|pg_advisory_xact_lock\w*|",
+            r"get_lock|release_lock|release_all_locks|dblink\w*)\b|",
+            r"\binto\s+@|:=|\binto\s+(?:global\s+|local\s+)?(?:temp|temporary|unlogged)\b|",
+            r#"\bcreate\s+(?:or\s+replace\s+)?(?:global\s+|local\s+)?temp(?:orary)?\b|[\s.,("'`\[](?:pg_temp\w*|temp)["'`\]]?\s*\.|"#,
+            // PG 的 U&"..." / U&'...' 能用转义拼出任意名字(U&"set\005fconfig"),一律不收
+            r#"(?i)\bu&\s*["']"#
+        ))
+    });
+    let rest = LEAD.find(stmt).map_or(stmt, |m| &stmt[m.end()..]);
+    HEAD.is_match(rest) || ANYWHERE.is_match(stmt)
+}
+
 /// 是否能确定整段 SQL 都是只读语句。用于「免确认直接执行」的放行判断:
 /// 黑名单(analyze_sql)漏判的写法很多,放行只认白名单——开头是只读语句,
 /// 且全文(去掉字符串与注释后)不含任何写操作关键字;并且三种词法规则下都必须成立。
@@ -456,18 +522,6 @@ pub fn is_read_only(doc: &str) -> bool {
     if has_dialect_sensitive_syntax(doc) {
         return false;
     }
-    static READ_HEAD: LazyLock<Regex> = LazyLock::new(|| {
-        re(r"(?i)^(select|show|explain|desc|describe|values|table|with|pragma)\b")
-    });
-    static WRITE_WORD: LazyLock<Regex> = LazyLock::new(|| {
-        re(concat!(
-            r"(?i)\b(insert|update|delete|merge|replace|upsert|drop|alter|truncate|create|",
-            r"rename|grant|revoke|call|do|exec|execute|copy|load|lock|unlock|vacuum|reindex|",
-            r"cluster|refresh|comment|set|reset|into|outfile|dumpfile|nextval|setval|",
-            r"pg_terminate_backend|pg_cancel_backend|lo_unlink|dblink_exec|sleep|pg_sleep|",
-            r"benchmark|kill|shutdown|flush|purge|handler|attach|detach)\b"
-        ))
-    });
     ALL_RULES.iter().all(|&rules| {
         let stmts: Vec<String> = lex(doc, rules)
             .into_iter()
@@ -484,6 +538,17 @@ pub fn is_read_only(doc: &str) -> bool {
                     && (is_pragma || calls_only_safe_functions(s))
             })
     })
+}
+
+/// 按三种数据库的词法规则各切一遍语句:都切出同样条数时返回条数,否则 None。
+/// 用于「只接受单条语句」的判断:各库对注释、引号、转义的解析不同,
+/// 只要有一种规则下不是一条,就不能当作单条语句执行。
+pub fn statement_count(doc: &str) -> Option<usize> {
+    let mut counts = ALL_RULES
+        .iter()
+        .map(|&rules| lex(doc, rules).into_iter().filter(|l| !l.clean.trim().is_empty()).count());
+    let first = counts.next()?;
+    counts.all(|n| n == first).then_some(first)
 }
 
 /// 是否含有在不同数据库里解析结果可能不同的写法。
@@ -825,8 +890,63 @@ pub fn analyze_redis(cmd: &str) -> Vec<RiskFinding> {
 
 
 #[cfg(test)]
+mod statement_count_tests {
+    use super::statement_count;
+
+    #[test]
+    fn counts_agree_across_dialects_or_none() {
+        assert_eq!(statement_count("UPDATE t SET a = 1 WHERE id = 1;"), Some(1));
+        assert_eq!(statement_count("DELETE FROM t; DELETE FROM u"), Some(2));
+        // 注释里的引号:按 PG / MySQL 规则是三条
+        assert_ne!(statement_count("DELETE FROM t WHERE id=1 /* ' */; DROP TABLE x; /* ' */"), Some(1));
+        // 反斜杠转义:MySQL 下字符串在 \' 之前结束
+        assert_ne!(statement_count(r"UPDATE t SET a='\' WHERE b=';DROP TABLE x;--'"), Some(1));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_read_allows_quoted_identifiers() {
+        assert!(is_single_read(r#"SELECT * FROM "Orders" LIMIT 5"#));
+        assert!(is_single_read("SELECT `name` FROM `order` WHERE id = 1;"));
+        assert!(is_single_read("SELECT 1"));
+        assert!(!is_single_read(r#"SELECT * FROM "a"; DELETE FROM b"#));
+        assert!(!is_single_read(r#"SELECT pg_sleep(10), "x" FROM t"#));
+        assert!(!is_single_read("SELECT * FROM `t` INTO OUTFILE '/tmp/x'"));
+        assert!(!is_single_read(r#"UPDATE "t" SET a = 1"#));
+        assert!(!is_single_read("PRAGMA \"main\".foreign_keys = off"));
+        assert!(!is_single_read("SELECT 1 # ;\nDELETE FROM t"));
+        assert!(!is_single_read(r#"SELECT pg_advisory_lock/**/(1) FROM "t""#));
+        assert!(!is_single_read("SELECT set_config -- x\n('search_path', 'x', false), `a` FROM t"));
+        assert!(!is_single_read("SELECT /*!GET_LOCK*/('x', 0), `a` FROM t"));
+        assert!(!is_single_read(r#"SELECT "pg_read_file"('/etc/passwd')"#));
+        assert!(!is_single_read("SELECT `load_file`('/etc/passwd')"));
+        assert!(!is_single_read(r#"SELECT pg_catalog."pg_read_file"('x')"#));
+        assert!(!is_single_read(r#"SELECT U&"pg\005fsleep"(10)"#));
+    }
+
+    #[test]
+    fn session_state_statements() {
+        for s in ["BEGIN", "begin;", "START TRANSACTION", "COMMIT", "ROLLBACK", "SET ROLE admin", "set search_path = x",
+            "RESET ALL", "LOCK TABLE t", "USE other", "/* x */ BEGIN", "-- c\nSAVEPOINT a", "PRAGMA foreign_keys = off",
+            "DISCARD ALL", "ATTACH 'x.db' AS x", "END", ";BEGIN", " ; SET search_path = x",
+            "SELECT set_config('search_path', 'x', false)", "SELECT pg_advisory_lock/**/(1)", "DO GET_LOCK('x', 0)",
+            "SELECT GET_LOCK('x', 0)", "FLUSH TABLES WITH READ LOCK", "SELECT 1 INTO @v", "CREATE TEMP TABLE x (a int)",
+            "CREATE TEMPORARY TABLE x (a int)", "CALL p()", "SELECT * INTO TEMP t FROM x", "CREATE TABLE pg_temp.x (a int)",
+            "CREATE OR REPLACE TEMP VIEW v AS SELECT 1", "CREATE TABLE temp.x (a)", "UPDATE t SET a = (@v := a + 1)",
+            "CREATE TABLE \"pg_temp\".x (a int)", "CREATE TABLE `temp`.x (a)", "CREATE TABLE [temp].x (a)",
+            "SELECT * INTO LOCAL TEMP t FROM x", r#"SELECT U&"set\005fconfig"('a', 'b', false)"#,
+            r#"CREATE TABLE U&"pg\005ftemp".x (a int)"#, "CREATE TABLE 'temp'.x (a)"] {
+            assert!(changes_session_state(s), "{s}");
+        }
+        for s in ["UPDATE t SET a = 1", "DELETE FROM t", "INSERT INTO t VALUES (1)", "CREATE TABLE t (a int)",
+            "DROP TABLE t", "ALTER TABLE t ADD c int", "WITH x AS (SELECT 1) UPDATE t SET a = 1", "UPDATE settings SET v = 1"] {
+            assert!(!changes_session_state(s), "{s}");
+        }
+    }
 
     fn one(sql: &str) -> RiskFinding {
         let f = analyze_sql(sql);

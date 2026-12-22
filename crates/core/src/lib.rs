@@ -20,6 +20,7 @@ pub mod export;
 pub mod grid;
 pub mod json;
 pub mod mask;
+pub mod mcp;
 pub mod my;
 pub mod pg;
 pub mod rds;

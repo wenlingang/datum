@@ -45,6 +45,7 @@ impl Ctx {
             plaintext_password: None,
             file_path: None,
             ssl_mode: SslMode::Disable,
+            mcp_access: Default::default(),
             ssh: None,
         };
         commands::save_connection(&self.st, c, Some(String::new())).unwrap();

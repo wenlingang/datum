@@ -515,6 +515,30 @@ conn_form:
     en: "Host and port above are the database as seen from the SSH server (often 127.0.0.1 or an internal address). HostName, Port, User, IdentityFile and ProxyJump in ~/.ssh/config are honoured; intermediate jump hosts log in with ssh-agent or a private key, never a password. Secrets are stored like the database password: in the system keychain for staging / prod."
     zh-CN: 上面的主机和端口填跳板机视角下的数据库地址(常见是 127.0.0.1 或内网地址)。会读 ~/.ssh/config 里的 HostName、Port、User、IdentityFile、ProxyJump;中间的跳板用 ssh-agent 或私钥登录,不发送密码。SSH 密码与数据库密码一样,staging / prod 存在系统钥匙串。
     zh-TW: 上面的主機與連接埠填跳板機視角下的資料庫位址(常見是 127.0.0.1 或內網位址)。會讀 ~/.ssh/config 裡的 HostName、Port、User、IdentityFile、ProxyJump;中間的跳板用 ssh-agent 或私鑰登入,不傳送密碼。SSH 密碼與資料庫密碼一樣,staging / prod 存在系統鑰匙圈。
+  mcp_access:
+    en: MCP Access
+    zh-CN: MCP 访问
+    zh-TW: MCP 存取
+  mcp_off:
+    en: "Off"
+    zh-CN: 关闭
+    zh-TW: 關閉
+  mcp_read_only:
+    en: Read-only
+    zh-CN: 只读
+    zh-TW: 唯讀
+  mcp_confirm_write:
+    en: Writable (confirm each)
+    zh-CN: 可写(逐条确认)
+    zh-TW: 可寫(逐條確認)
+  mcp_auto_write:
+    en: Writable (no confirmation)
+    zh-CN: 可写(免确认)
+    zh-TW: 可寫(免確認)
+  mcp_prod_warning:
+    en: "Query results will be sent to the AI client's model provider"
+    zh-CN: 查询结果会发给 AI 客户端所用的模型服务商
+    zh-TW: 查詢結果會傳給 AI 用戶端所用的模型服務商
   ssh_host_required:
     en: Enter the SSH host
     zh-CN: 请填写跳板机地址

@@ -85,6 +85,47 @@ impl SslMode {
     pub const ALL: [SslMode; 4] = [Self::Disable, Self::Prefer, Self::Require, Self::VerifyFull];
 }
 
+/// 外部 AI 客户端(Claude Code、Cursor 等)经 MCP 访问这个连接的档位。旧配置没有这一项时为「关闭」。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum McpAccess {
+    /// 不对 MCP 可见
+    #[default]
+    Off,
+    /// 只能查表结构和执行只读语句
+    ReadOnly,
+    /// 可以写,每条写语句都要在 datum 里确认
+    ConfirmWrite,
+    /// 可以写且不用确认:只有本地库能用,其他环境按「逐条确认」处理
+    AutoWrite,
+}
+
+impl McpAccess {
+    pub const ALL: [McpAccess; 4] = [Self::Off, Self::ReadOnly, Self::ConfirmWrite, Self::AutoWrite];
+
+    /// 结合连接环境的实际档位:免确认写只给本地库,其他环境降为逐条确认。
+    pub fn effective(self, env: Env) -> McpAccess {
+        match (self, env) {
+            (McpAccess::AutoWrite, Env::Local) => McpAccess::AutoWrite,
+            (McpAccess::AutoWrite, _) => McpAccess::ConfirmWrite,
+            (a, _) => a,
+        }
+    }
+
+    pub fn can_write(self) -> bool {
+        matches!(self, McpAccess::ConfirmWrite | McpAccess::AutoWrite)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            McpAccess::Off => "off",
+            McpAccess::ReadOnly => "read-only",
+            McpAccess::ConfirmWrite => "read-write (each write confirmed by the user)",
+            McpAccess::AutoWrite => "read-write",
+        }
+    }
+}
+
 /// SSH 跳板机的认证方式。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -154,6 +195,9 @@ pub struct Connection {
     /// 经 SSH 隧道连接;None 为直连。SQLite 忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshTunnel>,
+    /// MCP 访问档位(默认关闭)
+    #[serde(default)]
+    pub mcp_access: McpAccess,
 }
 
 impl Connection {
@@ -197,6 +241,7 @@ mod tests {
             plaintext_password: None,
             file_path: None,
             ssl_mode: Default::default(),
+            mcp_access: Default::default(),
             ssh: None,
         };
         let json = serde_json::to_string(&c).unwrap();
@@ -214,6 +259,23 @@ mod tests {
         assert!(serde_json::to_string(&c)
             .unwrap()
             .contains(r#""kind":"mysql""#));
+    }
+
+    #[test]
+    fn mcp_access_defaults_off_and_auto_write_is_local_only() {
+        let json = r#"{"id":"c1","name":"n","kind":"pg","env":"prod","host":"h","port":5432,"user":"u","database":"d"}"#;
+        let c: Connection = serde_json::from_str(json).unwrap();
+        assert_eq!(c.mcp_access, McpAccess::Off);
+        let c: Connection = serde_json::from_str(&json.replace("\"database\":\"d\"", "\"database\":\"d\",\"mcpAccess\":\"autoWrite\"")).unwrap();
+        assert_eq!(c.mcp_access, McpAccess::AutoWrite);
+        assert_eq!(McpAccess::AutoWrite.effective(Env::Prod), McpAccess::ConfirmWrite);
+        assert_eq!(McpAccess::AutoWrite.effective(Env::Staging), McpAccess::ConfirmWrite);
+        assert_eq!(McpAccess::AutoWrite.effective(Env::Local), McpAccess::AutoWrite);
+        for env in Env::ALL {
+            assert_eq!(McpAccess::Off.effective(env), McpAccess::Off);
+            assert_eq!(McpAccess::ReadOnly.effective(env), McpAccess::ReadOnly);
+            assert!(!McpAccess::ReadOnly.effective(env).can_write());
+        }
     }
 
     #[test]

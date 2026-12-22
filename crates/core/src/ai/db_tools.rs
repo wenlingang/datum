@@ -101,6 +101,8 @@ pub struct DbTools<'a> {
     pub id: String,
     /// 能否读数据(run_query)。生产库在设置未允许时为 false:只给表结构,数据不发给服务商。
     pub allow_data: bool,
+    /// 查询走辅助会话(PG):不碰用户编辑器的会话与未提交事务。外部 AI 客户端(MCP)用。
+    pub aux_session: bool,
 }
 
 /// 按是否允许读数据给出工具:不允许时不提供 run_query。
@@ -183,7 +185,9 @@ impl DbTools<'_> {
             return fail(t!("ai.tool.missing_arg", arg = "sql").to_string());
         };
         let sql = sql.trim_end_matches(';').trim();
-        if !is_read_only(sql) {
+        // 辅助会话(MCP)另放行带引号标识符的单条 SELECT:写入由数据库只读会话拒绝
+        let read = if self.aux_session { crate::sql::risk::is_single_read(sql) } else { is_read_only(sql) };
+        if !read {
             let msg = t!("ai.tool.not_read_only").to_string();
             return ToolOutput {
                 for_model: "Error: run_query only accepts a single read-only statement. To change data, put the SQL in a ```sql code block in your reply so the user can review and run it.".into(),
@@ -192,7 +196,12 @@ impl DbTools<'_> {
                 detail: json!({ "sql": sql, "error": msg }),
             };
         }
-        match service::query_read_only_timeout(self.state, &self.kind, &self.id, sql, UI_ROWS, QUERY_TIMEOUT_MS).await {
+        let result = if self.aux_session {
+            service::query_meta_read_only_timeout(self.state, &self.kind, &self.id, sql, UI_ROWS, QUERY_TIMEOUT_MS).await
+        } else {
+            service::query_read_only_timeout(self.state, &self.kind, &self.id, sql, UI_ROWS, QUERY_TIMEOUT_MS).await
+        };
+        match result {
             Ok(mut r) => {
                 let capped = r.rows.len() as u32 >= UI_ROWS;
                 // 敏感列在交给模型(以及界面上的工具结果)之前遮罩:在 core 里强制,不依赖界面
@@ -287,7 +296,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("datum-dbtools-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let st = AppState::new(dir.clone());
-        let tools = DbTools { state: &st, kind: DbKind::Sqlite, id: "nope".into(), allow_data: false };
+        let tools = DbTools { state: &st, kind: DbKind::Sqlite, id: "nope".into(), allow_data: false, aux_session: false };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let out = rt.block_on(tools.run(RUN_QUERY, &json!({ "sql": "SELECT 1" })));
         assert!(!out.ok);

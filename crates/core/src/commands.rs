@@ -342,6 +342,7 @@ mod tests {
             plaintext_password: pw.map(|s| s.into()),
             file_path: None,
             ssl_mode: Default::default(),
+            mcp_access: Default::default(),
             ssh: None,
         }
     }

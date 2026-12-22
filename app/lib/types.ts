@@ -10,6 +10,10 @@ export const DB_KINDS: DbKind[] = ["pg", "mysql", "sqlite", "redis"];
 export const ENVS: Env[] = ["local", "staging", "prod"];
 export const SSL_MODES: SslMode[] = ["disable", "prefer", "require", "verifyFull"];
 
+/** 连接对 MCP 客户端(Claude Code、Cursor 等)开放的档位;缺省为 "off"。"autoWrite" 只给 env=local。 */
+export type McpAccess = "off" | "readOnly" | "confirmWrite" | "autoWrite";
+export const MCP_ACCESSES: McpAccess[] = ["off", "readOnly", "confirmWrite", "autoWrite"];
+
 export const KIND_LABEL: Record<DbKind, string> = {
   pg: "PostgreSQL",
   mysql: "MySQL",
@@ -44,6 +48,8 @@ export interface Connection {
   sslMode: SslMode;
   /** 经 SSH 跳板机连接;缺省 / null 为直连 */
   ssh?: SshTunnel | null;
+  /** MCP 访问档位;缺省为 "off" */
+  mcpAccess?: McpAccess;
 }
 
 export type SshAuth = "password" | "key" | "agent";
@@ -293,6 +299,32 @@ export interface AiStatus {
   ready: boolean;
   model?: string | null;
   error?: string | null;
+}
+
+/** 本机 MCP 服务的状态(设置 › MCP)。 */
+export interface McpStatus {
+  enabled: boolean;
+  port: number;
+  token: string;
+  running: boolean;
+  error: string | null;
+}
+
+/** AI 客户端经 MCP 发来、等用户确认的一条写语句。 */
+export interface McpRequest {
+  id: string;
+  /** 客户端名(MCP 握手的 clientInfo,如 Claude Code / Cursor) */
+  client: string;
+  connId?: string;
+  connName: string;
+  env: Env;
+  kind: string;
+  sql: string;
+  risks: { level: "danger" | "warning"; kind: string }[];
+  /** 预计影响行数;估不出为 null */
+  affected: number | null;
+  /** 服务已停(关掉开关 / 重置令牌):这条请求作废,撤下即可 */
+  cancelled?: boolean;
 }
 
 export interface KnowledgeDoc {
@@ -830,7 +862,7 @@ export interface UndoPrep {
 // ---------------------------------------------------------------- 写操作记录
 
 /** 写操作的来源。 */
-export type JournalSource = "editor" | "ai" | "grid" | "undo" | "import" | "alter" | "redis" | "lua" | "testdata";
+export type JournalSource = "editor" | "ai" | "grid" | "undo" | "import" | "alter" | "redis" | "lua" | "testdata" | "mcp";
 
 /** 一条写语句改动前的行。 */
 export interface UndoSnapshot {

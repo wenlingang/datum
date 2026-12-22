@@ -4,17 +4,34 @@
 import { cleanup, Scroll, signal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import { dialogsNative, errorText, probeDatabases, store } from "../lib/native";
-import { type Connection, DB_KINDS, ENVS, KIND_LABEL, SSH_AUTHS, type SshAuth, SSL_MODES } from "../lib/types";
+import { type Connection, DB_KINDS, ENVS, KIND_LABEL, MCP_ACCESSES, type McpAccess, SSH_AUTHS, type SshAuth, SSL_MODES } from "../lib/types";
 import { activate, loadTables, saveConnection } from "../store/conns";
 import { privacy } from "../store/privacy";
 import { toast } from "../store/toast";
 import { Btn, DbIcon, envLabel, envToken, Hint, Icon, IconButton, TextField } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
-import { connectionAndPassword, draftFrom, previewString, sslLabel, validate, withKind, withSslDefault, type ConnDraft } from "./connection";
+import {
+  connectionAndPassword,
+  draftFrom,
+  mcpAccessFor,
+  previewString,
+  sslLabel,
+  validate,
+  withKind,
+  withSslDefault,
+  type ConnDraft,
+} from "./connection";
 import { DialogFrame, Dropdown, Field, MaskedField, Segmented, SuggestField, SwitchField } from "./controls";
 import { ErrorBox } from "../ui/error";
 
 const TEST_TIMEOUT_SECS = 10;
+
+const MCP_LABEL: Record<McpAccess, "conn_form.mcp_off" | "conn_form.mcp_read_only" | "conn_form.mcp_confirm_write" | "conn_form.mcp_auto_write"> = {
+  off: "conn_form.mcp_off",
+  readOnly: "conn_form.mcp_read_only",
+  confirmWrite: "conn_form.mcp_confirm_write",
+  autoWrite: "conn_form.mcp_auto_write",
+};
 
 type TestStatus =
   | { kind: "idle" }
@@ -286,7 +303,7 @@ function ConnectionForm(props: { conn?: Connection; database?: string; id: strin
               testID="conn-env"
               options={ENVS.map((e) => ({ value: e, label: envLabel(e), color: envToken(e) }))}
               value={d().env}
-              onChange={(env) => draft.set(withSslDefault({ ...d(), env }, sslTouched))}
+              onChange={(env) => draft.set(withSslDefault({ ...d(), env, mcpAccess: mcpAccessFor(d().mcpAccess, env) }, sslTouched))}
             />
           </Field>
         </If>
@@ -449,6 +466,32 @@ function ConnectionForm(props: { conn?: Connection; database?: string; id: strin
               </View>
             </If>
           </View>
+        </If>
+
+        {/* MCP 访问:第一期不提供 Redis;「可写(免确认)」只给本地库 */}
+        <If when={d().kind !== "redis"}>
+          <Field label={t("conn_form.mcp_access")} class="">
+            <View class="gap-1.5">
+              <Dropdown
+                testID="conn-mcp"
+                style={{ width: 240 }}
+                items={MCP_ACCESSES.filter((a) => a !== "autoWrite" || d().env === "local").map((a) => ({
+                  value: a,
+                  title: t(MCP_LABEL[a]),
+                }))}
+                value={d().mcpAccess}
+                label={t(MCP_LABEL[d().mcpAccess])}
+                accessibilityLabel={t("conn_form.mcp_access")}
+                onChange={(v) => set({ mcpAccess: mcpAccessFor(v as McpAccess, d().env) })}
+              />
+              <If when={d().env === "prod" && d().mcpAccess !== "off"}>
+                <View testID="conn-mcp-prod-warning" class="flex-row items-center gap-1.5">
+                  <Icon name="triangle-alert" size={12} color="warning" />
+                  <Text class={`${FS.xs} text-muted-foreground`}>{t("conn_form.mcp_prod_warning")}</Text>
+                </View>
+              </If>
+            </View>
+          </Field>
         </If>
 
         <View class="flex-row items-center gap-2.5 rounded-(--radius) border border-border bg-background px-3.5 py-3">
