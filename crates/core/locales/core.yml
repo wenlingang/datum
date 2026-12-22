@@ -1277,10 +1277,6 @@ core:
       en: "Data transfer: %{source} → %{target} (%{count} tables)"
       zh-CN: "数据迁移:%{source} → %{target}(%{count} 张表)"
       zh-TW: "資料遷移:%{source} → %{target}(%{count} 張表)"
-    preview_drops:
-      en: "Drop the tables to recreate (dependents first)"
-      zh-CN: "删除要重建的表(引用方先删)"
-      zh-TW: "刪除要重建的資料表(參照方先刪)"
     preview_table_error:
       en: "%{table}: %{error}"
       zh-CN: "%{table}:%{error}"

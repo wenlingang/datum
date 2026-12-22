@@ -187,9 +187,9 @@ impl Jobs {
 }
 
 /// 把剩下没开始的表标成「跳过」。
-fn skip_rest(job: &Job, from: usize) {
+fn skip_rest(job: &Job) {
     job.update(|p| {
-        for t in p.tables.iter_mut().skip(from) {
+        for t in p.tables.iter_mut() {
             if t.status == Status::Pending {
                 t.status = Status::Skipped;
             }
@@ -199,32 +199,27 @@ fn skip_rest(job: &Job, from: usize) {
 
 pub(crate) async fn run(job: &Job, src: &mut Session, dst: &mut Session, plan: &TransferPlan, opts: &Options) -> AppResult<()> {
     let d = dst.dialect();
-    // 先按依赖倒序删掉要重建的表(引用方先删)
-    for (i, tp) in plan.tables.iter().enumerate().rev() {
-        if let (None, Some(drop)) = (&tp.error, &tp.ddl.drop) {
-            if let Err(e) = dst.exec(drop).await {
-                job.table(i, |t| {
+    // 删除重建的旧表在各自那张表的事务里才删(PG / SQLite 失败或取消会连同删除一起回滚),
+    // 不在开跑前一次删光,否则后面一张表出错 / 取消,已删的表就没了。
+    let order = super::exec_order(&plan.tables);
+    // 出错即停:规划阶段就出错的表先报出来,一张表都不动(倒序执行时它们可能排在最后)
+    if opts.stop_on_error && plan.tables.iter().any(|t| t.error.is_some()) {
+        job.update(|p| {
+            for (t, tp) in p.tables.iter_mut().zip(&plan.tables) {
+                if let Some(e) = &tp.error {
                     t.status = Status::Failed;
-                    t.error = Some(e.display());
-                });
-                if opts.stop_on_error {
-                    skip_rest(job, 0);
-                    return Ok(());
+                    t.error = Some(e.clone());
                 }
             }
-        }
+        });
+        skip_rest(job);
+        return Ok(());
     }
-    for (i, tp) in plan.tables.iter().enumerate() {
+    for &i in &order {
+        let tp = &plan.tables[i];
         if job.cancelled() {
-            skip_rest(job, i);
+            skip_rest(job);
             return Ok(());
-        }
-        if job.progress().tables[i].status == Status::Failed {
-            if opts.stop_on_error {
-                skip_rest(job, i);
-                return Ok(());
-            }
-            continue;
         }
         if let Some(e) = &tp.error {
             job.table(i, |t| {
@@ -232,7 +227,7 @@ pub(crate) async fn run(job: &Job, src: &mut Session, dst: &mut Session, plan: &
                 t.error = Some(e.clone());
             });
             if opts.stop_on_error {
-                skip_rest(job, i + 1);
+                skip_rest(job);
                 return Ok(());
             }
             continue;
@@ -242,7 +237,7 @@ pub(crate) async fn run(job: &Job, src: &mut Session, dst: &mut Session, plan: &
             p.tables[i].status = Status::Running;
         });
         let started = Instant::now();
-        let result = copy_table(job, i, src, dst, tp, opts).await;
+        let result = copy_table(job, i, src, dst, tp, opts, plan.same_db).await;
         let ms = started.elapsed().as_millis() as u64;
         match result {
             Ok(nulled) => {
@@ -257,7 +252,7 @@ pub(crate) async fn run(job: &Job, src: &mut Session, dst: &mut Session, plan: &
                     }
                 }
                 for col in &tp.ddl.serial_cols {
-                    if let Err(e) = reset_serial(dst, &tp.target, col).await {
+                    if let Err(e) = reset_serial(dst, &tp.target, col, tp.action == Action::Append).await {
                         extra.push(t!("core.transfer.serial_failed", column = col, error = e.display()).to_string());
                     }
                 }
@@ -273,7 +268,7 @@ pub(crate) async fn run(job: &Job, src: &mut Session, dst: &mut Session, plan: &
                     t.rows = 0;
                     t.ms = ms;
                 });
-                skip_rest(job, i + 1);
+                skip_rest(job);
                 return Ok(());
             }
             Err(e) => {
@@ -284,7 +279,7 @@ pub(crate) async fn run(job: &Job, src: &mut Session, dst: &mut Session, plan: &
                     t.error = Some(e.display());
                 });
                 if opts.stop_on_error {
-                    skip_rest(job, i + 1);
+                    skip_rest(job);
                     return Ok(());
                 }
             }
@@ -318,8 +313,21 @@ pub(crate) async fn run(job: &Job, src: &mut Session, dst: &mut Session, plan: &
     Ok(())
 }
 
-async fn reset_serial(dst: &mut Session, table: &str, col: &str) -> AppResult<()> {
+async fn reset_serial(dst: &mut Session, table: &str, col: &str, append: bool) -> AppResult<()> {
     match dst.dialect() {
+        Dialect::Pg if append => {
+            let seq = dst
+                .scalar(&format!(
+                    "SELECT pg_get_serial_sequence({}, {})",
+                    quoted(&ident(table, Dialect::Pg), Dialect::Pg),
+                    quoted(col, Dialect::Pg)
+                ))
+                .await?;
+            match seq {
+                Some(seq) => dst.exec(&super::pg_serial_bump(&seq, table, col)).await,
+                None => Ok(()),
+            }
+        }
         Dialect::Pg => dst.exec(&pg_serial_reset(table, col)).await,
         Dialect::Mysql => {
             let next = dst
@@ -336,10 +344,14 @@ async fn reset_serial(dst: &mut Session, table: &str, col: &str) -> AppResult<()
 }
 
 /// 复制一张表:目标事务里建表 + 写数据,出错 / 取消回滚。返回写成 NULL 的值的个数。
-async fn copy_table(job: &Job, i: usize, src: &mut Session, dst: &mut Session, tp: &TablePlan, opts: &Options) -> AppResult<u64> {
+async fn copy_table(job: &Job, i: usize, src: &mut Session, dst: &mut Session, tp: &TablePlan, opts: &Options, same_db: bool) -> AppResult<u64> {
     let d = dst.dialect();
     let created = tp.action != Action::Append;
     if d == Dialect::Mysql {
+        // MySQL 的 DDL 不能回滚:旧表到这张表开始复制时才删
+        if let Some(drop) = &tp.ddl.drop {
+            dst.exec(drop).await?;
+        }
         if let Some(c) = &tp.ddl.create {
             dst.exec(c).await?;
         }
@@ -348,9 +360,17 @@ async fn copy_table(job: &Job, i: usize, src: &mut Session, dst: &mut Session, t
             return Err(e);
         }
     } else {
+        // 同一个 PG 库:删旧表要锁住它引用的表,若那正是本次的源表,事务里持锁会挡住源端读取(两条会话互等),
+        // 这种情况下删表单独提交
+        let mut drop = tp.ddl.drop.as_ref();
+        if same_db && d == Dialect::Pg {
+            if let Some(sql) = drop.take() {
+                dst.exec(sql).await?;
+            }
+        }
         dst.exec("BEGIN").await?;
-        if let Some(c) = &tp.ddl.create {
-            if let Err(e) = dst.exec(c).await {
+        for ddl in drop.into_iter().chain(tp.ddl.create.iter()) {
+            if let Err(e) = dst.exec(ddl).await {
                 let _ = dst.exec("ROLLBACK").await;
                 return Err(e);
             }
@@ -426,10 +446,22 @@ pub(crate) fn insert_statements(
 fn keyset_cols(tp: &TablePlan, sd: Dialect) -> Option<Vec<(String, Option<Conv>)>> {
     let safe = |name: &str| {
         tp.columns.iter().find(|c| c.name == name).is_some_and(|c| {
-            matches!(c.conv, Some(Conv::Text | Conv::Date | Conv::DateTime | Conv::DateTimeTz | Conv::Time))
-                || (c.conv == Some(Conv::Number) && !c.source_type.to_ascii_lowercase().contains("float")
-                    && !c.source_type.to_ascii_lowercase().contains("double")
-                    && !c.source_type.to_ascii_lowercase().contains("real"))
+            let ty = c.source_type.to_ascii_lowercase();
+            match sd {
+                // SQLite 按列亲和性存值:没写类型 / NUMERIC 亲和的列里整数和文本混放,
+                // 整数永远小于文本,`> '1000'` 会把后面的整数行全部漏掉。只认整数亲和与文本亲和。
+                Dialect::Sqlite => match c.conv {
+                    Some(Conv::Number) => ty.contains("int"),
+                    Some(Conv::Text) => ["char", "clob", "text"].iter().any(|k| ty.contains(k)),
+                    _ => false,
+                },
+                // MySQL 的 ENUM / SET 按内部序号排序、按字符串比较,两者不一致会漏行
+                Dialect::Mysql if ty.starts_with("enum") || ty.starts_with("set") => false,
+                _ => {
+                    matches!(c.conv, Some(Conv::Text | Conv::Date | Conv::DateTime | Conv::DateTimeTz | Conv::Time))
+                        || (c.conv == Some(Conv::Number) && !ty.contains("float") && !ty.contains("double") && !ty.contains("real"))
+                }
+            }
         })
     };
     if !tp.pk.is_empty() && tp.pk.iter().all(|p| safe(p)) {

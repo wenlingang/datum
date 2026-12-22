@@ -54,9 +54,10 @@ impl Session {
                 let mut setup = vec!["SET NAMES utf8mb4", "SET time_zone = '+00:00'"];
                 match role {
                     Role::Source => setup.push("SET SESSION TRANSACTION READ ONLY"),
-                    // 字面量按默认的反斜杠转义规则写,关掉 NO_BACKSLASH_ESCAPES
-                    Role::Target => setup.push("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')"),
+                    Role::Target => {}
                 }
+                // 字面量(含源库翻页条件里的键值)按默认的反斜杠转义规则写,两边都关掉 NO_BACKSLASH_ESCAPES
+                setup.push("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
                 for s in setup {
                     conn.query_drop(s).await.map_err(qerr)?;
                 }

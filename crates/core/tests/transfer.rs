@@ -584,3 +584,85 @@ async fn mysql_native_types_to_pg() {
     pg_drop(&c, &pg).await;
     my_drop(&c, &my).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_untyped_pk_copies_every_batch() {
+    // 没写类型的主键里存的是整数:按文本翻页会在第一批之后返回 0 行
+    let c = ctx();
+    c.sqlite("src", "CREATE TABLE t (id PRIMARY KEY, v); INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e');", Env::Local);
+    let dst = c.sqlite("dst", "", Env::Local);
+    let p = transfer(&c.st, opts("src", "dst", &["t"], Mode::Create)).await;
+    assert_all_done(&p);
+    assert_eq!(lite_rows(&dst, "SELECT count(*) FROM t"), vec![vec!["5"]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_recreate_cancel_keeps_old_tables() {
+    // 删除重建中途取消:正在复制的表回滚到旧数据,没轮到的表也不会被提前删掉
+    let c = ctx();
+    c.sqlite(
+        "src",
+        "CREATE TABLE small (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO small VALUES (1, 'new');
+         CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT);
+         WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 200000)
+         INSERT INTO big SELECT n, printf('row %d', n) FROM s;",
+        Env::Local,
+    );
+    let dst = c.sqlite(
+        "dst",
+        "CREATE TABLE small (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO small VALUES (7, 'old');
+         CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO big VALUES (7, 'old');",
+        Env::Local,
+    );
+    let mut o = opts("src", "dst", &["small", "big"], Mode::Recreate);
+    o.batch_size = 50;
+    let job = service::transfer_start(&c.st, o).await.unwrap();
+    for _ in 0..400 {
+        let p = service::transfer_progress(&c.st, &job).unwrap();
+        if p.tables.iter().any(|t| t.source == "big" && t.rows > 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    service::transfer_cancel(&c.st, &job);
+    let p = wait(&c.st, &job).await;
+    assert!(p.cancelled);
+    assert!(p.tables.iter().all(|t| t.status != Status::Done), "{p:?}");
+    assert_eq!(lite_rows(&dst, "SELECT v FROM small"), vec![vec!["old"]]);
+    assert_eq!(lite_rows(&dst, "SELECT v FROM big"), vec![vec!["old"]]);
+}
+
+/// 追加到 PG 的自增列后序列跟着推进;MySQL 主键里的 ENUM 不走按键翻页,一行不漏。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn mysql_append_to_pg_serial_and_enum_pk() {
+    let c = ctx();
+    let tag = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let my = my_db(&c, &format!("xfer_mya_{tag}")).await;
+    let pg = pg_db(&c, &format!("xfer_pga_{tag}")).await;
+    c.q(DbKind::Mysql, &my, "CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, n TEXT)").await;
+    c.q(DbKind::Mysql, &my, "INSERT INTO users (id, n) VALUES (1, 'a'), (2, 'b'), (3, 'c')").await;
+    c.q(DbKind::Mysql, &my, "CREATE TABLE tags (s ENUM('b','a') NOT NULL, id INT NOT NULL, PRIMARY KEY (s, id))").await;
+    c.q(DbKind::Mysql, &my, "INSERT INTO tags VALUES ('b', 1), ('b', 2), ('a', 1), ('a', 2), ('a', 3)").await;
+    c.q(DbKind::Pg, &pg, "CREATE TABLE users (id bigserial PRIMARY KEY, n text)").await;
+    c.q(DbKind::Pg, &pg, "CREATE TABLE logs (id bigserial PRIMARY KEY, n text)").await;
+    c.q(DbKind::Pg, &pg, "SELECT setval('logs_id_seq', 50)").await;
+    c.q(DbKind::Mysql, &my, "CREATE TABLE logs (id INT AUTO_INCREMENT PRIMARY KEY, n TEXT)").await;
+    c.q(DbKind::Mysql, &my, "INSERT INTO logs (id, n) VALUES (1, 'a')").await;
+    // 主键在目标上是文本列:没有序列,不该多出警告
+    c.q(DbKind::Mysql, &my, "CREATE TABLE codes (id INT PRIMARY KEY)").await;
+    c.q(DbKind::Mysql, &my, "INSERT INTO codes VALUES (1)").await;
+    c.q(DbKind::Pg, &pg, "CREATE TABLE codes (id text PRIMARY KEY)").await;
+
+    let p = transfer(&c.st, opts(&my, &pg, &["users", "tags", "logs", "codes"], Mode::CreateOrAppend)).await;
+    assert_all_done(&p);
+    for t in &p.tables {
+        assert!(t.warnings.is_empty(), "{}: {:?}", t.source, t.warnings);
+    }
+    let next = c.q(DbKind::Pg, &pg, "INSERT INTO users (n) VALUES ('new') RETURNING id::text").await;
+    assert_eq!(next[0][0].as_deref(), Some("4"));
+    // 序列已经跑在最大值前面:不往回拨
+    let next = c.q(DbKind::Pg, &pg, "INSERT INTO logs (n) VALUES ('new') RETURNING id::text").await;
+    assert_eq!(next[0][0].as_deref(), Some("51"));
+    assert_eq!(c.q(DbKind::Pg, &pg, "SELECT count(*)::text FROM tags").await[0][0].as_deref(), Some("5"));
+}
