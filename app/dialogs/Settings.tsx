@@ -805,11 +805,11 @@ function McpSection() {
   const status = signal<McpStatus | null>(null);
   const error = signal<string | null>(null);
   const busy = signal(false);
-  try {
-    status.set(mcp.status());
-  } catch (e) {
-    error.set(errorText(e));
-  }
+  // 原生是同步调用;测试替身的回答经异步返回,统一按 Promise 处理
+  void Promise.resolve()
+    .then(() => mcp.status())
+    .then((v) => status.set(v))
+    .catch((e) => error.set(errorText(e)));
 
   async function setEnabled(on: boolean) {
     busy.set(true);

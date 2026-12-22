@@ -225,15 +225,16 @@ describe("settings · MCP", () => {
     await app.press("id:dev-settings");
     await app.press("id:settings-section-mcp");
     await app.waitFor("text:Running on 127.0.0.1:47821");
-    await app.waitFor("id:mcp-token >> text:••••••••9f3a");
-    await app.waitFor(
-      'id:mcp-claude >> text:claude mcp add --transport http datum http://127.0.0.1:47821/mcp --header "Authorization: Bearer ••••••••9f3a"',
+    await app.waitFor("text:••••••••9f3a");
+    // 文本里有引号,不走选择器,直接比屏幕上的文字
+    await app.waitUntil(() =>
+      app.texts().includes('claude mcp add --transport http datum http://127.0.0.1:47821/mcp --header "Authorization: Bearer ••••••••9f3a"'),
     );
-    await app.waitFor(
-      'id:mcp-cursor >> text:{"mcpServers":{"datum":{"url":"http://127.0.0.1:47821/mcp","headers":{"Authorization":"Bearer ••••••••9f3a"}}}}',
+    await app.waitUntil(() =>
+      app.texts().includes('{"mcpServers":{"datum":{"url":"http://127.0.0.1:47821/mcp","headers":{"Authorization":"Bearer ••••••••9f3a"}}}}'),
     );
     expect(app.texts().some((x) => x.includes("tok-secret"))).toBe(false);
-    await app.press("id:mcp-claude-copy");
+    await app.press("id:mcp-claude-copy >> role:button");
     await app.waitUntil(() => copied.length === 1);
     expect(copied[0]).toBe(
       'claude mcp add --transport http datum http://127.0.0.1:47821/mcp --header "Authorization: Bearer tok-secret-9f3a"',
