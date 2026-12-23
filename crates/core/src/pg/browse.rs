@@ -65,7 +65,11 @@ fn truthy(cell: Option<&Option<String>>) -> bool {
 
 /// 表详情:列定义(名/类型/默认值/注释/非空/主键) + 索引(名/列/主键/唯一)。
 pub async fn table_detail(pool: &PgPool, id: &str, table: &str) -> AppResult<TableDetail> {
-    let reg = format!("'public.\"{}\"'::regclass", table.replace('"', "\"\""));
+    // 表名里的单引号也要转义,否则带 ' 的表打不开(也不能让表名拼出别的 SQL)
+    let reg = format!(
+        "{}::regclass",
+        crate::sql::build::literal(&format!("public.\"{}\"", table.replace('"', "\"\"")), crate::sql::Dialect::Pg)
+    );
 
     let cols_sql = format!(
         "SELECT a.attname, format_type(a.atttypid, a.atttypmod), \

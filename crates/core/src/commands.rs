@@ -132,13 +132,27 @@ pub fn save_connection(
     // 前端在 ssh.secret 里带新的 SSH 密钥(None 为保留原值),与数据库密码分开处理
     let ssh_secret = conn.ssh.as_mut().and_then(|s| s.secret.take());
     let existing = all.iter().find(|c| c.id == conn.id).cloned();
+    // 改了环境:密码和 SSH 密钥的存放位置跟着变(明文 ↔ 钥匙串,钥匙串条目名带环境)
+    let moved = existing.as_ref().filter(|e| e.env != conn.env);
+    // 旧钥匙串里没有这个条目时没得搬,也不删;读失败(如拒绝访问)整个保存报错,不丢密码
+    let mut drop_old_password = password.is_some();
     let stored = match password {
         Some(pw) => credentials::save_password(&state.backend, conn, &pw)?,
-        None => carry_over_password(conn, existing.as_ref()),
+        None => match moved {
+            Some(e) => match credentials::stored_password(&state.backend, e)? {
+                Some(pw) => {
+                    drop_old_password = true;
+                    credentials::save_password(&state.backend, conn, &pw)?
+                }
+                None => conn,
+            },
+            None => carry_over_password(conn, existing.as_ref()),
+        },
     };
-    let stored = match ssh_secret {
-        Some(secret) => credentials::save_ssh_secret(&state.backend, stored, &secret)?,
-        None => {
+    let stored = match (ssh_secret, moved) {
+        (Some(secret), _) => credentials::save_ssh_secret(&state.backend, stored, &secret)?,
+        (None, Some(e)) => credentials::move_ssh_secret(&state.backend, stored, e)?,
+        (None, None) => {
             let carried = carry_over_ssh_secret(stored, existing.as_ref());
             // 环境从 local 改成 staging/prod:沿用来的明文密钥转存钥匙串,不留在配置文件里
             match carried.ssh.as_ref().and_then(|s| s.secret.clone()) {
@@ -160,6 +174,13 @@ pub fn save_connection(
         None => all.push(stored.clone()),
     }
     state.repo().save(&all)?;
+    // 旧环境在钥匙串里的条目已经搬走或换了新值,删掉(失败不影响这次保存)
+    if let Some(e) = moved {
+        if drop_old_password {
+            let _ = credentials::delete_password(&state.backend, e);
+        }
+        let _ = credentials::delete_ssh_secret(&state.backend, e);
+    }
     Ok(sanitize(stored))
 }
 

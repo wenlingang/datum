@@ -631,7 +631,7 @@ export function run(m: TabModel, override?: string, skipHistory = false, skipRis
     const strict = conn?.env === "prod";
     const findings =
       m.dbKind === "redis"
-        ? sqlText.analyzeRedis(sql)
+        ? sqlText.analyzeRedis(sql, strict)
         : m.dbKind === "mysql"
           ? sqlText.analyzeMysql(sql, strict)
           : sqlText.analyze(sql, strict);

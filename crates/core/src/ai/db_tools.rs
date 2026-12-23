@@ -10,6 +10,8 @@ use crate::pg::client::QueryResult;
 use crate::service;
 use crate::sql::risk::is_read_only;
 use crate::AppState;
+use regex::Regex;
+use std::sync::LazyLock;
 use rust_i18n::t;
 use serde_json::{json, Value};
 
@@ -225,15 +227,59 @@ impl DbTools<'_> {
             }
             Err(e) => {
                 let msg = e.display();
+                // 开着遮罩时,报错里带出的数据值(类型转换失败的原值、唯一键冲突的 Key (…)=(…))
+                // 不交给模型:摘要也会进对话历史,一并去掉;界面上的详情保留原文
+                let told = if crate::mask::policy(self.state, &self.id).enabled { redact_error(&msg, sql) } else { msg.clone() };
                 ToolOutput {
-                    for_model: format!("Error: {msg}"),
+                    for_model: format!("Error: {told}"),
                     ok: false,
-                    summary: msg.clone(),
+                    summary: told,
                     detail: json!({ "sql": sql, "error": msg }),
                 }
             }
         }
     }
+}
+
+/// 去掉报错里可能是数据值的部分,给模型看:引号里的内容除非在 SQL 里原样出现过(表名、列名、
+/// 语句里的字面量)都换成 `…`;值里可能带引号或换行,所以从这个引号一直换到同种引号最后一次出现处
+/// (没有就到结尾)。`Key (email)=(alice@x.com)` 这类括号里的键值也换掉。最后只留第一行
+/// (DETAIL / HINT 常带整行数据)。
+pub fn redact_error(msg: &str, sql: &str) -> String {
+    /// `word` 在 SQL 里作为完整的词出现(前后不是字母、数字、下划线):短值碰巧是某个词的一部分时不算
+    fn appears_as_word(sql: &str, word: &str) -> bool {
+        let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !word.is_empty()
+            && sql.match_indices(word).any(|(at, _)| {
+                !ident(sql[..at].chars().next_back()) && !ident(sql[at + word.len()..].chars().next())
+            })
+    }
+    static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\)=\(.*").unwrap());
+    let msg = KEY_VALUE.replace_all(msg, ")=(…)");
+    let bytes = msg.as_bytes();
+    let mut out = String::new();
+    let (mut i, mut last) = (0, 0);
+    while i < bytes.len() {
+        let q = bytes[i];
+        if !matches!(q, b'"' | b'\'' | b'`') {
+            i += 1;
+            continue;
+        }
+        let q = q as char;
+        if let Some(close) = msg[i + 1..].find(q).map(|j| i + 1 + j) {
+            let inner = &msg[i + 1..close];
+            if !inner.contains('\n') && appears_as_word(sql, inner) {
+                i = close + 1;
+                continue;
+            }
+        }
+        let end = msg[i + 1..].rfind(q).map_or(msg.len(), |j| i + 1 + j + 1);
+        out.push_str(&msg[last..i]);
+        out.extend([q, '…', q]);
+        (i, last) = (end, end);
+    }
+    out.push_str(&msg[last..]);
+    out.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_end().to_string()
 }
 
 impl ToolRunner for DbTools<'_> {
@@ -253,6 +299,27 @@ impl ToolRunner for DbTools<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_error_hides_values() {
+        let sql = "SELECT CAST(email AS integer) FROM users";
+        assert_eq!(
+            redact_error("invalid input syntax for type integer: \"alice@x.com\"", sql),
+            "invalid input syntax for type integer: \"…\""
+        );
+        let dup = "duplicate key value violates unique constraint \"users_email_key\"\nDETAIL: Key (email)=(alice@x.com) already exists.";
+        assert_eq!(redact_error(dup, "INSERT INTO users_email_key"), "duplicate key value violates unique constraint \"users_email_key\"");
+        assert_eq!(redact_error("Key (email)=(a@b.c) conflicts", "x"), "Key (email)=(…)");
+        // SQL 里出现过的名字保留,模型还能据此改写语句
+        assert_eq!(redact_error("column \"nme\" does not exist", "SELECT nme FROM t"), "column \"nme\" does not exist");
+        assert_eq!(redact_error("Duplicate entry 'bob' for key 'PRIMARY'", "INSERT"), "Duplicate entry '…'");
+        // 值里带换行、带引号:整段换掉,不留尾巴
+        assert_eq!(redact_error("invalid input syntax for type integer: \"张三\n北京路1号\"", "SELECT 1"), "invalid input syntax for type integer: \"…\"");
+        assert_eq!(redact_error("invalid input syntax for type integer: \"12\" Main St\"", "SELECT 1"), "invalid input syntax for type integer: \"…\"");
+        assert_eq!(redact_error("bad value: \"unterminated", "SELECT 1"), "bad value: \"…\"");
+        // 值只是 SQL 里某个词的一部分:照样去掉
+        assert_eq!(redact_error("invalid input syntax for type integer: \"Li\"", "SELECT CAST(name AS integer) FROM Lists"), "invalid input syntax for type integer: \"…\"");
+    }
 
     fn result(rows: usize, width: usize) -> QueryResult {
         QueryResult {

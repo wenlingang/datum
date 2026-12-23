@@ -101,6 +101,26 @@ pub fn delete_ssh_secret<B: SecretBackend>(backend: &B, conn: &Connection) -> Ap
     }
 }
 
+/// 已存的密码:Local 取明文(缺失为空密码);其余取钥匙串,没有这个条目时为 None。
+/// 钥匙串读失败(如用户拒绝访问)报错,不当成没有。
+pub fn stored_password<B: SecretBackend>(backend: &B, conn: &Connection) -> AppResult<Option<String>> {
+    if conn.env.stores_password_in_plaintext() {
+        Ok(Some(conn.plaintext_password.clone().unwrap_or_default()))
+    } else {
+        backend.get(SERVICE, &account_key(conn))
+    }
+}
+
+/// 编辑连接时改了环境、没重新输入 SSH 密码 / 私钥密码短语:把旧环境存的搬到新环境的存放位置
+/// (Local 明文 ↔ 钥匙串;钥匙串的账户名带环境)。旧的为空时不动。
+pub fn move_ssh_secret<B: SecretBackend>(backend: &B, conn: Connection, existing: &Connection) -> AppResult<Connection> {
+    let secret = load_ssh_secret(backend, existing)?;
+    if secret.is_empty() {
+        return Ok(conn);
+    }
+    save_ssh_secret(backend, conn, &secret)
+}
+
 pub struct KeyringBackend;
 impl SecretBackend for KeyringBackend {
     fn set(&self, service: &str, account: &str, secret: &str) -> AppResult<()> {
@@ -175,6 +195,33 @@ mod tests {
             mcp_access: Default::default(),
             ssh: None,
         }
+    }
+
+    #[test]
+    fn env_change_moves_secrets() {
+        let b = FakeBackend::default();
+        // Local → Prod:明文搬进钥匙串,配置里不再留明文
+        let mut local = save_password(&b, with_ssh(conn(Env::Local)), "pw").unwrap();
+        local = save_ssh_secret(&b, local, "s1").unwrap();
+        let mut incoming = with_ssh(conn(Env::Prod));
+        incoming.ssh.as_mut().unwrap().secret = None;
+        let prod = save_password(&b, incoming, &load_password(&b, &local).unwrap()).unwrap();
+        let prod = move_ssh_secret(&b, prod, &local).unwrap();
+        assert_eq!(prod.plaintext_password, None);
+        assert_eq!(prod.ssh.as_ref().unwrap().secret, None);
+        assert_eq!(load_password(&b, &prod).unwrap(), "pw");
+        assert_eq!(load_ssh_secret(&b, &prod).unwrap(), "s1");
+        // Prod → Staging:换到新环境的钥匙串条目,旧条目删掉后新的仍可用
+        let staging = save_password(&b, with_ssh(conn(Env::Staging)), &load_password(&b, &prod).unwrap()).unwrap();
+        let staging = move_ssh_secret(&b, staging, &prod).unwrap();
+        delete_password(&b, &prod).unwrap();
+        delete_ssh_secret(&b, &prod).unwrap();
+        assert_eq!(load_password(&b, &staging).unwrap(), "pw");
+        assert_eq!(load_ssh_secret(&b, &staging).unwrap(), "s1");
+        assert_eq!(b.store.borrow().len(), 2);
+        // Staging → Local:回到明文
+        let back = save_password(&b, with_ssh(conn(Env::Local)), &load_password(&b, &staging).unwrap()).unwrap();
+        assert_eq!(back.plaintext_password.as_deref(), Some("pw"));
     }
 
     #[test]
