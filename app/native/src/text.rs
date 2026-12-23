@@ -98,9 +98,9 @@ impl Sql {
         )
     }
 
-    /// Redis 命令风险检查。
-    pub fn analyze_redis(cmd: String) -> JsonValue {
-        findings_json(risk::analyze_redis(&cmd))
+    /// Redis 命令风险检查。`strict`(prod 连接)时可能写入的命令也列出。
+    pub fn analyze_redis(cmd: String, strict: bool) -> JsonValue {
+        findings_json(risk::analyze_redis(&cmd, strict))
     }
 
     /// Lua 脚本的静态检查:`{ commands, writes, dangerous, unknown, dynamic, mayWrite }`。

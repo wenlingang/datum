@@ -115,10 +115,6 @@ fn ederr(e: impl std::fmt::Display) -> AppError {
 pub fn esc_ident(s: &str) -> String {
     s.replace('`', "``")
 }
-/// 字符串字面量转义(MySQL 默认开启反斜杠转义)。
-pub fn esc_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "''")
-}
 
 /// 把 MySQL 值转成展示字符串;None 表示 SQL NULL。
 fn val_to_string(v: &Value) -> Option<String> {
@@ -621,25 +617,19 @@ impl MyPool {
             .map_err(ederr)?;
         let mut n = 0u64;
         for e in edits {
+            // 值走参数绑定:不受 NO_BACKSLASH_ESCAPES 等 sql_mode 影响,反斜杠原样写入
             let sql = format!(
-                "UPDATE `{}` SET `{}` = '{}' WHERE `{}` = '{}'",
+                "UPDATE `{}` SET `{}` = ? WHERE `{}` = ?",
                 esc_ident(&e.table),
                 esc_ident(&e.column),
-                esc_str(&e.new_value),
                 esc_ident(&e.pk_col),
-                esc_str(&e.pk_value),
             );
-            tx.query_drop(&sql).await.map_err(ederr)?;
+            tx.exec_drop(&sql, (e.new_value.as_str(), e.pk_value.as_str())).await.map_err(ederr)?;
             n += tx.affected_rows();
         }
         for d in deletes {
-            let sql = format!(
-                "DELETE FROM `{}` WHERE `{}` = '{}'",
-                esc_ident(&d.table),
-                esc_ident(&d.pk_col),
-                esc_str(&d.pk_value),
-            );
-            tx.query_drop(&sql).await.map_err(ederr)?;
+            let sql = format!("DELETE FROM `{}` WHERE `{}` = ?", esc_ident(&d.table), esc_ident(&d.pk_col));
+            tx.exec_drop(&sql, (d.pk_value.as_str(),)).await.map_err(ederr)?;
             n += tx.affected_rows();
         }
         tx.commit().await.map_err(ederr)?;

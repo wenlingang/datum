@@ -155,3 +155,29 @@ async fn read_only_in_transaction_undoes_hidden_writes() {
     exec(&st, &id, &format!("DROP FUNCTION {f}")).await;
     exec(&st, &id, &format!("DROP TABLE {t}")).await;
 }
+
+/// 单元格编辑走参数绑定:反斜杠、引号原样写入(服务器用 --sql-mode=NO_BACKSLASH_ESCAPES 起时也一样);
+/// 超过 2^53 的 BIGINT 主键只改中的那一行(字符串参数不按浮点比较)。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn cell_edit_binds_values() {
+    use datum_core::pg::edit::{CellEdit, RowDelete};
+    let st = state();
+    let id = connect(&st).await;
+    let t = format!("myedit_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    exec(&st, &id, &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, v VARCHAR(20))")).await;
+    exec(&st, &id, &format!("INSERT INTO {t} VALUES (9007199254740992, 'x'), (9007199254740993, 'y'), (1, 'z')")).await;
+    let edit = CellEdit {
+        table: t.clone(),
+        pk_col: "id".into(),
+        pk_value: "9007199254740993".into(),
+        column: "v".into(),
+        new_value: r"a\b'c".into(),
+    };
+    let del = RowDelete { table: t.clone(), pk_col: "id".into(), pk_value: "1".into() };
+    let n = service::commit_edits(&st, &MY, &id, vec![edit], vec![del]).await;
+    assert_eq!(n.unwrap(), 2);
+    assert_eq!(scalar(&st, &id, &format!("SELECT v FROM {t} WHERE id = 9007199254740993")).await, r"a\b'c");
+    assert_eq!(scalar(&st, &id, &format!("SELECT v FROM {t} WHERE id = 9007199254740992")).await, "x");
+    assert_eq!(scalar(&st, &id, &format!("SELECT COUNT(*) FROM {t}")).await, "2");
+}

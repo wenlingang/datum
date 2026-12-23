@@ -976,21 +976,76 @@ fn calls_only_safe_functions(s: &str) -> bool {
     })
 }
 
-/// Redis 命令的破坏性检测:FLUSHALL / FLUSHDB 整库清空。
-pub fn analyze_redis(cmd: &str) -> Vec<RiskFinding> {
-    static FLUSH: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(flushall|flushdb)\b"));
-    let s = cmd.trim();
-    match FLUSH.captures(s) {
-        Some(caps) => vec![RiskFinding {
-            sql: s.to_string(),
-            level: RiskLevel::Danger,
-            kind: caps[1].to_ascii_uppercase(),
-            object: None,
-        }],
-        None => vec![],
-    }
-}
+/// Redis 命令的破坏性检测。清库、换库、关停实例、改服务器配置(`CONFIG SET dir` 可写任意文件)、
+/// 清函数库 / 脚本缓存、改复制关系和集群拓扑、踢连接这些一律 Danger;EVAL 的脚本里
+/// `redis.call` / `pcall` 点名了这些命令也算。`strict`(prod 连接)时,其余可能写入的命令
+/// (含 EVAL / EVALSHA / FCALL)也列出,等级 Warning。
+pub fn analyze_redis(cmd: &str, strict: bool) -> Vec<RiskFinding> {
+    const DANGER: &[&str] = &["FLUSHALL", "FLUSHDB", "SWAPDB", "SHUTDOWN", "DEBUG", "REPLICAOF", "SLAVEOF", "FAILOVER"];
+    /// 带这些子命令才危险的
+    const DANGER_SUB: &[(&str, &[&str])] = &[
+        ("CONFIG", &["SET", "REWRITE", "RESETSTAT"]),
+        ("FUNCTION", &["FLUSH", "DELETE", "RESTORE", "LOAD"]),
+        ("SCRIPT", &["FLUSH"]),
+        ("ACL", &["SETUSER", "DELUSER", "LOAD"]),
+        ("MODULE", &["LOAD", "LOADEX", "UNLOAD"]),
+    ];
+    /// 子命令不在这里的都危险(集群拓扑、踢连接、暂停客户端……子命令多,按只读白名单判)
+    const SAFE_SUB: &[(&str, &[&str])] = &[
+        (
+            "CLUSTER",
+            &[
+                "INFO", "NODES", "SLOTS", "SHARDS", "MYID", "MYSHARDID", "KEYSLOT", "COUNTKEYSINSLOT",
+                "GETKEYSINSLOT", "LINKS", "REPLICAS", "SLAVES", "COUNT-FAILURE-REPORTS", "HELP",
+            ],
+        ),
+        (
+            "CLIENT",
+            &[
+                "LIST", "INFO", "GETNAME", "SETNAME", "SETINFO", "ID", "GETREDIR", "TRACKINGINFO", "REPLY", "CACHING",
+                "TRACKING", "NO-EVICT", "NO-TOUCH", "HELP",
+            ],
+        ),
+    ];
+    // 脚本里以字符串字面量出现的危险命令名:普通引号、转义引号(命令行里的 \"…\")、Lua 长括号 [[…]];
+    // 不要求前面是 `call(`,`redis.call "FLUSHALL"` 不带括号也是合法 Lua。键名 app:config 不是整串,不误报
+    static SCRIPT_DANGER: LazyLock<Regex> = LazyLock::new(|| {
+        re(r#"(?i)(?:\\?['"]|\[=*\[)\s*(flushall|flushdb|swapdb|shutdown|debug|replicaof|slaveof|failover|config|function|script|acl|cluster|client|module)\s*(?:\\?['"]|\]=*\])"#)
+    });
+    // 命令名不是字面量(变量、拼接):看不出会执行什么
+    static DYNAMIC_CALL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\bp?call\s*\(\s*[^'"\s\\\[]"#));
 
+    let s = cmd.trim();
+    let mut words = s.split_whitespace();
+    let Some(first) = words.next() else {
+        return vec![];
+    };
+    let name = first.to_ascii_uppercase();
+    let sub = words.next().unwrap_or("").to_ascii_uppercase();
+    let finding = |level, kind: String| vec![RiskFinding { sql: s.to_string(), level, kind, object: None }];
+
+    if DANGER.contains(&name.as_str()) {
+        return finding(RiskLevel::Danger, name);
+    }
+    if DANGER_SUB.iter().any(|(n, subs)| *n == name && subs.contains(&sub.as_str()))
+        || SAFE_SUB.iter().any(|(n, subs)| *n == name && !subs.contains(&sub.as_str()))
+    {
+        return finding(RiskLevel::Danger, format!("{name} {sub}").trim_end().to_string());
+    }
+    if name == "EVAL" {
+        let script = &s[first.len()..];
+        if let Some(m) = SCRIPT_DANGER.captures(script) {
+            return finding(RiskLevel::Danger, format!("EVAL {}", m[1].to_ascii_uppercase()));
+        }
+        if DYNAMIC_CALL.is_match(script) {
+            return finding(RiskLevel::Warning, "EVAL".into());
+        }
+    }
+    if strict && crate::rds::lua::command_may_write(s) {
+        return finding(RiskLevel::Warning, t!("core.risk.prod_statement", kind = name).to_string());
+    }
+    vec![]
+}
 
 #[cfg(test)]
 mod statement_count_tests {
@@ -1257,8 +1312,59 @@ mod tests {
 
     #[test]
     fn redis_flush() {
-        assert_eq!(analyze_redis("flushdb")[0].kind, "FLUSHDB");
-        assert!(analyze_redis("get flushall").is_empty());
+        assert_eq!(analyze_redis("flushdb", false)[0].kind, "FLUSHDB");
+        assert!(analyze_redis("get flushall", false).is_empty());
+        assert!(analyze_redis("get flushall", true).is_empty());
+    }
+
+    #[test]
+    fn redis_admin_and_scripts() {
+        for (cmd, kind) in [
+            ("EVAL \"redis.call('FLUSHALL')\" 0", "EVAL FLUSHALL"),
+            ("eval \"return redis.pcall('shutdown')\" 0", "EVAL SHUTDOWN"),
+            ("eval \"return redis.call \\\"flushdb\\\"\" 0", "EVAL FLUSHDB"),
+            ("EVAL \"redis.call('flushall')\" 0", "EVAL FLUSHALL"),
+            ("EVAL redis.call([[FLUSHALL]]) 0", "EVAL FLUSHALL"),
+            ("EVAL \"redis.call(\\\"SHUTDOWN\\\")\" 0", "EVAL SHUTDOWN"),
+            ("CLUSTER SETSLOT 100 NODE abc", "CLUSTER SETSLOT"),
+            ("cluster meet 10.0.0.1 6379", "CLUSTER MEET"),
+            ("MODULE LOAD /tmp/x.so", "MODULE LOAD"),
+            ("SHUTDOWN NOSAVE", "SHUTDOWN"),
+            ("config set dir /tmp", "CONFIG SET"),
+            ("FUNCTION FLUSH", "FUNCTION FLUSH"),
+            ("swapdb 0 1", "SWAPDB"),
+            ("CLIENT KILL ID 3", "CLIENT KILL"),
+            ("script flush", "SCRIPT FLUSH"),
+        ] {
+            let f = analyze_redis(cmd, false);
+            assert_eq!(f.len(), 1, "{cmd}");
+            assert_eq!(f[0].kind, kind, "{cmd}");
+            assert_eq!(f[0].level, RiskLevel::Danger, "{cmd}");
+        }
+        // 命令名用变量传:看不出会做什么,非 prod 也提示
+        let f = analyze_redis("EVAL \"return redis.call(ARGV[1])\" 0 flushall", false);
+        assert_eq!((f[0].kind.as_str(), f[0].level), ("EVAL", RiskLevel::Warning));
+        // 只读与查看类不拦
+        for cmd in [
+            "CONFIG GET dir",
+            "CLIENT LIST",
+            "CLUSTER NODES",
+            "MODULE LIST",
+            "EVAL \"return redis.call('GET', KEYS[1])\" 1 app:config",
+            "FCALL f 1 user:script",
+            "SET a 1",
+        ] {
+            assert!(analyze_redis(cmd, false).is_empty(), "{cmd}");
+        }
+        // prod:可能写入的都要确认,只读的不拦
+        for cmd in ["SET a 1", "DEL k", "EVALSHA abc 0", "EVAL \"return 1\" 0", "XGROUP DESTROY s g"] {
+            let f = analyze_redis(cmd, true);
+            assert_eq!(f.len(), 1, "{cmd}");
+            assert_eq!(f[0].level, RiskLevel::Warning, "{cmd}");
+        }
+        for cmd in ["GET a", "SCAN 0", "CONFIG GET maxmemory", "INFO", "  "] {
+            assert!(analyze_redis(cmd, true).is_empty(), "{cmd}");
+        }
     }
 
 
