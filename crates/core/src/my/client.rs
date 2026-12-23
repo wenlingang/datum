@@ -21,6 +21,39 @@ struct Session {
     lost: std::sync::atomic::AtomicBool,
 }
 
+/// 持有会话锁的会话:记着取锁时的那条会话本身(而不是连接 id),
+/// 出错后标记「已断开」只作用于它,不会误伤重新连接后换上的新会话。
+struct SessionGuard {
+    session: Arc<Session>,
+    conn: tokio::sync::OwnedMutexGuard<Option<mysql_async::Conn>>,
+}
+
+impl SessionGuard {
+    async fn lock(session: Arc<Session>) -> Self {
+        let conn = session.conn.clone().lock_owned().await;
+        Self { session, conn }
+    }
+
+    /// 丢掉连接并把这条会话记为「已断开」。
+    fn mark_lost(&mut self) {
+        *self.conn = None;
+        self.session.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl std::ops::Deref for SessionGuard {
+    type Target = Option<mysql_async::Conn>;
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for SessionGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
 /// 断开时最多等手上的语句多久。
 const DISCONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -307,21 +340,26 @@ impl MyPool {
         let _ = tokio::time::timeout(DISCONNECT_WAIT, closing).await;
     }
 
+    /// 该连接当前的会话(没有就建一个空的)。
+    fn session_entry(&self, id: &str) -> Arc<Session> {
+        self.sessions.lock().unwrap().entry(id.to_string()).or_default().clone()
+    }
+
     /// 取出该连接的会话(没有或已断开就从连接池取一条),返回时持有会话锁。
-    async fn session(&self, id: &str) -> AppResult<tokio::sync::OwnedMutexGuard<Option<mysql_async::Conn>>> {
+    async fn session(&self, id: &str) -> AppResult<SessionGuard> {
         let pool = self.pool(id).await?;
-        let session = self.sessions.lock().unwrap().entry(id.to_string()).or_default().clone();
+        let session = self.session_entry(id);
         if session.lost.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(AppError::connection_lost("connection closed"));
         }
-        let mut guard = session.conn.clone().lock_owned().await;
+        let mut guard = SessionGuard::lock(session).await;
         // 排队等锁期间前一条语句可能已发现会话断了(在持锁时置上标记):不能拿一条新连接接着执行
-        if session.lost.load(std::sync::atomic::Ordering::Relaxed) {
+        if guard.session.lost.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(AppError::connection_lost("connection closed"));
         }
         if guard.is_none() {
             let conn = pool.get_conn().await.map_err(qerr)?;
-            session.thread.store(conn.id(), std::sync::atomic::Ordering::Relaxed);
+            guard.session.thread.store(conn.id(), std::sync::atomic::Ordering::Relaxed);
             *guard = Some(conn);
         }
         Ok(guard)
@@ -370,15 +408,13 @@ impl MyPool {
     }
 
     /// 会话上的语句出错后:连接已断(服务器重启、网络中断、被 KILL)就丢掉并记下「已断开」,返回 true。
-    async fn drop_if_dead(&self, id: &str, guard: &mut Option<mysql_async::Conn>) -> bool {
+    /// 只标记语句所在的那条会话:语句执行期间若已重新连接,映射里已换成新会话,不能按 id 查到新会话把它标成断开。
+    async fn drop_if_dead(guard: &mut SessionGuard) -> bool {
         let Some(conn) = guard.as_mut() else { return false };
         if conn.ping().await.is_ok() {
             return false;
         }
-        *guard = None;
-        if let Some(s) = self.sessions.lock().unwrap().get(id) {
-            s.lost.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        guard.mark_lost();
         true
     }
 
@@ -413,7 +449,7 @@ impl MyPool {
             Err(mysql_async::Error::Server(e)) if e.code == 1568 => true,
             Err(e) => {
                 let err = qerr(e);
-                if self.drop_if_dead(id, &mut guard).await {
+                if Self::drop_if_dead(&mut guard).await {
                     return Err(lost_from(err));
                 }
                 return Err(err);
@@ -431,7 +467,7 @@ impl MyPool {
             read_only_on(conn, sql, max_rows, timeout_ms, true).await
         };
         match result {
-            Err(e) if self.drop_if_dead(id, &mut guard).await => Err(lost_from(e)),
+            Err(e) if Self::drop_if_dead(&mut guard).await => Err(lost_from(e)),
             r => r,
         }
     }
@@ -496,7 +532,7 @@ impl MyPool {
         let mut guard = self.session(id).await?;
         let result = Self::run_capped(guard.as_mut().expect("会话已建立"), sql, max_rows).await;
         match result {
-            Err(e) if self.drop_if_dead(id, &mut guard).await => Err(lost_from(e)),
+            Err(e) if Self::drop_if_dead(&mut guard).await => Err(lost_from(e)),
             r => r,
         }
     }
@@ -614,6 +650,23 @@ impl MyPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 重新连接后,旧会话上还在执行的语句出错:只标记旧会话,新会话不受影响。
+    #[tokio::test]
+    async fn stale_statement_does_not_mark_new_session_lost() {
+        let pool = MyPool::default();
+        let old = pool.session_entry("t");
+        let mut old_guard = SessionGuard::lock(old.clone()).await;
+        // 模拟 connect():换掉旧会话
+        pool.sessions.lock().unwrap().remove("t");
+        let new = pool.session_entry("t");
+        assert!(!Arc::ptr_eq(&old, &new));
+
+        old_guard.mark_lost();
+        assert!(old.lost.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!new.lost.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!pool.session_entry("t").lost.load(std::sync::atomic::Ordering::Relaxed));
+    }
 
     #[test]
     fn tunneled_opts_dial_local_port_but_verify_db_host() {

@@ -36,7 +36,8 @@ test("连接菜单迁移两张表到另一个库:规划出建表语句,完成后
   await app.press("id:xfer-start");
   await app.waitFor("id:xfer-summary", { timeout: 15_000 });
   await app.waitUntil(() => app.texts().some((s) => s.startsWith("2 done, 0 failed")), { timeout: 15_000 });
-  expect(app.texts()).toContain("Copy finished: 2 tables");
+  // 正看着迁移 tab:结果在汇总行里,不再弹提示
+  expect(app.texts().some((s) => s.includes("Copy finished"))).toBe(false);
   expect(app.shows("id:xfer-status:customers")).toBe(true);
   app.dispose();
 });
@@ -149,12 +150,12 @@ test("窗口在后台时迁移完成:发系统通知,并监听点通知", async 
   await app.waitUntil(() => n.shown.length === 1, { timeout: 15_000 });
   expect(n.shown[0].title).toBe("Copy finished: 1 tables");
   expect(n.shown[0].body).toBe("src → dst");
-  expect(n.shown[0].id.startsWith("xfer:")).toBe(true);
+  expect(n.shown[0].id.startsWith("task:xfer:")).toBe(true);
   expect(n.listens()).toBe(1);
   app.dispose();
 });
 
-test("窗口在前台时迁移完成:只有应用内提示,不发系统通知", async () => {
+test("窗口在前台、正看着迁移 tab 时完成:不弹提示,也不发系统通知(和其他长任务一致)", async () => {
   const n = notifyStub();
   const app = await open("../App.tsx", { ...desktop, modules: n.modules });
   await app.press("id:rail-c-src");
@@ -164,7 +165,8 @@ test("窗口在前台时迁移完成:只有应用内提示,不发系统通知", 
   await app.waitFor("id:xfer-table:notes");
   await prepareNotes(app, "notes_fg");
   await app.press("id:xfer-start");
-  await app.waitUntil(() => app.texts().includes("Copy finished: 1 tables"), { timeout: 15_000 });
+  await app.waitUntil(() => app.texts().some((s) => s.startsWith("1 done, 0 failed")), { timeout: 15_000 });
+  expect(app.texts().some((s) => s.includes("Copy finished"))).toBe(false);
   expect(n.shown.length).toBe(0);
   app.dispose();
 });

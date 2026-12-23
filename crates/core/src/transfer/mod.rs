@@ -115,8 +115,12 @@ pub struct ColumnPlan {
     pub default: Option<String>,
     /// 追加模式下目标表里没有这一列,不复制
     pub skipped: bool,
+    /// 源列的转换方式(也用于源端按主键翻页)
     #[serde(skip)]
     pub conv: Option<Conv>,
+    /// 写入目标时的转换方式:追加到已有表时按目标列的类型定;None 时同 `conv`
+    #[serde(skip)]
+    pub write_conv: Option<Conv>,
     #[serde(skip)]
     pub select: String,
     #[serde(skip)]
@@ -403,6 +407,7 @@ fn plan_columns(src: Dialect, d: Dialect, table: &SrcTable, choice: &TableChoice
                 default,
                 skipped: false,
                 conv: Some(conv_of(&ty)),
+                write_conv: None,
                 select: select_expr(src, d, c, &ty),
                 check,
                 on_update,
@@ -552,8 +557,13 @@ pub(crate) async fn plan_with(
         if action == Action::Append && error.is_none() {
             let have = read::table_columns(dst, &target).await?;
             for c in columns.iter_mut() {
-                match have.iter().find(|h| h.eq_ignore_ascii_case(&c.name)) {
-                    Some(h) => c.target_name = h.clone(),
+                match have.iter().find(|h| h.name.eq_ignore_ascii_case(&c.name)) {
+                    Some(h) => {
+                        c.target_name = h.name.clone();
+                        // 值按目标列的类型写(如 MySQL tinyint(1) 读成布尔,追加进 PG integer 要写 1 / 0)
+                        let dst_conv = conv_of(&mapping::logical(d, h));
+                        c.write_conv = c.conv.map(|src| value::append_conv(src, dst_conv, d));
+                    }
                     None => {
                         c.skipped = true;
                         skipped_columns.push(c.name.clone());
@@ -830,6 +840,7 @@ mod tests {
             default: None,
             skipped: false,
             conv: None,
+            write_conv: None,
             select: String::new(),
             check: None,
             on_update: None,

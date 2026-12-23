@@ -419,7 +419,7 @@ pub(crate) fn insert_statements(
     for row in rows {
         let mut vals = Vec::with_capacity(cols.len());
         for (c, v) in cols.iter().zip(row.iter()) {
-            let l = literal(v.as_deref(), c.conv.unwrap_or(Conv::Text), sd, d);
+            let l = literal(v.as_deref(), c.write_conv.or(c.conv).unwrap_or(Conv::Text), sd, d);
             if l.nulled {
                 nulled += 1;
             }
@@ -611,6 +611,7 @@ mod tests {
             default: None,
             skipped: false,
             conv: Some(conv),
+            write_conv: None,
             select: name.into(),
             check: None,
             on_update: None,

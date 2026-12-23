@@ -13,6 +13,7 @@ import {
   deleteConnection,
   forgetDatabase,
   loadTables,
+  reportError,
   siblings,
   switchDatabase,
 } from "../store/conns";
@@ -219,6 +220,7 @@ export async function dropDbByName(database: string) {
     for (const s of stale) await db.disconnect(s.kind, s.id).catch(() => {});
     await db.query(active.kind, active.id, statement, null);
   } catch (e) {
+    reportError(active.id, e);
     toast.error(errorText(e));
     return;
   }
@@ -250,6 +252,7 @@ export async function showTableDetail(connId: string, table: string) {
     const detail = await db.tableDetail(conn.kind, connId, table);
     tableDetailView.set({ table, kind: conn.kind, detail });
   } catch (e) {
+    reportError(connId, e);
     toast.error(errorText(e));
   }
 }
@@ -273,6 +276,7 @@ export async function showDdl(connId: string, table: string) {
     const ddl = await db.createTableDdl(conn.kind, connId, table);
     ddlView.set({ table, ddl });
   } catch (e) {
+    reportError(connId, e);
     toast.error(errorText(e));
   }
 }

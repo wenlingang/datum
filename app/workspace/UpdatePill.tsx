@@ -6,7 +6,7 @@ import { openUrl, signal, Text, View } from "nsh";
 import { Button, Popover, TextView } from "nsh/base";
 import { t } from "nsh/i18n";
 import { ConfirmFrame } from "../dialogs/controls";
-import { checkUpdatesManually, installConfirm, installUpdate, pendingWork, promptVersion, requestInstall, skipVersion, updatePanel, updates } from "../store/update";
+import { installConfirm, installUpdate, pendingWork, promptVersion, requestInstall, retryUpdate, skipVersion, updatePanel, updates } from "../store/update";
 import { Btn } from "../ui/kit";
 import { FS } from "../ui/text";
 
@@ -27,7 +27,9 @@ export function UpdatePill() {
   };
   const label = (version: string) => {
     const x = s();
-    if (x.kind === "downloading") return t("workspace.update_downloading", { version, pct: x.pct ?? 0 });
+    if (x.kind === "downloading")
+      return x.pct == null ? t("workspace.update_downloading_unknown", { version }) : t("workspace.update_downloading", { version, pct: x.pct });
+    if (x.kind === "checking") return t("workspace.update_checking");
     if (x.kind === "installing") return t("workspace.update_installing");
     if (x.kind === "failed") return t("workspace.update_failed_pill");
     return t("workspace.update_pill", { version });
@@ -37,7 +39,7 @@ export function UpdatePill() {
   // 失败:按下 = 重新检查;可更新:开关面板;下载 / 安装中:不打开
   const onOpenChange = (open: boolean) => {
     if (failed()) {
-      if (open) void checkUpdatesManually();
+      if (open) void retryUpdate();
       return;
     }
     updatePanel.set(open && available() !== null);

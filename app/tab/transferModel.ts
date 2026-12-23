@@ -1,7 +1,7 @@
-import { batch, signal, type Signal } from "nsh";
+import { batch, effect, signal, type Signal } from "nsh";
 import { t } from "nsh/i18n";
 import { db, errorText } from "../lib/native";
-import { askNotifyPermission, notifyWhenAway, onNotificationPress } from "../lib/notify";
+import { askNotifyPermission } from "../lib/notify";
 import {
   supportsSql,
   type TransferMode,
@@ -11,7 +11,7 @@ import {
   type TransferTablePlan,
 } from "../lib/types";
 import { activate, conns, loadTables } from "../store/conns";
-import { toast } from "../store/toast";
+import { notifyTaskDone } from "../store/taskDone";
 import { focusTab, workspace } from "../store/workspace";
 
 const POLL_MS = 150;
@@ -279,6 +279,7 @@ export async function start(m: TransferModel, confirmed: boolean) {
     m.job.set(job);
     if (m.timer) clearInterval(m.timer);
     m.timer = setInterval(() => poll(m), POLL_MS);
+    watchClosed(m);
   } catch (e) {
     batch(() => {
       m.running.set(false);
@@ -307,49 +308,69 @@ export function cancel(m: TransferModel) {
   if (job) db.transferCancel(job);
 }
 
+/** 正在跑的迁移:它的 tab 被关掉(关闭、关其他、关左右、删连接)时取消任务,不在后台继续写目标库。 */
+const runningJobs = new Set<TransferModel>();
+let closeWatch = false;
+
+const tabOpen = (m: TransferModel) => workspace.tabs().some((x) => x.state === m);
+
+function watchClosed(m: TransferModel) {
+  // 开始请求在途时 tab 已被关掉:直接取消
+  if (!tabOpen(m)) return cancel(m);
+  runningJobs.add(m);
+  if (closeWatch) return;
+  closeWatch = true;
+  effect(() => {
+    const open = new Set(workspace.tabs().map((x) => x.state));
+    for (const r of runningJobs) {
+      if (!r.running()) runningJobs.delete(r);
+      else if (!open.has(r)) {
+        runningJobs.delete(r);
+        cancel(r);
+      }
+    }
+  });
+}
+
 /** 各状态的表数。 */
 export function counts(p: TransferProgress) {
   const n = (s: string) => p.tables.filter((x) => x.status === s).length;
   return { done: n("done"), failed: n("failed"), cancelled: n("cancelled"), skipped: n("skipped") };
 }
 
-/** 结果的一句话说明(应用内提示与系统通知共用)。 */
-function resultText(p: TransferProgress): { kind: "success" | "info" | "error"; text: string } {
+/** 结果的一句话说明(应用内提示与系统通知共用)。用户取消的不提示,这里不处理。 */
+function resultText(p: TransferProgress): { level: "success" | "error"; text: string } {
   const c = counts(p);
-  if (p.error) return { kind: "error", text: t("xfer.toast_error", { error: p.error }) };
-  if (p.cancelled) return { kind: "info", text: t("xfer.toast_cancelled", { done: c.done }) };
-  if (c.failed > 0 || p.fkErrors.length > 0) return { kind: "error", text: t("xfer.toast_partial", { done: c.done, failed: c.failed + p.fkErrors.length }) };
-  return { kind: "success", text: t("xfer.toast_done", { done: c.done }) };
+  if (p.error) return { level: "error", text: t("xfer.toast_error", { error: p.error }) };
+  if (c.failed > 0 || p.fkErrors.length > 0) return { level: "error", text: t("xfer.toast_partial", { done: c.done, failed: c.failed + p.fkErrors.length }) };
+  return { level: "success", text: t("xfer.toast_done", { done: c.done }) };
 }
 
-/** 发出系统通知的任务 → 模型(点通知时切回它的 tab)。 */
-const notified = new Map<string, TransferModel>();
-
-function focusModel(id: string) {
-  const m = notified.get(id);
-  const tab = m && workspace.tabs().find((x) => x.state === m);
-  if (!tab) return;
-  activate(tab.connId);
-  focusTab(tab);
-}
-
-/** 完成:目标库表清单刷新,给出结果提示;窗口不在前台时再发系统通知。 */
+/** 完成:目标库表清单刷新;和其他长任务同一规则(用户取消的不提示;窗口在前台、且不在这个 tab 上时给应用内提示,
+ *  窗口不在前台时发系统通知,点通知切回这个 tab)。 */
 function finished(m: TransferModel, p: TransferProgress) {
   const target = m.targetConn();
   if (target) void loadTables(target);
   // 目标库变了(表已建好):按现状重新规划,再点开始时看到的动作才对;汇总保留
   m.stale.set(true);
   void replan(m);
+  if (p.cancelled) return;
   const r = resultText(p);
-  toast[r.kind](r.text);
-  const job = m.job();
-  if (!job) return;
-  const id = `xfer:${job}`;
-  notified.set(id, m);
-  onNotificationPress("xfer:", focusModel);
   const src = conns.get(m.sourceConn);
   const dst = target ? conns.get(target) : undefined;
-  void notifyWhenAway(id, r.text, t("xfer.notify_body", { source: src?.name ?? "", target: dst?.name ?? "" }));
+  const tab = workspace.tabs().find((x) => x.state === m);
+  notifyTaskDone({
+    kind: "xfer",
+    title: r.text,
+    body: t("xfer.notify_body", { source: src?.name ?? "", target: dst?.name ?? "" }),
+    level: r.level,
+    toastInApp: workspace.activeTab()?.state !== m,
+    onPress: () => {
+      if (!tab) return;
+      activate(tab.connId);
+      focusTab(tab);
+    },
+  });
 }
 
 /** 标签标题:带上预选的表名。 */
