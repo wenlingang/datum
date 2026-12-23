@@ -495,10 +495,27 @@ async fn authenticate_jump(handle: &mut Session, ep: &Endpoint, passphrase: Opti
     Err(ssh_err("core.err.ssh_jump_auth_failed").with_detail(format!("{user}@{}:{}", ep.host, ep.port)))
 }
 
+/// 密钥交换顺序沿用 russh 0.65 的默认值:0.66 起 diffie-hellman-group15..18-sha512 不再默认参与协商,
+/// 只开这几种的跳板机升级后会握手失败,所以显式列出。
+const KEX_ORDER: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::CURVE25519,
+    russh::kex::CURVE25519_PRE_RFC_8731,
+    russh::kex::DH_GEX_SHA256,
+    russh::kex::DH_G18_SHA512,
+    russh::kex::DH_G17_SHA512,
+    russh::kex::DH_G16_SHA512,
+    russh::kex::DH_G15_SHA512,
+    russh::kex::DH_G14_SHA256,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+];
+
 fn session_config(ep: &Endpoint, app_known_hosts: &Path) -> Arc<client::Config> {
     // client::Config 自 russh 0.66 起是 non_exhaustive,只能从 default 起改字段
     let mut cfg = client::Config::default();
     cfg.preferred = russh::Preferred {
+        kex: KEX_ORDER.into(),
         key: preferred_key_algorithms(&ep.host, ep.port, app_known_hosts).into(),
         ..russh::Preferred::DEFAULT
     };
@@ -852,6 +869,14 @@ mod tests {
         assert_eq!(order[0], keys::Algorithm::Rsa { hash: Some(HashAlg::Sha512) });
         assert_eq!(order.len(), russh::Preferred::DEFAULT.key.len());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn kex_order_keeps_large_dh_groups() {
+        for name in [russh::kex::DH_G16_SHA512, russh::kex::DH_G18_SHA512, russh::kex::CURVE25519] {
+            assert!(KEX_ORDER.contains(&name), "{name:?}");
+        }
+        assert_eq!(KEX_ORDER[0], russh::kex::MLKEM768X25519_SHA256);
     }
 
     #[test]
