@@ -1007,9 +1007,13 @@ pub fn analyze_redis(cmd: &str, strict: bool) -> Vec<RiskFinding> {
             ],
         ),
     ];
+    // 脚本里以字符串字面量出现的危险命令名:普通引号、转义引号(命令行里的 \"…\")、Lua 长括号 [[…]];
+    // 不要求前面是 `call(`,`redis.call "FLUSHALL"` 不带括号也是合法 Lua。键名 app:config 不是整串,不误报
     static SCRIPT_DANGER: LazyLock<Regex> = LazyLock::new(|| {
-        re(r#"(?i)\bp?call\s*\(\s*['"](flushall|flushdb|swapdb|shutdown|debug|replicaof|slaveof|failover|config|function|script|acl|cluster|client)\b"#)
+        re(r#"(?i)(?:\\?['"]|\[=*\[)\s*(flushall|flushdb|swapdb|shutdown|debug|replicaof|slaveof|failover|config|function|script|acl|cluster|client|module)\s*(?:\\?['"]|\]=*\])"#)
     });
+    // 命令名不是字面量(变量、拼接):看不出会执行什么
+    static DYNAMIC_CALL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\bp?call\s*\(\s*[^'"\s\\\[]"#));
 
     let s = cmd.trim();
     let mut words = s.split_whitespace();
@@ -1029,8 +1033,12 @@ pub fn analyze_redis(cmd: &str, strict: bool) -> Vec<RiskFinding> {
         return finding(RiskLevel::Danger, format!("{name} {sub}").trim_end().to_string());
     }
     if name == "EVAL" {
-        if let Some(m) = SCRIPT_DANGER.captures(&s[first.len()..]) {
+        let script = &s[first.len()..];
+        if let Some(m) = SCRIPT_DANGER.captures(script) {
             return finding(RiskLevel::Danger, format!("EVAL {}", m[1].to_ascii_uppercase()));
+        }
+        if DYNAMIC_CALL.is_match(script) {
+            return finding(RiskLevel::Warning, "EVAL".into());
         }
     }
     if strict && crate::rds::lua::command_may_write(s) {
@@ -1314,6 +1322,10 @@ mod tests {
         for (cmd, kind) in [
             ("EVAL \"redis.call('FLUSHALL')\" 0", "EVAL FLUSHALL"),
             ("eval \"return redis.pcall('shutdown')\" 0", "EVAL SHUTDOWN"),
+            ("eval \"return redis.call \\\"flushdb\\\"\" 0", "EVAL FLUSHDB"),
+            ("EVAL \"redis.call('flushall')\" 0", "EVAL FLUSHALL"),
+            ("EVAL redis.call([[FLUSHALL]]) 0", "EVAL FLUSHALL"),
+            ("EVAL \"redis.call(\\\"SHUTDOWN\\\")\" 0", "EVAL SHUTDOWN"),
             ("CLUSTER SETSLOT 100 NODE abc", "CLUSTER SETSLOT"),
             ("cluster meet 10.0.0.1 6379", "CLUSTER MEET"),
             ("MODULE LOAD /tmp/x.so", "MODULE LOAD"),
@@ -1329,6 +1341,9 @@ mod tests {
             assert_eq!(f[0].kind, kind, "{cmd}");
             assert_eq!(f[0].level, RiskLevel::Danger, "{cmd}");
         }
+        // 命令名用变量传:看不出会做什么,非 prod 也提示
+        let f = analyze_redis("EVAL \"return redis.call(ARGV[1])\" 0 flushall", false);
+        assert_eq!((f[0].kind.as_str(), f[0].level), ("EVAL", RiskLevel::Warning));
         // 只读与查看类不拦
         for cmd in [
             "CONFIG GET dir",
