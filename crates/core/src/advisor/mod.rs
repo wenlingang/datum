@@ -271,7 +271,11 @@ async fn load_metas(state: &AppState, kind: &DbKind, id: &str, shape: &Shape) ->
         }
         // PG 写了 schema 就按它取;其余方言只取当前库(SQLite 的 main),别的库的表不给候选
         let detail = match (kind, t.schema.as_deref()) {
-            (DbKind::Pg, Some(s)) => crate::pg::browse::table_detail_in(&state.pg_pool, id, Some(s), &t.name).await,
+            // 不带引号的 schema 在 PG 里会折成小写;分析器保留原样大小写,所以原样取不到时再按小写取
+            (DbKind::Pg, Some(s)) => match crate::pg::browse::table_detail_in(&state.pg_pool, id, Some(s), &t.name).await {
+                Err(_) if s != s.to_lowercase() => crate::pg::browse::table_detail_in(&state.pg_pool, id, Some(&s.to_lowercase()), &t.name).await,
+                r => r,
+            },
             (_, Some(s)) if !(*kind == DbKind::Sqlite && s.eq_ignore_ascii_case("main")) => continue,
             _ => service::table_detail(state, kind, id, &t.name).await,
         };

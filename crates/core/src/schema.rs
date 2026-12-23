@@ -22,7 +22,7 @@ pub fn columns_sql(d: Dialect) -> &'static str {
             "SELECT col.table_name, col.column_name, col.data_type FROM information_schema.columns col \
              JOIN pg_namespace n ON n.nspname = col.table_schema \
              JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = col.table_name \
-             WHERE pg_table_is_visible(c.oid) AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+             WHERE pg_table_is_visible(c.oid) AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
              ORDER BY col.table_name, col.ordinal_position"
         }
         Dialect::Mysql => {
@@ -91,7 +91,7 @@ pub fn foreign_keys_sql(d: Dialect) -> &'static str {
              CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, fattnum, ord) \
              JOIN pg_attribute att  ON att.attrelid  = con.conrelid  AND att.attnum  = k.attnum \
              JOIN pg_attribute fatt ON fatt.attrelid = con.confrelid AND fatt.attnum = k.fattnum \
-             WHERE con.contype = 'f' AND pg_table_is_visible(rel.oid) AND ns.nspname NOT LIKE 'pg\\_%' AND ns.nspname <> 'information_schema' \
+             WHERE con.contype = 'f' AND pg_table_is_visible(rel.oid) AND left(ns.nspname, 3) <> 'pg_' AND ns.nspname <> 'information_schema' \
              ORDER BY rel.relname, con.conname, k.ord"
         }
         Dialect::Mysql => {
@@ -117,7 +117,7 @@ pub fn primary_keys_sql(d: Dialect) -> &'static str {
              JOIN pg_namespace n ON n.nspname = tc.table_schema \
              JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = tc.table_name \
              WHERE tc.constraint_type = 'PRIMARY KEY' AND pg_table_is_visible(c.oid) \
-             AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+             AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
              ORDER BY tc.table_name, kcu.ordinal_position"
         }
         Dialect::Mysql => {

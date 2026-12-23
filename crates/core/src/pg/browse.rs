@@ -66,7 +66,7 @@ pub async fn list_tables(pool: &PgPool, id: &str) -> AppResult<Vec<String>> {
             id,
             "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid) \
-             AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' ORDER BY c.relname",
+             AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' ORDER BY c.relname",
             None,
         )
         .await?;
