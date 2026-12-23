@@ -107,7 +107,7 @@ export function maskTable(
   if (!connId || rows.length === 0) return rows;
   try {
     const table = sql ? mask.sourceTable(sql) : null;
-    const plan = mask.plan(connId, table, columns, rows.slice(0, 100));
+    const plan = mask.plan(connId, table, columns, rows.slice(0, 100), sql ?? null);
     return plan.some((k) => k !== null) ? mask.maskRows(plan, rows) : rows;
   } catch {
     return rows.map((r) => r.map((v) => (v === null ? null : "••••••")));

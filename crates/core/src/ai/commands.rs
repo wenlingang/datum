@@ -244,7 +244,8 @@ pub fn render_history(state: &AppState, conn_id: Option<&str>, wire: Vec<WireMes
                     WirePart::Table { .. } if !allow => {}
                     WirePart::Table { columns, mut rows, more, sql } => {
                         let table = sql.as_deref().and_then(crate::mask::source_table);
-                        policy.mask_result(table.as_deref(), &columns, &mut rows);
+                        let plan = policy.plan_sql(sql.as_deref(), table.as_deref(), &columns, &rows);
+                        crate::mask::apply_plan(&plan, &mut rows);
                         let mut lines = vec![columns.join("\t")];
                         lines.extend(rows.iter().map(|r| {
                             r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("\t")

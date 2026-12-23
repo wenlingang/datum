@@ -390,9 +390,10 @@ export const mcp = {
 // ==== 敏感数据遮罩 ====
 
 export const mask = {
-  /** 一份结果每列的遮罩方式(null 不遮罩);`table` 为来源表(手动覆盖按 `表.列` 匹配)。 */
-  plan: (connId: string, table: string | null, columns: string[], rows: (string | null)[][]) =>
-    Mask.plan(connId, table, columns, rows) as (MaskKind | null)[],
+  /** 一份结果每列的遮罩方式(null 不遮罩);`table` 为来源表(手动覆盖按 `表.列` 匹配);
+   *  `sql` 为产生结果的查询,给了就按来源列再认一遍(别名、函数里引用的敏感列)。 */
+  plan: (connId: string, table: string | null, columns: string[], rows: (string | null)[][], sql: string | null = null) =>
+    Mask.plan(connId, table, columns, rows, sql) as (MaskKind | null)[],
   /** 遮罩一个值(NULL 仍是 NULL)。 */
   apply: (kind: MaskKind, value: string | null) => Mask.apply(kind, value) as string | null,
   /** 按 plan 遮罩整份行(复制、导出)。 */

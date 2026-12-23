@@ -26,6 +26,18 @@ export function sourceTable(m: TabModel): string | null {
   }
 }
 
+/**
+ * 产生这份结果的 SQL:第一次见到这份结果时记下当时的 lastRun。新查询执行期间 lastRun 已换成新 SQL,
+ * 网格里还是旧结果,不能拿新 SQL 去认旧结果的来源列。
+ */
+const resultSql = new WeakMap<QueryResult, string | null>();
+
+function sqlOf(m: TabModel, result: QueryResult): string | null {
+  if (m.table) return null;
+  if (!resultSql.has(result)) resultSql.set(result, m.lastRun()?.sql ?? null);
+  return resultSql.get(result) ?? null;
+}
+
 /** 当前结果各列的遮罩方式(null 不遮罩);设置变化后重算。 */
 export function maskPlan(m: TabModel): (MaskKind | null)[] {
   const result = m.result();
@@ -36,7 +48,8 @@ export function maskPlan(m: TabModel): (MaskKind | null)[] {
   if (hit && hit.rev === rev && hit.table === table) return hit.plan;
   let plan: (MaskKind | null)[];
   try {
-    plan = mask.plan(m.connId, table, result.columns, result.rows.slice(0, SAMPLE_ROWS));
+    // 查询 tab 带上 SQL:别名、函数里引用的敏感列也按来源列遮罩
+    plan = mask.plan(m.connId, table, result.columns, result.rows.slice(0, SAMPLE_ROWS), sqlOf(m, result));
   } catch {
     // 原生侧出错时宁可多遮:不放行原值
     plan = result.columns.map(() => "secret");
