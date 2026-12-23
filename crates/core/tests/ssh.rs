@@ -372,17 +372,16 @@ async fn tunnel_reconnects_after_ssh_session_drops() {
     service::disconnect(&st, &DbKind::Mysql, &id).await;
 }
 
-/// DATUM_SSH_KEY_RSA:跳板机认可的 RSA 私钥(无密码短语)。RSA 暂不支持,要给出明确提示。
+/// DATUM_SSH_KEY_RSA:跳板机认可的 RSA 私钥(无密码短语,PEM 或 OpenSSH 新格式),要能连通。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
-async fn rsa_key_is_reported_as_unsupported() {
+async fn rsa_key_connects() {
     let (Some(j), Some(key), Some(db)) = (jump(), env("DATUM_SSH_KEY_RSA"), port("DATUM_SSH_MYSQL")) else {
         return;
     };
     let st = state();
     let c = conn(DbKind::Mysql, db, tunnel(&j, SshAuth::Key, &key));
-    let e = tc(&c, "", &ctx(&st, "")).await.unwrap_err();
-    assert!(e.display().contains("RSA SSH keys are not supported"), "{}", e.display());
+    tc(&c, "", &ctx(&st, "")).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

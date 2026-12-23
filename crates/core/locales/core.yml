@@ -225,10 +225,6 @@ core:
       en: "Could not read the SSH private key (wrong passphrase or unsupported format)"
       zh-CN: 无法读取 SSH 私钥(密码短语错误或格式不支持)
       zh-TW: 無法讀取 SSH 私鑰(密碼短語錯誤或格式不支援)
-    ssh_rsa_unsupported:
-      en: "RSA SSH keys are not supported yet: use an ed25519 or ecdsa key (ssh-keygen -t ed25519)"
-      zh-CN: 暂不支持 RSA 类型的 SSH 私钥,请改用 ed25519 或 ecdsa 私钥(ssh-keygen -t ed25519)
-      zh-TW: 暫不支援 RSA 類型的 SSH 私鑰,請改用 ed25519 或 ecdsa 私鑰(ssh-keygen -t ed25519)
     ssh_agent_unavailable:
       en: Could not reach the SSH agent
       zh-CN: 无法连接 ssh-agent

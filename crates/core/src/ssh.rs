@@ -259,7 +259,8 @@ impl client::Handler for HostKeyCheck {
 }
 
 /// 握手时优先协商 known_hosts 里已记录的主机密钥类型(OpenSSH 同样如此),
-/// 免得服务器先出示另一种类型、被当成指纹不符拒绝。RSA 暂不支持(见 ssh_rsa_unsupported),不前置。
+/// 免得服务器先出示另一种类型、被当成指纹不符拒绝。known_hosts 里 RSA 只记作 ssh-rsa,
+/// 同一把主机密钥前置时按默认列表里的 rsa-sha2-512 / rsa-sha2-256 / ssh-rsa 顺序协商,不把 SHA-1 签名排到最前。
 fn preferred_key_algorithms(host: &str, port: u16, app_known_hosts: &Path) -> Vec<keys::Algorithm> {
     let defaults: Vec<keys::Algorithm> = russh::Preferred::DEFAULT.key.to_vec();
     let recorded: Vec<keys::Algorithm> = known_hosts::records(host, port, &known_hosts_files(app_known_hosts))
@@ -267,7 +268,13 @@ fn preferred_key_algorithms(host: &str, port: u16, app_known_hosts: &Path) -> Ve
         .into_iter()
         .filter(|r| !r.revoked)
         .filter_map(|r| keys::Algorithm::new(&r.key_type).ok())
-        .filter(|a| !a.clone().is_rsa())
+        .flat_map(|a| {
+            if matches!(a, keys::Algorithm::Rsa { .. }) {
+                defaults.iter().filter(|d| matches!(d, keys::Algorithm::Rsa { .. })).cloned().collect()
+            } else {
+                vec![a]
+            }
+        })
         .collect();
     let mut order: Vec<keys::Algorithm> = Vec::new();
     for a in recorded.into_iter().chain(defaults) {
@@ -397,12 +404,7 @@ where
         .await
         .map_err(|e| ssh_err("core.err.ssh_agent_unavailable").with_detail(e.to_string()))?;
     let hash = rsa_hash(handle).await;
-    // RSA 暂不支持(见 core.err.ssh_rsa_unsupported):只用其余的钥匙
-    let usable: Vec<_> = identities.iter().filter(|id| !id.public_key().algorithm().is_rsa()).collect();
-    if usable.is_empty() && !identities.is_empty() {
-        return Err(ssh_err("core.err.ssh_rsa_unsupported"));
-    }
-    for id in usable {
+    for id in &identities {
         let key = id.public_key().into_owned();
         match handle.authenticate_publickey_with(user, key, hash, &mut agent).await {
             Ok(r) if r.success() => return Ok(true),
@@ -442,9 +444,6 @@ async fn authenticate(handle: &mut Session, cfg: &SshTunnel, ep: &Endpoint, secr
         SshAuth::Password => handle.authenticate_password(user, secret).await.map_err(failed)?.success(),
         SshAuth::Key => {
             let key = load_key_file(&key_path(cfg, ep)?, secret)?;
-            if key.algorithm().is_rsa() {
-                return Err(ssh_err("core.err.ssh_rsa_unsupported"));
-            }
             let hash = rsa_hash(handle).await;
             handle
                 .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
@@ -470,9 +469,6 @@ async fn authenticate_jump(handle: &mut Session, ep: &Endpoint, passphrase: Opti
         for path in files {
             for pass in [None, passphrase.filter(|p| !p.is_empty())] {
                 let Ok(key) = keys::load_secret_key(path, pass) else { continue };
-                if key.algorithm().is_rsa() {
-                    break;
-                }
                 if handle
                     .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
                     .await
@@ -500,16 +496,16 @@ async fn authenticate_jump(handle: &mut Session, ep: &Endpoint, passphrase: Opti
 }
 
 fn session_config(ep: &Endpoint, app_known_hosts: &Path) -> Arc<client::Config> {
-    Arc::new(client::Config {
-        preferred: russh::Preferred {
-            key: preferred_key_algorithms(&ep.host, ep.port, app_known_hosts).into(),
-            ..russh::Preferred::DEFAULT
-        },
-        keepalive_interval: Some(KEEPALIVE),
-        keepalive_max: 3,
-        nodelay: true,
-        ..Default::default()
-    })
+    // client::Config 自 russh 0.66 起是 non_exhaustive,只能从 default 起改字段
+    let mut cfg = client::Config::default();
+    cfg.preferred = russh::Preferred {
+        key: preferred_key_algorithms(&ep.host, ep.port, app_known_hosts).into(),
+        ..russh::Preferred::DEFAULT
+    };
+    cfg.keepalive_interval = Some(KEEPALIVE);
+    cfg.keepalive_max = 3;
+    cfg.nodelay = true;
+    Arc::new(cfg)
 }
 
 /// 一条 SSH 会话链:依次经过的跳板会话 + 最后到跳板机的会话。前面的会话要一直活着,
@@ -847,9 +843,14 @@ mod tests {
         let order = preferred_key_algorithms(host, 2222, &file);
         assert_eq!(order[0], ecdsa);
         assert_eq!(order.len(), russh::Preferred::DEFAULT.key.len());
-        // 只记录了 RSA:不前置(暂不支持),保持默认
+        // 只记录了 RSA:RSA 的几种签名按默认顺序前置(rsa-sha2-512 排第一,不是 ssh-rsa)
         std::fs::write(&file, format!("[{host}]:2222 ssh-rsa AAAA\n")).unwrap();
-        assert_eq!(preferred_key_algorithms(host, 2222, &file), russh::Preferred::DEFAULT.key.to_vec());
+        let order = preferred_key_algorithms(host, 2222, &file);
+        let rsa: Vec<_> = russh::Preferred::DEFAULT.key.iter().filter(|a| matches!(a, keys::Algorithm::Rsa { .. })).cloned().collect();
+        assert!(!rsa.is_empty());
+        assert_eq!(order[..rsa.len()], rsa[..]);
+        assert_eq!(order[0], keys::Algorithm::Rsa { hash: Some(HashAlg::Sha512) });
+        assert_eq!(order.len(), russh::Preferred::DEFAULT.key.len());
         let _ = std::fs::remove_dir_all(dir);
     }
 
