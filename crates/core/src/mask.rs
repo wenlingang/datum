@@ -837,7 +837,7 @@ fn parse_item(toks: &[Tok]) -> Item {
         // 隐式别名:最后一个词前面是值(列、字面量、右括号),不是运算符 / 点 / 左括号
         let implicit = (matches!(toks[n - 1], Tok::Quoted(_))
             || matches!(&toks[n - 1], Tok::Word(w) if !is_keyword(w)))
-            && matches!(toks[n - 2], Tok::Word(_) | Tok::Quoted(_) | Tok::Lit | Tok::RParen);
+            && matches!(toks[n - 2], Tok::Word(_) | Tok::Quoted(_) | Tok::Lit | Tok::RParen | Tok::RBracket);
         if last.is_some() && (explicit || implicit) {
             alias = last;
             body = &toks[..if explicit { n - 2 } else { n - 1 }];
@@ -883,6 +883,8 @@ fn select_list(toks: &[Tok], start: usize) -> Vec<Item> {
         match t {
             Tok::LParen | Tok::LBracket => depth += 1,
             Tok::RParen if depth == 0 => break,
+            // 多出来的 `]` 不改层数
+            Tok::RBracket if depth == 0 => {}
             Tok::RParen | Tok::RBracket => depth -= 1,
             Tok::Semi if depth == 0 => break,
             Tok::Comma if depth == 0 => {
@@ -1370,6 +1372,9 @@ mod tests {
         // PG 数组下标
         assert_eq!(sql_plan("SELECT (ARRAY[password, email])[1] AS v FROM users", &["v"]), vec![Some(Secret)]);
         assert_eq!(sql_plan("SELECT ARRAY[password, created_at::text] AS v FROM users", &["v"]), vec![Some(Secret)]);
+        assert_eq!(sql_plan("SELECT v FROM (SELECT ARRAY[password, email] v FROM users) t", &["v"]), vec![Some(Secret)]);
+        assert_eq!(sql_plan("SELECT v FROM (SELECT (ARRAY[password])[1] v FROM users) t", &["v"]), vec![Some(Secret)]);
+        assert_eq!(sql_plan("SELECT 1 ] AS x, password AS p FROM users", &["x", "p"])[1], Some(Secret));
         // IS DISTINCT FROM 不结束选择列表
         assert_eq!(sql_plan("SELECT a IS DISTINCT FROM b AS x, password AS p FROM users", &["x", "p"])[1], Some(Secret));
     }
