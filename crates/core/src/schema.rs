@@ -17,10 +17,13 @@ pub type ColumnsByTable = BTreeMap<String, Vec<ColumnBrief>>;
 
 pub fn columns_sql(d: Dialect) -> &'static str {
     match d {
-        // pg 限定 public schema,与 list_tables 的范围一致
+        // pg 取 search_path 上可见的表(默认 public),与 list_tables 的范围一致
         Dialect::Pg => {
-            "SELECT table_name, column_name, data_type FROM information_schema.columns \
-             WHERE table_schema = 'public' ORDER BY table_name, ordinal_position"
+            "SELECT col.table_name, col.column_name, col.data_type FROM information_schema.columns col \
+             JOIN pg_namespace n ON n.nspname = col.table_schema \
+             JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = col.table_name \
+             WHERE pg_table_is_visible(c.oid) AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+             ORDER BY col.table_name, col.ordinal_position"
         }
         Dialect::Mysql => {
             "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS \
@@ -88,7 +91,7 @@ pub fn foreign_keys_sql(d: Dialect) -> &'static str {
              CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, fattnum, ord) \
              JOIN pg_attribute att  ON att.attrelid  = con.conrelid  AND att.attnum  = k.attnum \
              JOIN pg_attribute fatt ON fatt.attrelid = con.confrelid AND fatt.attnum = k.fattnum \
-             WHERE con.contype = 'f' AND ns.nspname = 'public' \
+             WHERE con.contype = 'f' AND pg_table_is_visible(rel.oid) AND ns.nspname NOT LIKE 'pg\\_%' AND ns.nspname <> 'information_schema' \
              ORDER BY rel.relname, con.conname, k.ord"
         }
         Dialect::Mysql => {
@@ -111,7 +114,10 @@ pub fn primary_keys_sql(d: Dialect) -> &'static str {
             "SELECT tc.table_name, kcu.column_name \
              FROM information_schema.table_constraints tc \
              JOIN information_schema.key_column_usage kcu USING (constraint_name, table_schema) \
-             WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = 'public' \
+             JOIN pg_namespace n ON n.nspname = tc.table_schema \
+             JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = tc.table_name \
+             WHERE tc.constraint_type = 'PRIMARY KEY' AND pg_table_is_visible(c.oid) \
+             AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
              ORDER BY tc.table_name, kcu.ordinal_position"
         }
         Dialect::Mysql => {

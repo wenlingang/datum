@@ -781,7 +781,7 @@ pub(crate) fn fk_sql(d: Dialect) -> &'static str {
                 CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, fattnum, ord) \
                 JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k.attnum \
                 JOIN pg_attribute fatt ON fatt.attrelid = con.confrelid AND fatt.attnum = k.fattnum \
-                WHERE con.contype = 'f' AND ns.nspname = 'public' \
+                WHERE con.contype = 'f' AND pg_table_is_visible(rel.oid) AND ns.nspname NOT LIKE 'pg\\_%' AND ns.nspname <> 'information_schema' \
                 ORDER BY rel.relname, con.conname, k.ord",
         Dialect::Mysql => "SELECT k.CONSTRAINT_NAME, k.TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, \
                 k.REFERENCED_COLUMN_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
@@ -810,18 +810,18 @@ async fn extras(state: &AppState, kind: &DbKind, id: &str, d: Dialect) -> AppRes
     match d {
         Dialect::Pg => {
             for r in rows(state, kind, id, "SELECT c.relname, pg_get_viewdef(c.oid, true) FROM pg_class c \
-                JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'v' AND n.nspname = 'public' ORDER BY 1").await? {
+                JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'v' AND pg_table_is_visible(c.oid) AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' ORDER BY 1").await? {
                 x.views.insert(cell(&r, 0), cell(&r, 1));
             }
             for r in rows(state, kind, id, "SELECT t.tgname, c.relname, pg_get_triggerdef(t.oid, true) FROM pg_trigger t \
                 JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
-                WHERE NOT t.tgisinternal AND n.nspname = 'public' ORDER BY 1").await? {
+                WHERE NOT t.tgisinternal AND pg_table_is_visible(c.oid) AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' ORDER BY 1").await? {
                 x.triggers.insert(cell(&r, 0), Trigger { table: cell(&r, 1), sql: cell(&r, 2) });
             }
             x.fks = fks_from_rows(d, &rows(state, kind, id, fk_sql(d)).await?);
             for r in rows(state, kind, id, "SELECT c.relname, obj_description(c.oid, 'pg_class') FROM pg_class c \
                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                WHERE c.relkind IN ('r', 'p') AND n.nspname = 'public' AND obj_description(c.oid, 'pg_class') IS NOT NULL").await? {
+                WHERE c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid) AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' AND obj_description(c.oid, 'pg_class') IS NOT NULL").await? {
                 x.table_comments.insert(cell(&r, 0), cell(&r, 1));
             }
         }

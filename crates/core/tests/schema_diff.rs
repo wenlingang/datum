@@ -158,3 +158,42 @@ async fn mysql_roundtrip() {
     let dst = connect(&st, DbKind::Mysql, port, "root", "sd_dst", None).await;
     roundtrip(&st, DbKind::Mysql, &src, &dst).await;
 }
+
+/// 连接角色的 search_path 上有非 public 的 schema(默认 "$user", public,同名 schema 存在时排在前面):
+/// 列表、表详情、补全、结构对比都按 search_path 可见性取表,和不带 schema 的 SQL 指向同一张表。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn pg_roundtrip_in_user_schema() {
+    let Some(port) = std::env::var("DATUM_DIAG_PG").ok().and_then(|p| p.parse().ok()) else { return };
+    let st = state();
+    let boot = connect(&st, DbKind::Pg, port, "postgres", "postgres", None).await;
+    for db in ["sd_us_src", "sd_us_dst"] {
+        exec(&st, DbKind::Pg, &boot, &format!("DROP DATABASE IF EXISTS {db}")).await;
+    }
+    exec(&st, DbKind::Pg, &boot, "DROP ROLE IF EXISTS sd_app").await;
+    exec(&st, DbKind::Pg, &boot, "CREATE ROLE sd_app LOGIN").await;
+    for db in ["sd_us_src", "sd_us_dst"] {
+        exec(&st, DbKind::Pg, &boot, &format!("CREATE DATABASE {db} OWNER sd_app")).await;
+        let admin = connect(&st, DbKind::Pg, port, "postgres", db, None).await;
+        exec(&st, DbKind::Pg, &admin, "CREATE SCHEMA sd_app AUTHORIZATION sd_app").await;
+        // public 里的同名表被 sd_app 遮住,不该被表详情读到;只在 public 的表仍然可见
+        exec(&st, DbKind::Pg, &admin, "CREATE TABLE public.orders (wrong_col INT)").await;
+        exec(&st, DbKind::Pg, &admin, "CREATE TABLE public.only_public (id INT)").await;
+        exec(&st, DbKind::Pg, &admin, "GRANT ALL ON public.only_public TO sd_app").await;
+    }
+    let src = connect(&st, DbKind::Pg, port, "sd_app", "sd_us_src", None).await;
+    let dst = connect(&st, DbKind::Pg, port, "sd_app", "sd_us_dst", None).await;
+    roundtrip(&st, DbKind::Pg, &src, &dst).await;
+
+    let tables = datum_core::pg::commands::pg_list_objects(&st, src.clone()).await.unwrap();
+    assert!(tables.contains(&"orders".to_string()), "{tables:?}");
+    assert!(tables.contains(&"only_public".to_string()), "{tables:?}");
+    assert_eq!(tables.iter().filter(|t| *t == "orders").count(), 1, "{tables:?}");
+    let d = service::table_detail(&st, &DbKind::Pg, &src, "orders").await.unwrap();
+    let cols: Vec<&str> = d.columns.iter().map(|c| c.name.as_str()).collect();
+    assert!(cols.contains(&"status") && !cols.contains(&"wrong_col"), "{cols:?}");
+    let comp = service::completion_schema(&st, &DbKind::Pg, &src).await.unwrap();
+    assert!(comp.columns.contains_key("refunds") && comp.columns.contains_key("only_public"));
+    assert!(!comp.columns["orders"].iter().any(|c| c.name == "wrong_col"), "{:?}", comp.columns["orders"]);
+    assert!(comp.foreign_keys.iter().any(|f| f.table == "refunds"), "{:?}", comp.foreign_keys);
+}
