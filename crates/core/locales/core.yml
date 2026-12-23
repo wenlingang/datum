@@ -848,6 +848,10 @@ core:
       en: "%{kind} procedural call"
       zh-CN: "%{kind} 过程调用"
       zh-TW: "%{kind} 程序呼叫"
+    prod_statement:
+      en: "%{kind} on production"
+      zh-CN: "生产库 %{kind}"
+      zh-TW: "正式環境 %{kind}"
   update:
     in_progress:
       en: An update is already in progress
