@@ -18,8 +18,8 @@ app="$out/Datum.app"
 archive="$out/Datum-$version-macos-$arch.tar.gz"
 dmg="$out/Datum-$version-macos-$arch.dmg"
 
-[[ -d $app ]] || { echo "❌ 找不到 $app,先运行 nsh package --target macos" >&2; exit 1; }
-[[ -f $archive ]] || { echo "❌ 找不到 $archive(nsh.json 需配置 \"updater\")" >&2; exit 1; }
+[[ -d $app ]] || { echo "❌ 找不到 $app,先运行 nsh package --target macos --sign -" >&2; exit 1; }
+[[ -f $archive ]] || { echo "❌ 找不到 $archive(nsh package 要带 --sign,nsh.json 需配置 \"updater\")" >&2; exit 1; }
 
 # 发版证书不可替换:钥匙串里的 "Datum Release" 必须与已提交的指纹一致
 pin=$(tr -d '[:space:]' < "$root/script/release-cert.sha1")

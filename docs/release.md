@@ -113,12 +113,12 @@ nsh 只为当前所在的平台打包,在 `app/` 下执行:
 
 ```bash
 cd app
-nsh package --target macos       # 或 windows / linux;输出在 app/.nsh/out/
+nsh package --target macos --sign -   # 或 --target windows / linux(不带 --sign);输出在 app/.nsh/out/
 ../script/sign-macos.sh .nsh/out aarch64   # 可选,macOS:用 "Datum Release" 重签并做 dmg
 # 和已安装的 Datum 并存试用:--name datum-test --id com.dbstudio.app.test -o .nsh/out-test
 ```
 
-`nsh package` 给 macOS 应用做的是 ad hoc 签名,本机试用没问题。
+`--sign -` 给 macOS 应用做 ad hoc 签名,本机试用没问题;不带 `--sign` 时 nsh(0.10 起)不签名,也不写更新包。
 
 ### 应用内更新
 
