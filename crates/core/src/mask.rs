@@ -585,6 +585,9 @@ enum Tok {
     Lit,
     LParen,
     RParen,
+    /// PG 数组的 `[` `]`(只为不在数组里切开选择项)
+    LBracket,
+    RBracket,
     Comma,
     Dot,
     Star,
@@ -704,6 +707,10 @@ fn tokenize(sql: &str, lex: Lex) -> Vec<Tok> {
             }
             '(' => {
                 out.push(Tok::LParen);
+                i += 1;
+            }
+            '[' | ']' => {
+                out.push(if ch == '[' { Tok::LBracket } else { Tok::RBracket });
                 i += 1;
             }
             ')' => {
@@ -874,9 +881,9 @@ fn select_list(toks: &[Tok], start: usize) -> Vec<Item> {
     while i < toks.len() {
         let t = &toks[i];
         match t {
-            Tok::LParen => depth += 1,
+            Tok::LParen | Tok::LBracket => depth += 1,
             Tok::RParen if depth == 0 => break,
-            Tok::RParen => depth -= 1,
+            Tok::RParen | Tok::RBracket => depth -= 1,
             Tok::Semi if depth == 0 => break,
             Tok::Comma if depth == 0 => {
                 items.push(parse_item(&cur));
@@ -1017,8 +1024,13 @@ fn column_refs_with(sql: &str, columns: &[String], lex: Lex) -> Vec<Vec<String>>
             continue;
         }
         let target = if toks.get(q + 1).is_some_and(|x| x.is("as")) {
-            // CTE:`AS [NOT] [MATERIALIZED] (`
-            toks[q + 2..].iter().position(|x| *x == Tok::LParen).map(|k| q + 2 + k)
+            // CTE:`WITH [RECURSIVE] name (...) AS [NOT] [MATERIALIZED] (`,或逗号后的下一个 CTE
+            let head_ok = p >= 2 && (toks[p - 2].is("with") || toks[p - 2].is("recursive") || toks[p - 2] == Tok::Comma);
+            let mut k = q + 2;
+            while toks.get(k).is_some_and(|x| x.is("not") || x.is("materialized")) {
+                k += 1;
+            }
+            (head_ok && toks.get(k) == Some(&Tok::LParen)).then_some(k)
         } else {
             let mut b = p - 1;
             if b > 0 && toks[b - 1].is("as") {
@@ -1357,6 +1369,7 @@ mod tests {
         );
         // PG 数组下标
         assert_eq!(sql_plan("SELECT (ARRAY[password, email])[1] AS v FROM users", &["v"]), vec![Some(Secret)]);
+        assert_eq!(sql_plan("SELECT ARRAY[password, created_at::text] AS v FROM users", &["v"]), vec![Some(Secret)]);
         // IS DISTINCT FROM 不结束选择列表
         assert_eq!(sql_plan("SELECT a IS DISTINCT FROM b AS x, password AS p FROM users", &["x", "p"])[1], Some(Secret));
     }
@@ -1367,6 +1380,9 @@ mod tests {
         assert_eq!(sql_plan("SELECT 'password' AS label, count(*) AS n FROM users", &["label", "n"]), vec![None, None]);
         assert_eq!(sql_plan("SELECT id /* email */ FROM users -- password", &["id"]), vec![None]);
         assert_eq!(sql_plan("SELECT length(title) AS len FROM posts", &["len"]), vec![None]);
+        // 聚合 + AS 后面跟 * 子查询,不当成 CTE 列名清单
+        assert_eq!(sql_plan("SELECT max(id) AS m FROM (SELECT * FROM t) x", &["m"]), vec![None]);
+        assert_eq!(sql_plan("SELECT id, count(id) AS c FROM (SELECT * FROM t) x GROUP BY id", &["id", "c"]), vec![None, None]);
         // 表名叫 password 不连累列
         assert_eq!(sql_plan("SELECT count(*) FROM password", &["count"]), vec![None]);
         // 遮罩关着时什么都不做
