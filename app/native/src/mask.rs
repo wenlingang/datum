@@ -30,10 +30,17 @@ pub struct Mask;
 impl Mask {
     /// 一份结果每列的遮罩方式(与 `columns` 对应):`"secret" | "email" | "phone" | "idNumber" | "card" |
     /// "address" | "name"` 或 null(不遮罩)。`table` 为来源表(手动覆盖按 `表.列` 匹配),查询结果给 null
-    /// 或单表查询猜出的表名;`rows` 用来按取值抽样识别。遮罩关着时全为 null。
-    pub fn plan(conn_id: String, table: Option<String>, columns: Vec<String>, rows: JsonValue) -> Result<JsonValue, String> {
+    /// 或单表查询猜出的表名;`rows` 用来按取值抽样识别;`sql` 为产生结果的查询(给了就按来源列再认一遍:
+    /// 别名、函数、子查询里引用的敏感列)。遮罩关着时全为 null。
+    pub fn plan(
+        conn_id: String,
+        table: Option<String>,
+        columns: Vec<String>,
+        rows: JsonValue,
+        sql: Option<String>,
+    ) -> Result<JsonValue, String> {
         let rows: Rows = from(rows, "rows")?;
-        json(mask::policy(&state(), &conn_id).plan(table.as_deref(), &columns, &rows))
+        json(mask::policy(&state(), &conn_id).plan_sql(sql.as_deref(), table.as_deref(), &columns, &rows))
     }
 
     /// 遮罩一个值(NULL 仍是 NULL)。

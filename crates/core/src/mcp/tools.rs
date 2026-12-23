@@ -357,8 +357,7 @@ impl Tools<'_> {
             Ok(mut r) => {
                 // RETURNING 等带回的行同样按连接的遮罩设置处理
                 let policy = crate::mask::policy(self.state, &conn.id);
-                let table = crate::mask::source_table(&stmt);
-                let masked = policy.mask_result(table.as_deref(), &r.columns, &mut r.rows);
+                let masked = policy.mask_sql_result(&stmt, &r.columns, &mut r.rows);
                 let mut text = db_tools::result_for_model(&r, r.rows.len() as u32 >= WRITE_ROWS);
                 if masked {
                     text.push_str("\n(Some columns are masked by the user's privacy settings.)");

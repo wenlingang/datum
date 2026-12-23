@@ -535,6 +535,502 @@ impl Policy {
         let plan = self.plan(table, columns, rows);
         apply_plan(&plan, rows)
     }
+
+    /// 同 [`Self::plan`],另按产生结果的 SQL 追到来源列:`SELECT password AS p`、`upper(real_name)`、
+    /// `string_agg(email, ',')`、子查询里起的别名,结果列名看不出敏感,但引用了敏感列,照样遮罩。
+    /// 结果列名本身设了「永不遮罩」的不动。
+    pub fn plan_sql(&self, sql: Option<&str>, table: Option<&str>, columns: &[String], rows: &[Vec<Cell>]) -> Vec<Option<MaskKind>> {
+        let mut plan = self.plan(table, columns, rows);
+        let Some(sql) = sql.filter(|_| self.enabled) else {
+            return plan;
+        };
+        let refs = column_refs(sql, columns);
+        for (i, k) in plan.iter_mut().enumerate() {
+            if k.is_some() || self.override_of(table, &columns[i]) == Some(Override::Plain) {
+                continue;
+            }
+            *k = refs[i].iter().find_map(|c| self.column_kind(table, c, std::iter::empty()));
+        }
+        plan
+    }
+
+    /// 按 SQL 就地遮罩查询结果(来源表由 [`source_table`] 猜);返回是否遮罩了任何列。
+    pub fn mask_sql_result(&self, sql: &str, columns: &[String], rows: &mut [Vec<Cell>]) -> bool {
+        let table = source_table(sql);
+        let plan = self.plan_sql(Some(sql), table.as_deref(), columns, rows);
+        apply_plan(&plan, rows)
+    }
+}
+
+// ---------------------------------------------------------------- 来源列
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    /// 普通标识符或关键字(保留原大小写,驼峰列名靠大小写断词)
+    Word(String),
+    /// 引号包起来的标识符(原样)
+    Quoted(String),
+    /// 字符串、数字字面量
+    Lit,
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Star,
+    Semi,
+    /// 运算符等
+    Other,
+}
+
+impl Tok {
+    /// 是这个关键字(不分大小写)。
+    fn is(&self, kw: &str) -> bool {
+        matches!(self, Tok::Word(w) if w.eq_ignore_ascii_case(kw))
+    }
+}
+
+/// 切词的读法:方言不确定,几种读法各切一遍,引用到的列取并集——宁可多遮。
+#[derive(Clone, Copy)]
+struct Lex {
+    /// 字符串里的 `\` 转义(MySQL 默认)
+    backslash: bool,
+    /// `#` 起头是注释(MySQL)
+    hash_comment: bool,
+    /// `$tag$ ... $tag$` 是字符串(PG)
+    dollar: bool,
+}
+
+const LEXES: [Lex; 3] = [
+    Lex { backslash: true, hash_comment: true, dollar: false },
+    Lex { backslash: false, hash_comment: false, dollar: true },
+    Lex { backslash: false, hash_comment: false, dollar: false },
+];
+
+/// 粗切 SQL:跳过注释和字符串字面量,认出标识符与括号逗号。只用来找列引用,不求完整。
+fn tokenize(sql: &str, lex: Lex) -> Vec<Tok> {
+    let c: Vec<char> = sql.chars().collect();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        match ch {
+            _ if ch.is_whitespace() => i += 1,
+            '-' if next == Some('-') => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '#' if lex.hash_comment => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if next == Some('*') => {
+                i += 2;
+                while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i += 2;
+            }
+            '$' if lex.dollar => {
+                // $tag$ ... $tag$;不是这种写法($1 参数等)就当运算符
+                let mut j = i + 1;
+                while j < c.len() && (c[j].is_alphanumeric() || c[j] == '_') {
+                    j += 1;
+                }
+                if j < c.len() && c[j] == '$' && !c.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+                    let tag: Vec<char> = c[i..=j].to_vec();
+                    let mut k = j + 1;
+                    while k < c.len() && c[k..].iter().take(tag.len()).ne(tag.iter()) {
+                        k += 1;
+                    }
+                    i = (k + tag.len()).min(c.len());
+                    out.push(Tok::Lit);
+                } else {
+                    out.push(Tok::Other);
+                    i += 1;
+                }
+            }
+            '\'' => {
+                i += 1;
+                while i < c.len() {
+                    if lex.backslash && c[i] == '\\' {
+                        i += 2;
+                    } else if c[i] == '\'' {
+                        if c.get(i + 1) == Some(&'\'') {
+                            i += 2;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                i += 1;
+                out.push(Tok::Lit);
+            }
+            '"' | '`' | '[' => {
+                let close = if ch == '[' { ']' } else { ch };
+                let mut s = String::new();
+                i += 1;
+                while i < c.len() {
+                    if c[i] == close {
+                        if c.get(i + 1) == Some(&close) && close != ']' {
+                            s.push(close);
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    s.push(c[i]);
+                    i += 1;
+                }
+                i += 1;
+                out.push(Tok::Quoted(s));
+            }
+            '(' => {
+                out.push(Tok::LParen);
+                i += 1;
+            }
+            ')' => {
+                out.push(Tok::RParen);
+                i += 1;
+            }
+            ',' => {
+                out.push(Tok::Comma);
+                i += 1;
+            }
+            '.' if !next.is_some_and(|d| d.is_ascii_digit()) => {
+                out.push(Tok::Dot);
+                i += 1;
+            }
+            '*' => {
+                out.push(Tok::Star);
+                i += 1;
+            }
+            ';' => {
+                out.push(Tok::Semi);
+                i += 1;
+            }
+            _ if ch.is_ascii_digit() || ch == '.' => {
+                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '.') {
+                    i += 1;
+                }
+                out.push(Tok::Lit);
+            }
+            _ if ch.is_alphabetic() || ch == '_' => {
+                let start = i;
+                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$') {
+                    i += 1;
+                }
+                out.push(Tok::Word(c[start..i].iter().collect()));
+            }
+            _ => {
+                // 运算符等;PG 的 E'..' / U&'..' 前缀落在上面的 Word 分支,随后的引号仍按字面量跳过
+                out.push(Tok::Other);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 不当成列名的关键字(只需覆盖会出现在选择列表里的)。
+const NOT_COLUMNS: &[&str] = &[
+    "as", "and", "or", "not", "is", "null", "true", "false", "case", "when", "then", "else", "end", "distinct", "all",
+    "in", "like", "ilike", "between", "exists", "cast", "over", "partition", "by", "order", "asc", "desc", "interval",
+    "filter", "where", "within", "group", "using", "separator", "nulls", "first", "last", "collate", "escape", "any",
+    "some", "array", "row", "on", "top", "date", "time", "timestamp", "current_date", "current_time",
+    "current_timestamp", "localtime", "localtimestamp", "current_user", "session_user", "user", "from",
+];
+
+fn is_keyword(w: &str) -> bool {
+    NOT_COLUMNS.iter().any(|k| k.eq_ignore_ascii_case(w))
+}
+
+/// 选择列表在这些关键字处结束(同一层括号内)。
+const LIST_END: &[&str] = &[
+    "from", "into", "where", "group", "having", "order", "limit", "offset", "fetch", "window", "union", "intersect",
+    "except", "for", "returning",
+];
+
+/// 一个选择项。
+struct Item {
+    /// 引用到的列名(原大小写,去掉表名限定)
+    refs: Vec<String>,
+    /// 别名
+    alias: Option<String>,
+    /// `*` 或 `t.*`
+    star: bool,
+}
+
+impl Item {
+    /// 这一项在结果里的列名(小写):别名,或只引用一列时的列名。
+    fn out_name(&self) -> Option<String> {
+        match (&self.alias, self.refs.as_slice()) {
+            (Some(a), _) => Some(a.to_lowercase()),
+            (None, [one]) => Some(one.to_lowercase()),
+            _ => None,
+        }
+    }
+}
+
+fn ident(t: &Tok) -> Option<String> {
+    match t {
+        Tok::Word(w) => Some(w.clone()),
+        Tok::Quoted(q) => Some(q.clone()),
+        _ => None,
+    }
+}
+
+fn push_unique(out: &mut Vec<String>, name: String) {
+    if !out.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+        out.push(name);
+    }
+}
+
+/// 一段表达式引用到的列名:标识符里去掉函数名(后面跟括号)、表名限定(后面跟点)与关键字。
+fn expr_refs(toks: &[Tok]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for (j, t) in toks.iter().enumerate() {
+        let Some(name) = ident(t) else { continue };
+        if matches!(toks.get(j + 1), Some(Tok::LParen) | Some(Tok::Dot)) {
+            continue;
+        }
+        if matches!(t, Tok::Word(_)) && is_keyword(&name) {
+            continue;
+        }
+        push_unique(&mut out, name);
+    }
+    out
+}
+
+fn parse_item(toks: &[Tok]) -> Item {
+    let star = matches!(toks, [Tok::Star]) || matches!(toks, [.., Tok::Dot, Tok::Star]);
+    let n = toks.len();
+    let mut alias = None;
+    let mut body = toks;
+    if n >= 2 {
+        let last = ident(&toks[n - 1]);
+        let explicit = toks[n - 2].is("as");
+        // 隐式别名:最后一个词前面是值(列、字面量、右括号),不是运算符 / 点 / 左括号
+        let implicit = (matches!(toks[n - 1], Tok::Quoted(_))
+            || matches!(&toks[n - 1], Tok::Word(w) if !is_keyword(w)))
+            && matches!(toks[n - 2], Tok::Word(_) | Tok::Quoted(_) | Tok::Lit | Tok::RParen);
+        if last.is_some() && (explicit || implicit) {
+            alias = last;
+            body = &toks[..if explicit { n - 2 } else { n - 1 }];
+        }
+    }
+    Item { refs: expr_refs(body), alias, star }
+}
+
+/// 从 `start`(SELECT 之后)起读一份选择列表。
+fn select_list(toks: &[Tok], start: usize) -> Vec<Item> {
+    let mut items = vec![];
+    let mut depth = 0i32;
+    let mut cur: Vec<Tok> = vec![];
+    let mut i = start;
+    // 跳过 DISTINCT / ALL / DISTINCT ON (...) / TOP n
+    loop {
+        match toks.get(i) {
+            Some(t) if t.is("distinct") || t.is("all") => i += 1,
+            Some(t) if t.is("top") => i += 2,
+            Some(t) if t.is("on") && toks.get(i + 1) == Some(&Tok::LParen) => {
+                let mut d = 0;
+                i += 1;
+                while i < toks.len() {
+                    match toks[i] {
+                        Tok::LParen => d += 1,
+                        Tok::RParen => {
+                            d -= 1;
+                            if d == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    while i < toks.len() {
+        let t = &toks[i];
+        match t {
+            Tok::LParen => depth += 1,
+            Tok::RParen if depth == 0 => break,
+            Tok::RParen => depth -= 1,
+            Tok::Semi if depth == 0 => break,
+            Tok::Comma if depth == 0 => {
+                items.push(parse_item(&cur));
+                cur.clear();
+                i += 1;
+                continue;
+            }
+            // `a IS DISTINCT FROM b` 的 FROM 不是列表结尾
+            Tok::Word(_)
+                if depth == 0
+                    && LIST_END.iter().any(|k| t.is(k))
+                    && !(t.is("from") && i > 0 && toks[i - 1].is("distinct")) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+        i += 1;
+    }
+    if !cur.is_empty() {
+        items.push(parse_item(&cur));
+    }
+    items
+}
+
+/// 结果每一列(与 `columns` 对应)可能来自的列名:选择列表里该位置引用的列、各层子查询别名展开后的列,
+/// 以及结果列名本身当表达式解析出的列(MySQL / SQLite 的计算列名就是表达式原文)。
+fn column_refs(sql: &str, columns: &[String]) -> Vec<Vec<String>> {
+    let mut all: Vec<Vec<String>> = vec![vec![]; columns.len()];
+    for lex in LEXES {
+        for (x, y) in all.iter_mut().zip(column_refs_with(sql, columns, lex)) {
+            for c in y {
+                push_unique(x, c);
+            }
+        }
+    }
+    all
+}
+
+/// 一份选择列表:所在的括号(`(` 的下标,顶层为 None)与选择项。
+struct List {
+    group: Option<usize>,
+    items: Vec<Item>,
+}
+
+fn column_refs_with(sql: &str, columns: &[String], lex: Lex) -> Vec<Vec<String>> {
+    let toks = tokenize(sql, lex);
+    // 括号配对
+    let mut close_of: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut open_of: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut stack: Vec<usize> = vec![];
+    let mut lists: Vec<List> = vec![];
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Tok::LParen => stack.push(i),
+            Tok::RParen => {
+                if let Some(o) = stack.pop() {
+                    close_of.insert(o, i);
+                    open_of.insert(i, o);
+                }
+            }
+            _ if t.is("select") => lists.push(List { group: stack.last().copied(), items: select_list(&toks, i + 1) }),
+            _ => {}
+        }
+    }
+    let in_group = |g: Option<usize>| lists.iter().filter(move |l| l.group == g);
+
+    // 名字 → 引用的列(小写键)。来源:各层的别名;UNION 后几支按位置并到第一支的列名上;
+    // CTE / 派生表的列名清单(`t(a, b)`)按位置对到括号里的选择列表。
+    let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut add = |name: String, refs: &[String]| {
+        let e = aliases.entry(name).or_default();
+        for r in refs {
+            push_unique(e, r.clone());
+        }
+    };
+    for l in &lists {
+        for it in &l.items {
+            if let Some(a) = &it.alias {
+                add(a.to_lowercase(), &it.refs);
+            }
+        }
+    }
+    let mut groups: Vec<Option<usize>> = lists.iter().map(|l| l.group).collect();
+    groups.dedup();
+    for g in &groups {
+        let branches: Vec<&List> = in_group(*g).collect();
+        if let [first, rest @ ..] = branches.as_slice() {
+            for (j, it) in first.items.iter().enumerate() {
+                let Some(name) = it.out_name() else { continue };
+                for b in rest {
+                    if let Some(other) = b.items.get(j) {
+                        add(name.clone(), &other.refs);
+                    }
+                }
+            }
+        }
+    }
+    // 列名清单:`name ( a, b )` 后面跟 `AS (`(CTE),或前面是 `)` / `) AS`(派生表)
+    for (p, t) in toks.iter().enumerate() {
+        if *t != Tok::LParen || p == 0 || ident(&toks[p - 1]).is_none() {
+            continue;
+        }
+        let Some(&q) = close_of.get(&p) else { continue };
+        let inner = &toks[p + 1..q];
+        let names: Vec<String> = inner.iter().filter_map(ident).collect();
+        let shape_ok = !names.is_empty()
+            && inner.iter().enumerate().all(|(k, x)| if k % 2 == 0 { ident(x).is_some() } else { *x == Tok::Comma });
+        if !shape_ok {
+            continue;
+        }
+        let target = if toks.get(q + 1).is_some_and(|x| x.is("as")) {
+            // CTE:`AS [NOT] [MATERIALIZED] (`
+            toks[q + 2..].iter().position(|x| *x == Tok::LParen).map(|k| q + 2 + k)
+        } else {
+            let mut b = p - 1;
+            if b > 0 && toks[b - 1].is("as") {
+                b -= 1;
+            }
+            if b > 0 && toks[b - 1] == Tok::RParen { open_of.get(&(b - 1)).copied() } else { None }
+        };
+        let Some(target) = target else { continue };
+        for l in in_group(Some(target)) {
+            if l.items.iter().any(|it| it.star) {
+                continue;
+            }
+            for (j, name) in names.iter().enumerate() {
+                if let Some(it) = l.items.get(j) {
+                    add(name.to_lowercase(), &it.refs);
+                }
+            }
+        }
+    }
+
+    let expand = |seed: Vec<String>| -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        let mut stack = seed;
+        while let Some(n) = stack.pop() {
+            if out.iter().any(|o| o.eq_ignore_ascii_case(&n)) || out.len() > 256 {
+                continue;
+            }
+            if let Some(more) = aliases.get(&n.to_lowercase()) {
+                stack.extend(more.iter().cloned());
+            }
+            out.push(n);
+        }
+        out
+    };
+    let top: Vec<&List> = in_group(None).collect();
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            let mut seed = vec![col.clone()];
+            seed.extend(expr_refs(&tokenize(col, lex)));
+            for list in &top {
+                if list.items.len() == columns.len() && !list.items.iter().any(|it| it.star) {
+                    seed.extend(list.items[i].refs.iter().cloned());
+                }
+            }
+            let mut out = expand(seed);
+            // 结果列名本身由 plan 判断过,这里只留它引出来的列
+            out.retain(|c| !c.eq_ignore_ascii_case(col));
+            out
+        })
+        .collect()
 }
 
 /// 按遮罩方式就地改写行;返回是否有列被遮罩。
@@ -734,6 +1230,84 @@ mod tests {
         assert!(!policy_with(Some(false), Some(Env::Prod), &[], false).enabled);
         assert!(policy_with(Some(false), Some(Env::Local), &[], true).enabled);
         assert!(policy_with(Some(true), Some(Env::Local), &[], false).enabled);
+    }
+
+    fn sql_plan(sql: &str, cols: &[&str]) -> Vec<Option<MaskKind>> {
+        let p = policy_with(Some(true), None, &[], false);
+        let cols = s(cols);
+        p.plan_sql(Some(sql), source_table(sql).as_deref(), &cols, &[])
+    }
+
+    #[test]
+    fn plan_follows_sql_to_source_columns() {
+        use MaskKind::*;
+        // 别名、函数、聚合:结果列名看不出,来源列是敏感列
+        assert_eq!(sql_plan("SELECT id, password AS p FROM users", &["id", "p"]), vec![None, Some(Secret)]);
+        assert_eq!(sql_plan("select password p from users", &["p"]), vec![Some(Secret)]);
+        assert_eq!(sql_plan("SELECT string_agg(email, ',') FROM users", &["string_agg"]), vec![Some(Email)]);
+        assert_eq!(sql_plan("SELECT upper(u.real_name) FROM users u", &["upper"]), vec![Some(Name)]);
+        assert_eq!(sql_plan(r#"SELECT "users"."phone" AS "x" FROM users"#, &["x"]), vec![Some(Phone)]);
+        // MySQL / SQLite:计算列名就是表达式原文
+        assert_eq!(sql_plan("SELECT lower(email) FROM users", &["lower(email)"]), vec![Some(Email)]);
+        // 子查询里起的别名,外层用 * 或别名取
+        let sub = "SELECT * FROM (SELECT id, password AS p FROM users) t";
+        assert_eq!(sql_plan(sub, &["id", "p"]), vec![None, Some(Secret)]);
+        assert_eq!(sql_plan("SELECT q FROM (SELECT p AS q FROM (SELECT password AS p FROM u) a) b", &["q"]), vec![Some(Secret)]);
+        // UNION 的后一支也算
+        assert_eq!(sql_plan("SELECT title FROM posts UNION ALL SELECT password FROM users", &["title"]), vec![Some(Secret)]);
+        // CASE、CAST、DISTINCT
+        assert_eq!(
+            sql_plan("SELECT DISTINCT CASE WHEN id > 0 THEN email ELSE NULL END AS c FROM users", &["c"]),
+            vec![Some(Email)]
+        );
+        assert_eq!(sql_plan("SELECT CAST(password AS text) FROM users", &["password"]), vec![Some(Secret)]);
+        // 反斜杠:PG 标准字符串里不转义,MySQL 里转义;两种读法都不能漏
+        assert_eq!(sql_plan(r"SELECT 'x\', password AS p, '' AS z FROM u", &["?column?", "p", "z"])[1], Some(Secret));
+        assert_eq!(sql_plan(r"SELECT 'x\'', email AS e FROM u", &["x", "e"])[1], Some(Email));
+        // 驼峰列名
+        assert_eq!(sql_plan("SELECT passwordHash AS p, refreshToken t FROM users", &["p", "t"]), vec![Some(Secret), Some(Secret)]);
+        assert_eq!(sql_plan("SELECT lower(clientSecret) FROM apps", &["lower(clientSecret)"]), vec![Some(Secret)]);
+        // PG dollar 字符串、MySQL # 注释里的引号
+        assert_eq!(sql_plan("SELECT $$'$$ AS a, password AS p FROM users", &["a", "p"])[1], Some(Secret));
+        assert_eq!(sql_plan("SELECT id, # user's pw\n password AS p FROM users", &["id", "p"])[1], Some(Secret));
+        // 字面量、数字后面的隐式别名
+        assert_eq!(sql_plan("SELECT x FROM (SELECT password || '' x FROM users) t", &["x"]), vec![Some(Secret)]);
+        assert_eq!(sql_plan("SELECT x FROM (SELECT password || 1 x FROM users) t", &["x"]), vec![Some(Secret)]);
+        // CTE / 派生表的列名清单、子查询里的 UNION
+        assert_eq!(sql_plan("WITH t(a) AS (SELECT password FROM users) SELECT a FROM t", &["a"]), vec![Some(Secret)]);
+        assert_eq!(sql_plan("SELECT a FROM (SELECT password FROM users) t(a)", &["a"]), vec![Some(Secret)]);
+        assert_eq!(sql_plan("SELECT a FROM (SELECT password FROM users) AS t (a)", &["a"]), vec![Some(Secret)]);
+        assert_eq!(
+            sql_plan("SELECT x FROM (SELECT title AS x FROM posts UNION ALL SELECT password FROM users) t", &["x"]),
+            vec![Some(Secret)]
+        );
+        // IS DISTINCT FROM 不结束选择列表
+        assert_eq!(sql_plan("SELECT a IS DISTINCT FROM b AS x, password AS p FROM users", &["x", "p"])[1], Some(Secret));
+    }
+
+    #[test]
+    fn plan_sql_does_not_overreach() {
+        // 字符串、注释里的敏感词不算;普通计算列不遮
+        assert_eq!(sql_plan("SELECT 'password' AS label, count(*) AS n FROM users", &["label", "n"]), vec![None, None]);
+        assert_eq!(sql_plan("SELECT id /* email */ FROM users -- password", &["id"]), vec![None]);
+        assert_eq!(sql_plan("SELECT length(title) AS len FROM posts", &["len"]), vec![None]);
+        // 表名叫 password 不连累列
+        assert_eq!(sql_plan("SELECT count(*) FROM password", &["count"]), vec![None]);
+        // 遮罩关着时什么都不做
+        let off = Policy::off();
+        assert_eq!(off.plan_sql(Some("SELECT password AS p FROM u"), None, &s(&["p"]), &[]), vec![None]);
+        // 结果列名设了永不遮罩:尊重
+        let p = policy_with(Some(true), None, &[("p", Override::Plain)], false);
+        assert_eq!(p.plan_sql(Some("SELECT password AS p FROM u"), Some("u"), &s(&["p"]), &[]), vec![None]);
+        // 来源列设了永不遮罩:跟着放行
+        let p = policy_with(Some(true), None, &[("users.email", Override::Plain)], false);
+        assert_eq!(p.plan_sql(Some("SELECT lower(email) AS e FROM users"), Some("users"), &s(&["e"]), &[]), vec![None]);
+        // 来源列强制遮罩:别名同样遮
+        let p = policy_with(Some(true), None, &[("notes", Override::Mask)], false);
+        assert_eq!(
+            p.plan_sql(Some("SELECT notes AS n FROM users"), Some("users"), &s(&["n"]), &[]),
+            vec![Some(MaskKind::Secret)]
+        );
     }
 
     #[test]

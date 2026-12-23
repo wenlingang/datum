@@ -206,8 +206,7 @@ impl DbTools<'_> {
                 let capped = r.rows.len() as u32 >= UI_ROWS;
                 // 敏感列在交给模型(以及界面上的工具结果)之前遮罩:在 core 里强制,不依赖界面
                 let policy = crate::mask::policy(self.state, &self.id);
-                let table = crate::mask::source_table(sql);
-                let masked = policy.mask_result(table.as_deref(), &r.columns, &mut r.rows);
+                let masked = policy.mask_sql_result(sql, &r.columns, &mut r.rows);
                 let mut for_model = result_for_model(&r, capped);
                 if masked {
                     for_model.push_str("\n(Some columns are masked by the user's privacy settings; do not try to recover or guess the original values.)");
