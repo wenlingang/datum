@@ -89,4 +89,4 @@ jobs:
       - uses: ./.github/actions/setup-nsh
       - name: 打包(只为编译缓存)
         working-directory: app
-        run: nsh package --target ${{ matrix.target }}
+        run: nsh package --target ${{ matrix.target }} ${{ matrix.target == 'macos' && '--sign -' || '' }}

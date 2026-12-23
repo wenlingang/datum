@@ -96,9 +96,10 @@ jobs:
         run: command -v iscc || [ -x "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup -y --no-progress
       - uses: ./.github/actions/setup-nsh
       # 证书进入 runner 之前先把所有东西编译好:build script 与过程宏绝不能在发版私钥已解锁时运行
+      # nsh 0.10 起 macOS 包要 --sign 才签名并写更新包;这里先 ad hoc 签,sign-macos.sh 再用发版证书重签
       - name: 打包
         working-directory: app
-        run: nsh package --target ${{ matrix.target }}
+        run: nsh package --target ${{ matrix.target }} ${{ matrix.target == 'macos' && '--sign -' || '' }}
       - name: 导入 macOS 签名证书
         if: matrix.target == 'macos'
         env:
