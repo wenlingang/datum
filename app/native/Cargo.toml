@@ -9,8 +9,8 @@ description = "Datum 的原生模块:把 datum-core 暴露给 TSX 界面(datum/n
 [workspace]
 
 [dependencies]
-nsh-core = { git = "https://github.com/longbridge/nsh", rev = "24aaed6cad66d4456cbaae5145694dd9c1aafae0" }
-nsh-base = { git = "https://github.com/longbridge/nsh", rev = "24aaed6cad66d4456cbaae5145694dd9c1aafae0" }
+nsh-core = { git = "https://github.com/longbridge/nsh", rev = "b799cb02bf7b01ffec81b2d2df6b42fee56f9b74" }
+nsh-base = { git = "https://github.com/longbridge/nsh", rev = "b799cb02bf7b01ffec81b2d2df6b42fee56f9b74" }
 datum-core = { path = "../../crates/core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
