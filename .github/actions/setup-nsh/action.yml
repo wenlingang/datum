@@ -1,5 +1,5 @@
 # 安装与 app/native/Cargo.toml 中 nsh 依赖同源(同一 git rev)的 nsh CLI。
-# 编译一次约 20 分钟,所以按 系统 + 架构 + rev 缓存编译好的二进制。
+# 编译一次约 20-35 分钟,所以按 系统 + 架构 + rev 缓存编译好的二进制。
 # 注意:标签触发的运行只能读到默认分支(main)上写的缓存,ci.yml 在 main 上预热它。
 name: setup-nsh
 description: 安装 nsh CLI(按 rev 缓存)
@@ -12,7 +12,10 @@ runs:
         rev=$(sed -n 's/^nsh-core = { git = "https:\/\/github.com\/longbridge\/nsh", rev = "\([0-9a-f]*\)" }$/\1/p' app/native/Cargo.toml)
         [ -n "$rev" ] || { echo "没找到 nsh 的 git rev" >&2; exit 1; }
         echo "rev=$rev" >> "$GITHUB_OUTPUT"
-    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    # 装完立刻保存缓存:actions/cache 默认只在 job 成功后才保存,换 rev 后的首次运行
+    # 冷编约 35 分钟,若同一 job 后面的测试超时被取消,缓存不会写入,重跑又要冷编。
+    - id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/bin/nsh
@@ -20,3 +23,10 @@ runs:
         key: nsh-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rev.outputs.rev }}
     - shell: bash
       run: script/install-nsh.sh
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/bin/nsh
+          ~/.cargo/bin/nsh.exe
+        key: nsh-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rev.outputs.rev }}
