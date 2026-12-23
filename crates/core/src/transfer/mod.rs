@@ -156,6 +156,9 @@ pub struct TablePlan {
 pub(crate) struct Ddl {
     pub drop: Option<String>,
     pub create: Option<String>,
+    /// MySQL 删除重建已有的表:先建这张临时表写数据,写完再删旧表、改名换上(DDL 不能回滚,
+    /// 这样复制失败或取消时旧表原样保留)。(临时表名, 建临时表的语句)
+    pub staging: Option<(String, String)>,
     pub indexes: Vec<String>,
     /// 复制完后把自增序列 / AUTO_INCREMENT 拨到 max + 1 的列
     pub serial_cols: Vec<String>,
@@ -273,6 +276,13 @@ fn renamed(name: &str, source: &str, target: &str, d: Dialect) -> String {
     };
     let max = if d == Dialect::Pg { 63 } else { 64 };
     out.chars().take(max).collect()
+}
+
+/// MySQL 删除重建时写数据用的临时表名(标识符最长 64 个字符)。
+fn staging_name(target: &str) -> String {
+    const SUFFIX: &str = "__datum_new";
+    let head: String = target.chars().take(64 - SUFFIX.len()).collect();
+    format!("{head}{SUFFIX}")
 }
 
 fn blobby_for_mysql_index(target_type: &str) -> bool {
@@ -594,6 +604,14 @@ pub(crate) async fn plan_with(
                 vec![]
             };
             ddl.create = Some(create_sql(d, sd, &target, &columns, &src_table.pk, &inline));
+            if d == Dialect::Mysql && ddl.drop.is_some() {
+                let tmp = staging_name(&target);
+                // 临时表名撞上目标库里已有的表或本次的另一张目标表:不能先删掉它
+                if exists(&tmp).is_some() || target_names.values().any(|t| t.eq_ignore_ascii_case(&tmp)) {
+                    error.get_or_insert_with(|| t!("core.transfer.staging_exists", table = &tmp).to_string());
+                }
+                ddl.staging = Some((tmp.clone(), create_sql(d, sd, &tmp, &columns, &src_table.pk, &inline)));
+            }
             if opts.include_indexes {
                 for idx in &src_table.indexes {
                     let iname = renamed(&idx.name, name, &target, d);
@@ -741,19 +759,32 @@ fn preview_sql(src: &Connection, dst: &Connection, d: Dialect, tables: &[TablePl
                 rows = rows
             )
         ));
-        if let Some(drop) = &tp.ddl.drop {
-            out.push(format!("{drop};"));
-        }
-        if let Some(c) = &tp.ddl.create {
-            out.push(format!("{c};"));
-        }
         let cols: Vec<&ColumnPlan> = tp.columns.iter().filter(|c| !c.skipped).collect();
-        out.push(format!(
-            "-- INSERT INTO {} ({}) VALUES … -- {}",
-            ident(&tp.target, d),
-            cols.iter().map(|c| ident(&c.target_name, d)).collect::<Vec<_>>().join(", "),
-            t!("core.transfer.preview_copy")
-        ));
+        let insert = |into: &str| {
+            format!(
+                "-- INSERT INTO {} ({}) VALUES … -- {}",
+                ident(into, d),
+                cols.iter().map(|c| ident(&c.target_name, d)).collect::<Vec<_>>().join(", "),
+                t!("core.transfer.preview_copy")
+            )
+        };
+        if let Some((tmp, create_tmp)) = &tp.ddl.staging {
+            // MySQL 删除重建:先写临时表,写完才删旧表、改名
+            out.push(format!("{create_tmp};"));
+            out.push(insert(tmp));
+            if let Some(drop) = &tp.ddl.drop {
+                out.push(format!("{drop};"));
+            }
+            out.push(format!("RENAME TABLE {} TO {};", ident(tmp, d), ident(&tp.target, d)));
+        } else {
+            if let Some(drop) = &tp.ddl.drop {
+                out.push(format!("{drop};"));
+            }
+            if let Some(c) = &tp.ddl.create {
+                out.push(format!("{c};"));
+            }
+            out.push(insert(&tp.target));
+        }
         for i in &tp.ddl.indexes {
             out.push(format!("{i};"));
         }

@@ -656,8 +656,8 @@ document.documentElement.classList.add("js");
       <div class="facts">
         <div>
           <h3><span lang="en">Connections</span><span lang="zh-CN">连接</span></h3>
-          <p lang="en">Live connection-string preview, a database picker that lists what's on the server, SSL modes, and SSH tunnels with password, key or ssh-agent, <code>~/.ssh/config</code> aliases and jump hosts. Colored by environment; staging and prod passwords go to the system keychain.</p>
-          <p lang="zh-CN">实时预览连接串，数据库可从实例上的库里选，支持各种 SSL 模式与 SSH 隧道（密码、私钥或 ssh-agent，读取 <code>~/.ssh/config</code> 的别名与多级跳板）。按环境着色，staging 与 prod 的密码存进系统钥匙串。</p>
+          <p lang="en">Live connection-string preview, a database picker that lists what's on the server, SSL modes, and SSH tunnels with password, key or ssh-agent (ed25519 and ecdsa keys; RSA keys are not supported yet), <code>~/.ssh/config</code> aliases and jump hosts. Colored by environment; staging and prod passwords go to the system keychain.</p>
+          <p lang="zh-CN">实时预览连接串，数据库可从实例上的库里选，支持各种 SSL 模式与 SSH 隧道（密码、私钥或 ssh-agent，读取 <code>~/.ssh/config</code> 的别名与多级跳板；私钥支持 ed25519 与 ecdsa，暂不支持 RSA）。按环境着色，staging 与 prod 的密码存进系统钥匙串。</p>
         </div>
         <div>
           <h3><span lang="en">SQL editor</span><span lang="zh-CN">SQL 编辑器</span></h3>
@@ -676,8 +676,8 @@ document.documentElement.classList.add("js");
         </div>
         <div>
           <h3><span lang="en">Diagnostics</span><span lang="zh-CN">诊断</span></h3>
-          <p lang="en">PostgreSQL, MySQL and SQLite: sessions, lock chains, long transactions, top SQL, unused indexes, dead rows, integrity checks. Redis: memory, big keys, prefixes, TTL and slow log.</p>
-          <p lang="zh-CN">PostgreSQL、MySQL、SQLite：会话、锁等待链、长事务、慢 SQL、未使用的索引、死行、完整性检查。Redis：内存、大 key、前缀、TTL 与慢日志。</p>
+          <p lang="en">PostgreSQL, MySQL and SQLite: sessions, lock chains, long transactions, top SQL, unused indexes, dead rows; integrity checks for SQLite files. Redis: memory, big keys, prefixes, TTL and slow log.</p>
+          <p lang="zh-CN">PostgreSQL、MySQL、SQLite：会话、锁等待链、长事务、慢 SQL、未使用的索引、死行；SQLite 文件还能做完整性检查。Redis：内存、大 key、前缀、TTL 与慢日志。</p>
         </div>
         <div>
           <h3>AI</h3>

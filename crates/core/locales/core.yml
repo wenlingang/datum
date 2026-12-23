@@ -1205,6 +1205,14 @@ core:
       en: "Transfer cancelled"
       zh-CN: "迁移已取消"
       zh-TW: "遷移已取消"
+    staging_exists:
+      en: "%{table} already exists in the target; Drop and recreate copies into this temporary table first. Rename or remove it, or pick another target name"
+      zh-CN: "目标库里已有 %{table}:删除重建要先把数据写进这个临时表名。请改名或删除它,或换个目标表名"
+      zh-TW: "目標資料庫裡已有 %{table}:刪除重建要先把資料寫進這個臨時表名。請改名或刪除它,或換個目標表名"
+    staging_rename_failed:
+      en: "The old table was replaced, but renaming the new data from %{table} failed (the data is still in %{table}): %{error}"
+      zh-CN: "旧表已删除，但把 %{table} 改回原表名失败(数据还在 %{table} 里):%{error}"
+      zh-TW: "舊表已刪除，但把 %{table} 改回原表名失敗(資料還在 %{table} 裡):%{error}"
     index_failed:
       en: "Couldn't create an index: %{error}"
       zh-CN: "建索引失败:%{error}"
