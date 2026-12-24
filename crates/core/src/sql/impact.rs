@@ -8,7 +8,10 @@
 //!   (有主键时精确;没有主键时完全相同的行只算一次)
 //! - `WITH … UPDATE / DELETE`:CTE 原样带到预估查询前面;CTE 里有写操作(PG 的数据修改 CTE)不预估
 //!
-//! 其余(一次改多张表、存储过程等)返回 None,界面显示「无法预估」,不去猜。改写结果由调用方在
+//! - MySQL 一次改多张表(`UPDATE a JOIN b SET a.x…, b.y…`、`DELETE a, b FROM …`):[`impact_queries`]
+//!   按每张目标表各出一组 DISTINCT 查询,分别计数;[`impact_query`] 只认单目标(撤销依赖它)
+//!
+//! 其余(存储过程等)返回 None,界面显示「无法预估」,不去猜。改写结果由调用方在
 //! 数据库强制只读的会话里执行,即使改写有偏差也写不进数据。
 //!
 //! 统计的是「条件匹配的行数」:MySQL 的 UPDATE 返回的受影响行数只算值真正变了的行,可能更少。
@@ -303,21 +306,26 @@ fn resolve_target(refs: &str, target: &str, d: Dialect) -> Option<String> {
 
 /// SET 段里赋值的列都带同一个限定名(`a.x = …, a.y = …`)时返回它;否则(不带、混用)为 None。
 fn set_qualifier(set: &str, commas: &[usize], base: usize) -> Option<String> {
+    let mut quals = set_qualifiers(set, commas, base)?;
+    if quals.len() == 1 { quals.pop() } else { None }
+}
+
+/// SET 段里每个赋值列的限定名(去重,按出现顺序);有一列不带限定名就为 None(说不清属于哪张表)。
+fn set_qualifiers(set: &str, commas: &[usize], base: usize) -> Option<Vec<String>> {
     let mut cuts: Vec<usize> = commas.iter().filter(|&&c| c >= base).map(|c| c - base).filter(|&c| c < set.len()).collect();
     cuts.push(set.len());
     let mut from = 0;
-    let mut q: Option<String> = None;
+    let mut out: Vec<String> = Vec::new();
     for cut in cuts {
         let (name, _) = read_qualified(&set[from..cut])?;
         from = cut + 1;
         let (qual, _) = name.trim().rsplit_once('.')?;
         let qual = unquote(qual.rsplit('.').next().unwrap_or(qual));
-        match &q {
-            Some(prev) if !prev.eq_ignore_ascii_case(&qual) => return None,
-            _ => q = Some(qual),
+        if !out.iter().any(|q| q.eq_ignore_ascii_case(&qual)) {
+            out.push(qual);
         }
     }
-    q
+    Some(out)
 }
 
 /// `SELECT * FROM 目标 WHERE EXISTS (SELECT 1 FROM 其余 WHERE 条件)`:PG / SQLite 的多表写法。
@@ -354,6 +362,81 @@ fn queries(from: &str, tail: &str, op: WriteOp) -> Option<ImpactQuery> {
         table: table_of(from)?,
         op,
     })
+}
+
+/// 改写一条写语句,每张目标表一组查询:单目标时与 [`impact_query`] 相同;MySQL 一次改多张表时
+/// 每张表各一组(`SELECT DISTINCT 目标.* FROM 联表 WHERE …`)。改写不了返回 None。
+pub fn impact_queries(stmt: &str, d: Dialect) -> Option<Vec<ImpactQuery>> {
+    if let Some(q) = impact_query(stmt, d) {
+        return Some(vec![q]);
+    }
+    if d != Dialect::Mysql {
+        return None;
+    }
+    let sql = stmt.trim().trim_end_matches(';').trim_end();
+    let s = scan(sql, d)?;
+    let first = s.words.first()?;
+    // 目标(别名或表名)的列表 + 联表 + WHERE 部分
+    let (quals, refs, tail, op): (Vec<String>, &str, &str, WriteOp) = match first.upper.as_str() {
+        "DELETE" => {
+            let lead = s.words.get(1..)?.iter().find(|w| !matches!(w.upper.as_str(), "LOW_PRIORITY" | "QUICK" | "IGNORE"))?;
+            let (list_start, list_end, refs_start) = if lead.upper == "FROM" {
+                // `DELETE FROM a, b USING 联表 WHERE …`
+                let using = s.find(lead.end, &["USING"])?;
+                (lead.end, using.start, using.end)
+            } else {
+                // `DELETE a, b FROM 联表 WHERE …`
+                let from = s.find(lead.start, &["FROM"])?;
+                (lead.start, from.start, from.end)
+            };
+            let tail = s.find(refs_start, &["WHERE"]).map(|w| w.start).unwrap_or(sql.len());
+            let quals = split_top(&sql[list_start..list_end], &s.commas, list_start)
+                .into_iter()
+                .map(|t| t.trim().trim_end_matches(".*").trim().to_string())
+                .collect::<Vec<_>>();
+            (quals, &sql[refs_start..tail], &sql[tail..], WriteOp::Delete)
+        }
+        "UPDATE" => {
+            let mut idx = 1;
+            while s.words.get(idx).is_some_and(|w| matches!(w.upper.as_str(), "LOW_PRIORITY" | "IGNORE")) {
+                idx += 1;
+            }
+            let table_start = s.words.get(idx - 1)?.end;
+            let set = s.find(table_start, &["SET"])?;
+            if !(s.has_comma_between(table_start, set.start) || s.has_word_between(table_start, set.start, JOINS)) {
+                return None;
+            }
+            let tail = s.find(set.end, &["WHERE"]).map(|w| w.start).unwrap_or(sql.len());
+            let quals = set_qualifiers(&sql[set.end..tail], &s.commas, set.end)?;
+            (quals, &sql[table_start..set.start], &sql[tail..], WriteOp::Update { set_columns: None })
+        }
+        _ => return None,
+    };
+    if quals.len() < 2 || quals.iter().any(|q| q.is_empty()) {
+        return None;
+    }
+    let mut out: Vec<ImpactQuery> = Vec::with_capacity(quals.len());
+    for qual in &quals {
+        let q = distinct_queries(refs, qual, tail, op.clone(), d)?;
+        // 两个目标指向同一张表(别名不同):说不清,不预估
+        if out.iter().any(|o| o.table.eq_ignore_ascii_case(&q.table)) {
+            return None;
+        }
+        out.push(q);
+    }
+    Some(out)
+}
+
+/// 按顶层逗号切开 `text`(`base` 是它在整条语句里的起点,`commas` 是整条语句的顶层逗号位置)。
+fn split_top<'a>(text: &'a str, commas: &[usize], base: usize) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for c in commas.iter().filter(|&&c| c >= base && c < base + text.len()).map(|c| c - base) {
+        out.push(&text[from..c]);
+        from = c + 1;
+    }
+    out.push(&text[from..]);
+    out
 }
 
 /// 改写一条写语句;改写不了返回 None。
@@ -620,7 +703,7 @@ mod tests {
         let d2 = impact_query("DELETE FROM a.* USING `shop`.`orders` AS a LEFT JOIN b ON b.id = a.bid WHERE b.id IS NULL", Mysql).unwrap();
         assert_eq!(d2.table, "`shop`.`orders`");
 
-        // 一次改多张表、说不清改哪张:不预估
+        // 一次改多张表:impact_query 不认(撤销只支持单表),impact_queries 每张表一组
         assert_eq!(q("UPDATE t1 JOIN t2 ON t1.id = t2.id SET t1.a = 1, t2.b = 2", Mysql), None);
         assert_eq!(q("UPDATE t1 JOIN t2 ON t1.id = t2.id SET a = 1", Mysql), None);
         assert_eq!(q("DELETE t1, t2 FROM t1 JOIN t2 ON t1.id = t2.id", Mysql), None);
@@ -629,6 +712,39 @@ mod tests {
         assert_eq!(q("INSERT INTO t VALUES (1)", Pg), None);
         assert_eq!(q("DELETE FROM t WHERE x = 'unterminated", Pg), None);
         assert_eq!(q("DELETE FROM t WHERE x = 1 /*! OR 1=1 */", Mysql), None);
+    }
+
+    #[test]
+    fn mysql_multi_target() {
+        let all = |sql: &str| {
+            impact_queries(sql, Mysql).map(|v| v.into_iter().map(|q| (q.table, squash(&q.count_sql))).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            all("UPDATE t1 a JOIN t2 b ON a.id = b.id SET a.x = 1, b.y = 2, a.z = 3 WHERE b.k > 0"),
+            Some(vec![
+                ("t1".into(), "SELECT COUNT(*) FROM (SELECT DISTINCT a.* FROM t1 a JOIN t2 b ON a.id = b.id WHERE b.k > 0) AS datum_impact".into()),
+                ("t2".into(), "SELECT COUNT(*) FROM (SELECT DISTINCT b.* FROM t1 a JOIN t2 b ON a.id = b.id WHERE b.k > 0) AS datum_impact".into()),
+            ])
+        );
+        assert_eq!(
+            all("DELETE t1, t2 FROM t1 JOIN t2 ON t1.id = t2.id WHERE t2.gone"),
+            Some(vec![
+                ("t1".into(), "SELECT COUNT(*) FROM (SELECT DISTINCT t1.* FROM t1 JOIN t2 ON t1.id = t2.id WHERE t2.gone) AS datum_impact".into()),
+                ("t2".into(), "SELECT COUNT(*) FROM (SELECT DISTINCT t2.* FROM t1 JOIN t2 ON t1.id = t2.id WHERE t2.gone) AS datum_impact".into()),
+            ])
+        );
+        let using = impact_queries("DELETE FROM a.*, `b` USING x AS a, y AS b WHERE a.id = b.id", Mysql).unwrap();
+        assert_eq!(using.iter().map(|q| q.table.as_str()).collect::<Vec<_>>(), ["x", "y"]);
+        assert!(using.iter().all(|q| q.op == WriteOp::Delete));
+        // 单目标与 impact_query 一致
+        assert_eq!(impact_queries("DELETE FROM t WHERE id = 1", Pg).unwrap(), vec![impact_query("DELETE FROM t WHERE id = 1", Pg).unwrap()]);
+
+        // 说不清的不预估:列不带限定名、目标不在联表里、同一张表两个别名、非 MySQL
+        assert_eq!(all("UPDATE t1 JOIN t2 ON t1.id = t2.id SET t1.a = 1, b = 2"), None);
+        assert_eq!(all("DELETE t1, x FROM t1 JOIN t2 ON t1.id = t2.id"), None);
+        assert_eq!(all("DELETE a, b FROM t a JOIN t b ON a.p = b.id"), None);
+        assert_eq!(impact_queries("DELETE t1, t2 FROM t1 JOIN t2 ON t1.id = t2.id", Pg), None);
+        assert_eq!(all("DELETE t1, t2 FROM t1 JOIN t2 ON t1.id = t2.id WHERE x = 1 /*! OR 1=1 */"), None);
     }
 
     #[test]

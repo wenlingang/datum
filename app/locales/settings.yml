@@ -1032,6 +1032,14 @@ risk:
     en: "Will affect %{count} rows"
     zh-CN: 将影响 %{count} 行
     zh-TW: 將影響 %{count} 列
+  impact_rows_tables:
+    en: "Will affect %{count} rows: %{detail}"
+    zh-CN: 将影响 %{count} 行:%{detail}
+    zh-TW: 將影響 %{count} 列:%{detail}
+  impact_table_part:
+    en: "%{table} %{count}"
+    zh-CN: "%{table} %{count} 行"
+    zh-TW: "%{table} %{count} 列"
   impact_zero:
     en: No rows match; nothing will change
     zh-CN: 没有匹配的行,不会改动数据
