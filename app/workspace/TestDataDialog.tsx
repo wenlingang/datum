@@ -467,6 +467,18 @@ function TestDataForm(props: { connId: string; table: string }) {
                 onPress={() => void askAi()}
               />
             </View>
+            {/* 行数 / 种子填错时说明原因(红框本身看不出要填什么) */}
+            <If when={rows() === null || seed() === null}>
+              <ErrorText
+                testID="testdata-input-error"
+                size="xs"
+                text={
+                  rows() === null
+                    ? t("testdata.rows_invalid", { max: MAX_ROWS.toLocaleString() })
+                    : t("testdata.seed_invalid")
+                }
+              />
+            </If>
             <If when={aiNote()}>
               {(n) => (
                 <If

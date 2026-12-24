@@ -348,15 +348,14 @@ async fn copy_table(job: &Job, i: usize, src: &mut Session, dst: &mut Session, t
     let d = dst.dialect();
     let created = tp.action != Action::Append;
     if d == Dialect::Mysql {
-        // MySQL 的 DDL 不能回滚:旧表到这张表开始复制时才删
-        if let Some(drop) = &tp.ddl.drop {
-            dst.exec(drop).await?;
+        if let Some((tmp, create_tmp)) = &tp.ddl.staging {
+            return copy_via_staging(job, i, src, dst, tp, opts, tmp, create_tmp).await;
         }
         if let Some(c) = &tp.ddl.create {
             dst.exec(c).await?;
         }
         if let Err(e) = dst.exec("START TRANSACTION").await {
-            drop_created(dst, tp, created).await;
+            drop_created(dst, &tp.target, created).await;
             return Err(e);
         }
     } else {
@@ -376,7 +375,7 @@ async fn copy_table(job: &Job, i: usize, src: &mut Session, dst: &mut Session, t
             }
         }
     }
-    let result = stream_rows(job, i, src, dst, tp, opts).await;
+    let result = stream_rows(job, i, src, dst, tp, &tp.target, opts).await;
     let result = match result {
         Ok(n) => dst.exec("COMMIT").await.map(|_| n),
         Err(e) => Err(e),
@@ -384,16 +383,61 @@ async fn copy_table(job: &Job, i: usize, src: &mut Session, dst: &mut Session, t
     if result.is_err() {
         let _ = dst.exec("ROLLBACK").await;
         if d == Dialect::Mysql {
-            drop_created(dst, tp, created).await;
+            drop_created(dst, &tp.target, created).await;
         }
     }
     result
 }
 
-/// MySQL 的建表已经提交:这张表失败时删掉它(本来不存在或已被删除重建)。
-async fn drop_created(dst: &mut Session, tp: &TablePlan, created: bool) {
+/// MySQL 删除重建已有的表:数据先写进临时表,全部提交后才删旧表、把临时表改名换上。
+/// 复制出错或取消只删临时表,旧表不动;删旧表失败(例如被别的表的外键引用)也一样。
+#[allow(clippy::too_many_arguments)]
+async fn copy_via_staging(
+    job: &Job,
+    i: usize,
+    src: &mut Session,
+    dst: &mut Session,
+    tp: &TablePlan,
+    opts: &Options,
+    tmp: &str,
+    create_tmp: &str,
+) -> AppResult<u64> {
+    let m = Dialect::Mysql;
+    // 上次中断留下的同名临时表
+    dst.exec(&format!("DROP TABLE IF EXISTS {}", ident(tmp, m))).await?;
+    dst.exec(create_tmp).await?;
+    let result = async {
+        dst.exec("START TRANSACTION").await?;
+        let n = stream_rows(job, i, src, dst, tp, tmp, opts).await?;
+        dst.exec("COMMIT").await?;
+        if job.cancelled() {
+            return Err(cancelled_err());
+        }
+        if let Some(drop) = &tp.ddl.drop {
+            dst.exec(drop).await?;
+        }
+        Ok(n)
+    }
+    .await;
+    let n = match result {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = dst.exec("ROLLBACK").await;
+            drop_created(dst, tmp, true).await;
+            return Err(e);
+        }
+    };
+    // 旧表已删,改名失败时数据留在临时表里,报错里带上表名
+    dst.exec(&format!("RENAME TABLE {} TO {}", ident(tmp, m), ident(&tp.target, m)))
+        .await
+        .map_err(|e| AppError::new(ErrorKind::Query, t!("core.transfer.staging_rename_failed", table = tmp, error = e.display())))?;
+    Ok(n)
+}
+
+/// MySQL 的建表已经提交:这张表失败时删掉它(本来不存在、已被删除重建,或是临时表)。
+async fn drop_created(dst: &mut Session, table: &str, created: bool) {
     if created {
-        let _ = dst.exec(&format!("DROP TABLE IF EXISTS {}", ident(&tp.target, Dialect::Mysql))).await;
+        let _ = dst.exec(&format!("DROP TABLE IF EXISTS {}", ident(table, Dialect::Mysql))).await;
     }
 }
 
@@ -482,7 +526,7 @@ fn key_literal(v: &Option<String>, conv: Option<Conv>, sd: Dialect) -> String {
 }
 
 /// 分批读源表、写目标表。返回写成 NULL 的值的个数。
-async fn stream_rows(job: &Job, i: usize, src: &mut Session, dst: &mut Session, tp: &TablePlan, opts: &Options) -> AppResult<u64> {
+async fn stream_rows(job: &Job, i: usize, src: &mut Session, dst: &mut Session, tp: &TablePlan, into: &str, opts: &Options) -> AppResult<u64> {
     let sd = src.dialect();
     let d = dst.dialect();
     let cols: Vec<&ColumnPlan> = tp.columns.iter().filter(|c| !c.skipped).collect();
@@ -495,7 +539,7 @@ async fn stream_rows(job: &Job, i: usize, src: &mut Session, dst: &mut Session, 
         if job.cancelled() {
             return Err(cancelled_err());
         }
-        let (stmts, n) = insert_statements(sd, d, &tp.target, &cols, rows);
+        let (stmts, n) = insert_statements(sd, d, into, &cols, rows);
         for s in &stmts {
             dst.exec(s).await?;
         }
