@@ -13,18 +13,41 @@ import { FS } from "../ui/text";
 /** SQL 框最多显示的行数;超过时框内滚动,并提示还有没显示的部分。 */
 const MAX_ROWS = 10;
 /** 按 560 宽的弹窗、13px 等宽字估一行能放的字符数,往少里估:宁可框高一些,也不能把内容藏在框外。 */
-const ROW_CHARS = 56;
+const ROW_CHARS = 52;
 
-/** 开着自动换行时 SQL 实际占的行数:长行(包括夹了一长串空格的行)按折行后的行数算,全角字符按两个宽度。 */
+/** 字符的显示宽度:全角按 2,制表符按 4。 */
+function charWidth(c: number): number {
+  return c > 0x7f ? 2 : c === 9 ? 4 : 1;
+}
+
+/** 开着自动换行时 SQL 实际占的行数:按词折行(放不下的词整个挪到下一行,超长的词再硬切),
+ *  一长串空格同样占宽度。往多里估。 */
 function sqlRows(sql: string): number {
   let rows = 0;
   for (const line of sql.split("\n")) {
-    let width = 0;
-    for (let i = 0; i < line.length; i++) {
-      const c = line.charCodeAt(i);
-      width += c > 0x7f ? 2 : c === 9 ? 4 : 1;
+    let used = 0;
+    let lineRows = 1;
+    // 按空白切成「词 + 其后的空白」,逐个往行里放
+    for (const piece of line.match(/\S*\s*/g) ?? []) {
+      if (!piece) continue;
+      let word = 0;
+      let space = 0;
+      for (let i = 0; i < piece.length; i++) {
+        const c = piece.charCodeAt(i);
+        if (c === 32 || c === 9) space += charWidth(c);
+        else word += charWidth(c);
+      }
+      if (used > 0 && used + word > ROW_CHARS) {
+        lineRows++;
+        used = 0;
+      }
+      used += word + space;
+      while (used > ROW_CHARS) {
+        lineRows++;
+        used -= ROW_CHARS;
+      }
     }
-    rows += Math.max(1, Math.ceil(width / ROW_CHARS));
+    rows += lineRows;
   }
   return rows;
 }
