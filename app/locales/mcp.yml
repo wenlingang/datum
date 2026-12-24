@@ -53,6 +53,10 @@ mcp:
     en: "About %{count} rows affected"
     zh-CN: "预计影响 %{count} 行"
     zh-TW: "預計影響 %{count} 列"
+  confirm_long:
+    en: The statement is long; scroll to read all of it before running
+    zh-CN: 语句较长,请滚动看完全部内容再执行
+    zh-TW: 語句較長,請捲動看完全部內容再執行
   confirm_timeout:
     en: Rejected automatically after 60 seconds without a response
     zh-CN: 60 秒内不处理按拒绝

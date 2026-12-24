@@ -10,9 +10,29 @@ import { mcpQueue, respondMcp } from "../store/mcp";
 import { EnvBadge, Icon } from "../ui/kit";
 import { FS } from "../ui/text";
 
+/** SQL 框最多显示的行数;超过时框内滚动,并提示还有没显示的部分。 */
+const MAX_ROWS = 10;
+/** 按 560 宽的弹窗、13px 等宽字估一行能放的字符数,往少里估:宁可框高一些,也不能把内容藏在框外。 */
+const ROW_CHARS = 56;
+
+/** 开着自动换行时 SQL 实际占的行数:长行(包括夹了一长串空格的行)按折行后的行数算,全角字符按两个宽度。 */
+function sqlRows(sql: string): number {
+  let rows = 0;
+  for (const line of sql.split("\n")) {
+    let width = 0;
+    for (let i = 0; i < line.length; i++) {
+      const c = line.charCodeAt(i);
+      width += c > 0x7f ? 2 : c === 9 ? 4 : 1;
+    }
+    rows += Math.max(1, Math.ceil(width / ROW_CHARS));
+  }
+  return rows;
+}
+
 function Body(props: { r: McpRequest }) {
   const r = () => props.r;
-  const lines = () => Math.min(10, Math.max(1, r().sql.split("\n").length));
+  const rows = () => sqlRows(r().sql);
+  const lines = () => Math.min(MAX_ROWS, rows());
   return (
     <View class="min-h-0 shrink gap-3">
       <View class="flex-row flex-wrap items-center gap-1.5">
@@ -60,6 +80,14 @@ function Body(props: { r: McpRequest }) {
           language="sql"
           fontSize={13}
         />
+        <If when={rows() > MAX_ROWS}>
+          <View class="flex-row items-center gap-1.5 border-t border-border bg-background px-2.5 py-2">
+            <Icon name="triangle-alert" size={12} color="warning" />
+            <Text testID="mcp-confirm-long" class={`${FS.xs} text-warning`}>
+              {t("mcp.confirm_long")}
+            </Text>
+          </View>
+        </If>
         <If when={r().affected !== null}>
           <View class="flex-row items-center gap-1.5 border-t border-border bg-background px-2.5 py-2">
             <Icon name="table" size={12} color="muted-foreground" />
