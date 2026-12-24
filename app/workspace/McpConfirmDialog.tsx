@@ -21,12 +21,21 @@ function charWidth(c: number): number {
 }
 
 /** 开着自动换行时 SQL 实际占的行数:按词折行(放不下的词整个挪到下一行,超长的词再硬切),
- *  一长串空格同样占宽度。往多里估。 */
+ *  一长串空格同样占宽度;续行可能带悬挂缩进,按缩进后剩下的宽度算。往多里估。 */
 function sqlRows(sql: string): number {
   let rows = 0;
-  for (const line of sql.split("\n")) {
+  // 编辑器可能认作换行的字符都算换行(多算行只会让框更高)
+  for (const line of sql.split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/)) {
+    const indent = (line.match(/^[ \t]*/)?.[0] ?? "").split("").reduce((w, ch) => w + charWidth(ch.charCodeAt(0)), 0);
+    // 续行的可用宽度:扣掉悬挂缩进,但不少于半行
+    const rest = Math.max(Math.floor(ROW_CHARS / 2), ROW_CHARS - indent);
+    let cap = ROW_CHARS;
     let used = 0;
     let lineRows = 1;
+    const wrap = () => {
+      lineRows++;
+      cap = rest;
+    };
     // 按空白切成「词 + 其后的空白」,逐个往行里放
     for (const piece of line.match(/\S*\s*/g) ?? []) {
       if (!piece) continue;
@@ -37,14 +46,14 @@ function sqlRows(sql: string): number {
         if (c === 32 || c === 9) space += charWidth(c);
         else word += charWidth(c);
       }
-      if (used > 0 && used + word > ROW_CHARS) {
-        lineRows++;
+      if (used > 0 && used + word > cap) {
+        wrap();
         used = 0;
       }
       used += word + space;
-      while (used > ROW_CHARS) {
-        lineRows++;
-        used -= ROW_CHARS;
+      while (used > cap) {
+        used -= cap;
+        wrap();
       }
     }
     rows += lineRows;
