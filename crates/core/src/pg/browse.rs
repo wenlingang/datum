@@ -43,12 +43,30 @@ pub async fn list_databases(pool: &PgPool, id: &str) -> AppResult<Vec<String>> {
         .collect())
 }
 
-/// 列出 public schema 下的表名。
+/// 表名的 regclass 表达式。不带 schema 时按 search_path 解析,和打开、编辑表时不带 schema 的 SQL 指向同一张表。
+pub fn regclass(table: &str) -> String {
+    regclass_in(None, table)
+}
+
+/// 同 [`regclass`],显式给了 schema 时就用它。
+pub fn regclass_in(schema: Option<&str>, table: &str) -> String {
+    use crate::sql::{Dialect, build};
+    let name = match schema {
+        Some(s) => format!("{}.{}", build::ident(s, Dialect::Pg), build::ident(table, Dialect::Pg)),
+        None => build::ident(table, Dialect::Pg),
+    };
+    format!("{}::regclass", build::literal(&name, Dialect::Pg))
+}
+
+/// 列出 search_path 上可见的表:和不带 schema 的 SQL 能直接访问的范围一致(默认就是 public;
+/// 同名表只取 search_path 里靠前的那张)。系统 schema 和临时表不列。
 pub async fn list_tables(pool: &PgPool, id: &str) -> AppResult<Vec<String>> {
     let r = pool
         .query_meta(
             id,
-            "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename",
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid) \
+             AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' ORDER BY c.relname",
             None,
         )
         .await?;
@@ -65,11 +83,13 @@ fn truthy(cell: Option<&Option<String>>) -> bool {
 
 /// 表详情:列定义(名/类型/默认值/注释/非空/主键) + 索引(名/列/主键/唯一)。
 pub async fn table_detail(pool: &PgPool, id: &str, table: &str) -> AppResult<TableDetail> {
+    table_detail_in(pool, id, None, table).await
+}
+
+/// 同 [`table_detail`],可显式指定 schema。
+pub async fn table_detail_in(pool: &PgPool, id: &str, schema: Option<&str>, table: &str) -> AppResult<TableDetail> {
     // 表名里的单引号也要转义,否则带 ' 的表打不开(也不能让表名拼出别的 SQL)
-    let reg = format!(
-        "{}::regclass",
-        crate::sql::build::literal(&format!("public.\"{}\"", table.replace('"', "\"\"")), crate::sql::Dialect::Pg)
-    );
+    let reg = regclass_in(schema, table);
 
     let cols_sql = format!(
         "SELECT a.attname, format_type(a.atttypid, a.atttypmod), \
