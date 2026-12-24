@@ -197,3 +197,119 @@ async fn pg_roundtrip_in_user_schema() {
     assert!(!comp.columns["orders"].iter().any(|c| c.name == "wrong_col"), "{:?}", comp.columns["orders"]);
     assert!(comp.foreign_keys.iter().any(|f| f.table == "refunds"), "{:?}", comp.foreign_keys);
 }
+
+/// CHECK 约束、序列、函数与存储过程:源库与目标库各有不同,执行脚本后再对比只剩注释掉的删除项与需手动执行的定义。
+async fn programs_roundtrip(st: &AppState, kind: DbKind, src: &str, dst: &str) {
+    // 两边都有 accounts;源库多一条 CHECK,目标库独有另一条(约束名相同、表达式不同)
+    // 带引号字面量的 CHECK(MySQL 的 information_schema 里多转义一层)、CASE 表达式(PG 美化输出会换行)
+    exec(st, kind, src, "CREATE TABLE accounts (id INT PRIMARY KEY, balance INT, tier TEXT, \
+        CONSTRAINT balance_ok CHECK (balance >= 0), CONSTRAINT tier_ok CHECK (tier IN ('a', 'it''s', 'b\\\\c')), \
+        CONSTRAINT tier_case CHECK (CASE WHEN tier = 'a' THEN 1 ELSE 0 END + balance >= 0))").await;
+    exec(st, kind, dst, "CREATE TABLE accounts (id INT PRIMARY KEY, balance INT, tier TEXT, CONSTRAINT balance_ok CHECK (balance > -100))").await;
+    // 只在源库的新表带 CHECK(PG 的建表语句是合成的,要另外补上)
+    exec(st, kind, src, "CREATE TABLE fees (id INT PRIMARY KEY, rate INT CHECK (rate BETWEEN 0 AND 100))").await;
+    match kind {
+        DbKind::Pg => {
+            exec(st, kind, src, "CREATE SEQUENCE invoice_no START 1000 INCREMENT 2").await;
+            exec(st, kind, src, "CREATE SEQUENCE shared_seq MAXVALUE 500").await;
+            exec(st, kind, dst, "CREATE SEQUENCE shared_seq MAXVALUE 900").await;
+            exec(st, kind, dst, "CREATE SEQUENCE old_seq").await;
+            // serial 自带的序列不单独比较
+            exec(st, kind, src, "CREATE TABLE logs (id SERIAL PRIMARY KEY)").await;
+            exec(st, kind, src, "CREATE FUNCTION add_one(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT x + 1 $$").await;
+            exec(st, kind, dst, "CREATE FUNCTION add_one(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT x + 2 $$").await;
+            exec(st, kind, src, "CREATE FUNCTION add_one(x bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT x + 1 $$").await;
+            exec(st, kind, src, "CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.balance := 0; RETURN NEW; END $$").await;
+            exec(st, kind, dst, "CREATE PROCEDURE old_proc() LANGUAGE sql AS $$ SELECT 1 $$").await;
+        }
+        DbKind::Mysql => {
+            exec(st, kind, src, "CREATE FUNCTION add_one(x INT) RETURNS INT DETERMINISTIC RETURN x + 1").await;
+            exec(st, kind, dst, "CREATE FUNCTION add_one(x INT) RETURNS INT DETERMINISTIC RETURN x + 2").await;
+            exec(st, kind, src, "CREATE PROCEDURE touch() BEGIN SELECT 1; SELECT 2; END").await;
+            exec(st, kind, dst, "CREATE PROCEDURE old_proc() SELECT 1").await;
+        }
+        _ => unreachable!(),
+    }
+
+    let r = schema_diff::compare(st, &kind, src, dst).await.unwrap();
+    eprintln!("{kind:?} programs script:\n{}", r.sql);
+    let names: Vec<(&str, &str, &str)> = r.tables.iter().map(|t| (t.kind, t.name.as_str(), t.status)).collect();
+    let accounts = r.tables.iter().find(|t| t.name == "accounts").expect("accounts 有 CHECK 差异");
+    assert_eq!(accounts.changes.len(), 4, "{:?}", accounts.changes);
+    assert!(r.sql.contains("-- ALTER TABLE"), "目标库独有的 CHECK 只给注释掉的删除:{}", r.sql);
+    assert!(!r.sql.contains("ADD CONSTRAINT `balance_ok`") && !r.sql.contains("ADD CONSTRAINT \"balance_ok\""), "重名时不带名字加");
+    match kind {
+        DbKind::Pg => {
+            assert!(names.contains(&("sequence", "invoice_no", "added")), "{names:?}");
+            assert!(names.contains(&("sequence", "shared_seq", "changed")), "{names:?}");
+            assert!(names.contains(&("sequence", "old_seq", "removed")), "{names:?}");
+            assert!(!names.iter().any(|(k, n, _)| *k == "sequence" && n.starts_with("logs")), "{names:?}");
+            assert!(names.contains(&("routine", "add_one(integer)", "changed")), "{names:?}");
+            assert!(names.contains(&("routine", "add_one(bigint)", "added")), "{names:?}");
+            assert!(names.contains(&("routine", "touch()", "added")), "{names:?}");
+            assert!(names.contains(&("routine", "old_proc()", "removed")), "{names:?}");
+            // 序列排在表之前
+            let seq_at = r.sql.find("CREATE SEQUENCE").unwrap();
+            assert!(seq_at < r.sql.find("CREATE TABLE").unwrap(), "{}", r.sql);
+        }
+        _ => {
+            assert!(names.contains(&("routine", "add_one", "changed")), "{names:?}");
+            assert!(names.contains(&("routine", "touch", "added")), "{names:?}");
+            assert!(names.contains(&("routine", "old_proc", "removed")), "{names:?}");
+            assert!(!r.sql.contains("DEFINER"), "{}", r.sql);
+        }
+    }
+    apply(st, kind, dst, &r.sql).await;
+
+    let again = schema_diff::compare(st, &kind, src, dst).await.unwrap();
+    let left: Vec<(&str, &str, &str)> = again.tables.iter().map(|t| (t.kind, t.name.as_str(), t.status)).collect();
+    eprintln!("{kind:?} left: {left:?}");
+    assert!(!left.iter().any(|(_, n, _)| *n == "fees"), "新表连同 CHECK 已建好:{left:?}");
+    let accounts = again.tables.iter().find(|t| t.name == "accounts").expect("目标库独有的 CHECK 还在");
+    assert_eq!(accounts.changes.len(), 1, "{:?}", accounts.changes);
+    match kind {
+        DbKind::Pg => {
+            assert!(!left.iter().any(|(k, _, s)| *k == "sequence" && *s != "removed"), "{left:?}");
+            assert!(left.contains(&("sequence", "old_seq", "removed")));
+            // 单条语句的函数已执行;plpgsql 的函数体有分号,要手动执行
+            assert!(!left.iter().any(|(_, n, _)| n.starts_with("add_one")), "{left:?}");
+            assert!(left.contains(&("routine", "touch()", "added")), "{left:?}");
+            assert!(left.contains(&("routine", "old_proc()", "removed")), "{left:?}");
+        }
+        _ => {
+            assert!(!left.iter().any(|(_, n, _)| *n == "add_one"), "{left:?}");
+            assert!(left.contains(&("routine", "touch", "added")), "{left:?}");
+            assert!(left.contains(&("routine", "old_proc", "removed")), "{left:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn pg_programs() {
+    let Some(port) = std::env::var("DATUM_DIAG_PG").ok().and_then(|p| p.parse().ok()) else { return };
+    let st = state();
+    let boot = connect(&st, DbKind::Pg, port, "postgres", "postgres", None).await;
+    for db in ["sd_pr_src", "sd_pr_dst"] {
+        exec(&st, DbKind::Pg, &boot, &format!("DROP DATABASE IF EXISTS {db}")).await;
+        exec(&st, DbKind::Pg, &boot, &format!("CREATE DATABASE {db}")).await;
+    }
+    let src = connect(&st, DbKind::Pg, port, "postgres", "sd_pr_src", None).await;
+    let dst = connect(&st, DbKind::Pg, port, "postgres", "sd_pr_dst", None).await;
+    programs_roundtrip(&st, DbKind::Pg, &src, &dst).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn mysql_programs() {
+    let Some(port) = std::env::var("DATUM_DIAG_MYSQL").ok().and_then(|p| p.parse().ok()) else { return };
+    let st = state();
+    let boot = connect(&st, DbKind::Mysql, port, "root", "", None).await;
+    for db in ["sd_pr_src", "sd_pr_dst"] {
+        exec(&st, DbKind::Mysql, &boot, &format!("DROP DATABASE IF EXISTS {db}")).await;
+        exec(&st, DbKind::Mysql, &boot, &format!("CREATE DATABASE {db}")).await;
+    }
+    let src = connect(&st, DbKind::Mysql, port, "root", "sd_pr_src", None).await;
+    let dst = connect(&st, DbKind::Mysql, port, "root", "sd_pr_dst", None).await;
+    programs_roundtrip(&st, DbKind::Mysql, &src, &dst).await;
+}

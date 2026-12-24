@@ -2085,6 +2085,14 @@ sdiff:
     en: Trigger
     zh-CN: 触发器
     zh-TW: 觸發器
+  kind_sequence:
+    en: Sequence
+    zh-CN: 序列
+    zh-TW: 序列
+  kind_routine:
+    en: Routine
+    zh-CN: 函数
+    zh-TW: 函式
   status_added:
     en: New
     zh-CN: 新增

@@ -2,7 +2,8 @@
 //! (让「目标库」与「源库」一致)。
 //!
 //! 比较:表的增删;列的增删、类型、非空、默认值、注释;索引的增删(主键只提示,不自动改);
-//! 外键(按列与引用对齐,不看约束名);表注释;视图与触发器的增删改。
+//! 外键(按列与引用对齐,不看约束名);CHECK 约束(PG / MySQL,按表达式对齐,不看约束名);表注释;
+//! 视图与触发器的增删改;PG 的独立序列(不含 serial / identity 自带的);函数与存储过程(PG / MySQL)。
 //! 脚本里删除类语句(删表、删列、删索引、删外键、删视图 / 触发器)一律注释掉,确认后再取消注释;
 //! 只有「改视图 / 触发器」需要的先删后建是可执行的(不丢数据)。
 //! SQLite 不支持修改列定义与追加外键,写成注释说明需要重建表;
@@ -24,7 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TableDiff {
-    /// table / view / trigger
+    /// table / view / trigger / sequence / routine
     pub kind: &'static str,
     pub name: String,
     /// added:只在源库;removed:只在目标库;changed:两边都有但不同
@@ -193,7 +194,25 @@ pub struct Trigger {
     pub sql: String,
 }
 
-/// 表以外的结构:视图、触发器、外键、表注释。
+/// CHECK 约束。`def` 是完整的 `CHECK (…)`;比较时只看 `def`(自动生成的约束名两个库里常不同)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub def: String,
+}
+
+/// 函数或存储过程。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routine {
+    /// FUNCTION / PROCEDURE
+    pub kind: &'static str,
+    /// 给人看的名字,也是 DROP 的对象:PG 为 regprocedure 文本(已按需加引号,带参数类型),MySQL 为名字
+    pub name: String,
+    /// 完整的建立语句(PG 为 CREATE OR REPLACE …;MySQL 去掉了 DEFINER)
+    pub sql: String,
+}
+
+/// 表以外的结构:视图、触发器、外键、CHECK 约束、表注释、序列、函数与存储过程。
 #[derive(Debug, Clone, Default)]
 pub struct Extras {
     /// 视图名 → 定义(PG / MySQL 为 SELECT 部分;SQLite 为完整的 CREATE VIEW)
@@ -203,6 +222,12 @@ pub struct Extras {
     pub fks: BTreeMap<String, Vec<Fk>>,
     /// 表名 → 表注释(没有的不出现)
     pub table_comments: BTreeMap<String, String>,
+    /// 表名 → CHECK 约束(PG / MySQL;SQLite 的写在建表语句里,改动走重建表,不单独比较)
+    pub checks: BTreeMap<String, Vec<Check>>,
+    /// PG 独立序列名 → 选项(`AS bigint INCREMENT BY 1 …`);serial / identity 列自带的随表走,不在这里
+    pub sequences: BTreeMap<String, String>,
+    /// 函数与存储过程:PG 键为签名(重载各算一个),MySQL 键为 `FUNCTION name` / `PROCEDURE name`
+    pub routines: BTreeMap<String, Routine>,
     /// SQLite:表名 → 表的现状(原始建表语句、相关对象等),生成重建表脚本用;只为目标库读取
     pub sqlite_tables: BTreeMap<String, sqlite_alter::TableSnapshot>,
 }
@@ -234,6 +259,96 @@ fn table_comment_sql(table: &str, comment: Option<&str>, d: Dialect) -> Option<S
         Dialect::Mysql => Some(format!("ALTER TABLE {tq} COMMENT = {};", literal(comment.unwrap_or(""), d))),
         Dialect::Sqlite => None,
     }
+}
+
+fn check_add_sql(table: &str, c: &Check, taken: &[Check], d: Dialect) -> String {
+    // 目标库里同名的约束(表达式不同,会被列为「只在目标库」且删除语句是注释)还在:不带名字加,免得重名报错
+    if c.name.is_empty() || taken.iter().any(|o| norm(&o.name) == norm(&c.name)) {
+        format!("ALTER TABLE {} ADD {};", ident(table, d), c.def)
+    } else {
+        format!("ALTER TABLE {} ADD CONSTRAINT {} {};", ident(table, d), ident(&c.name, d), c.def)
+    }
+}
+
+/// 有分号的定义(函数体多条语句)不能放进按分号切分执行的脚本:整段注释,手动执行。
+fn routine_block(stmt: &str) -> Vec<String> {
+    let stmt = format!("{};", stmt.trim().trim_end_matches(';').trim_end());
+    if single_statement(&stmt) {
+        vec![stmt]
+    } else {
+        vec![format!("-- {}", comment_text(&t!("core.diff.routine_manual"))), commented(&stmt)]
+    }
+}
+
+/// 序列、函数与存储过程的差异 → (报告条目, 序列脚本块, 函数脚本块)。
+/// 序列放在脚本最前(新表的默认值可能用到),函数放在视图与触发器之前(它们可能调用函数)。
+fn diff_programs(src: &Extras, dst: &Extras, d: Dialect) -> (Vec<TableDiff>, Vec<String>, Vec<String>) {
+    let mut items = vec![];
+    let (mut seq_blocks, mut fn_blocks) = (vec![], vec![]);
+    let entry = |kind, name: &str, status, change: String| TableDiff { kind, name: name.to_string(), status, changes: vec![change] };
+
+    for (name, def) in &src.sequences {
+        let header = format!("-- {} {}", t!("core.diff.sequence"), comment_text(name));
+        match dst.sequences.get(name) {
+            Some(o) if o == def => {}
+            Some(o) => {
+                items.push(entry("sequence", name, "changed", t!("core.diff.sequence_changed", from = o, to = def).to_string()));
+                seq_blocks.push(format!("{header}\n{}", checked(format!("ALTER SEQUENCE {} {def};", ident(name, d))).join("\n")));
+            }
+            None => {
+                items.push(entry("sequence", name, "added", t!("core.diff.sequence_added").to_string()));
+                seq_blocks.push(format!("{header}\n{}", checked(format!("CREATE SEQUENCE {} {def};", ident(name, d))).join("\n")));
+            }
+        }
+    }
+    for name in dst.sequences.keys().filter(|n| !src.sequences.contains_key(*n)) {
+        items.push(entry("sequence", name, "removed", t!("core.diff.sequence_removed").to_string()));
+        seq_blocks.push(format!(
+            "-- {} {}\n{}",
+            t!("core.diff.sequence"),
+            comment_text(name),
+            commented(&format!("DROP SEQUENCE {};", ident(name, d)))
+        ));
+    }
+
+    let drop_routine = |r: &Routine| match d {
+        // regprocedure 文本已按需加引号并带参数类型(重载靠它区分)
+        Dialect::Pg => format!("DROP {} {};", r.kind, r.name),
+        _ => format!("DROP {} {};", r.kind, ident(&r.name, d)),
+    };
+    for (key, r) in &src.routines {
+        let header = format!("-- {} {}", t!("core.diff.routine"), comment_text(&r.name));
+        match dst.routines.get(key) {
+            _ if r.sql.is_empty() => {}
+            Some(o) if o.sql.is_empty() || squash(&o.sql) == squash(&r.sql) => {}
+            found => {
+                let mut sql = vec![header];
+                let create = routine_block(&r.sql);
+                let manual = create.len() > 1;
+                if let Some(o) = found {
+                    items.push(entry("routine", &r.name, "changed", t!("core.diff.routine_changed").to_string()));
+                    // PG 用 CREATE OR REPLACE 原地替换;MySQL 没有,先删后建(新定义要手动执行时删除也注释)
+                    if d == Dialect::Mysql {
+                        let drop = drop_routine(o);
+                        sql.push(if manual { commented(&drop) } else { drop });
+                    } else {
+                        // 返回类型、参数名变了时 CREATE OR REPLACE 会报错:给出注释掉的 DROP,需要时先执行
+                        sql.push(format!("-- {}", comment_text(&t!("core.diff.routine_replace"))));
+                        sql.push(commented(&drop_routine(o)));
+                    }
+                } else {
+                    items.push(entry("routine", &r.name, "added", t!("core.diff.routine_added").to_string()));
+                }
+                sql.extend(create);
+                fn_blocks.push(sql.join("\n"));
+            }
+        }
+    }
+    for (_, r) in dst.routines.iter().filter(|(k, _)| !src.routines.contains_key(*k)) {
+        items.push(entry("routine", &r.name, "removed", t!("core.diff.routine_removed").to_string()));
+        fn_blocks.push(format!("-- {} {}\n{}", t!("core.diff.routine"), comment_text(&r.name), commented(&drop_routine(r))));
+    }
+    (items, seq_blocks, fn_blocks)
 }
 
 /// 视图与触发器的差异 → (报告条目, 脚本块)。
@@ -572,6 +687,23 @@ fn diff_table(
         sql.push(commented(&o.drop_sql(name, d)));
     }
 
+    // CHECK 约束:按表达式对齐(不看约束名)
+    let no_checks = vec![];
+    let src_ck = sx.checks.get(name).unwrap_or(&no_checks);
+    let dst_ck = dx.checks.get(name).unwrap_or(&no_checks);
+    let mut added: Vec<&Check> = src_ck.iter().filter(|c| !dst_ck.iter().any(|o| squash(&o.def) == squash(&c.def))).collect();
+    // 带名字的先加:不带名字加的会拿到自动名(如 t_chk_2),可能占掉后面要用的名字
+    added.sort_by_key(|c| c.name.is_empty() || dst_ck.iter().any(|o| norm(&o.name) == norm(&c.name)));
+    for c in added {
+        notes.push(t!("core.diff.check_added", def = c.def).to_string());
+        // 表达式可能跨行(PG 输出 CASE 时换行):只拦多条语句
+        sql.extend(checked_block(&check_add_sql(name, c, dst_ck, d), &t!("core.diff.suspicious")));
+    }
+    for o in dst_ck.iter().filter(|o| !src_ck.iter().any(|c| squash(&c.def) == squash(&o.def))) {
+        notes.push(t!("core.diff.check_removed", def = o.def).to_string());
+        sql.push(commented(&format!("ALTER TABLE {tq} DROP CONSTRAINT {};", ident(&o.name, d))));
+    }
+
     // 表注释
     let (sc, dc) = (sx.table_comments.get(name).map(String::as_str), dx.table_comments.get(name).map(String::as_str));
     let (sc, dc) = (sc.map(str::trim).filter(|c| !c.is_empty()), dc.map(str::trim).filter(|c| !c.is_empty()));
@@ -601,6 +733,14 @@ fn drop_index(i: &IndexInfo, table: &str, d: Dialect) -> String {
     }
 }
 
+/// PG 列默认值 `nextval('名字'::regclass)` 里的序列名;只认不带引号的普通名字,独立序列(会单独建)不算。
+fn serial_sequence(default: &str, sx: &Extras) -> Option<String> {
+    let name = default.trim().strip_prefix("nextval('")?.strip_suffix("'::regclass)")?;
+    let plain = name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    (plain && !sx.sequences.contains_key(name)).then(|| name.to_string())
+}
+
 /// 纯函数:比较两份结构,生成报告与脚本。`create_sql` 给出源库里新表的建表语句。
 pub fn diff(
     source: &BTreeMap<String, TableDetail>,
@@ -625,6 +765,16 @@ pub fn diff(
                     changes: vec![t!("core.diff.table_added").to_string()],
                 });
                 let header = format!("-- {}", comment_text(name));
+                // PG 的 serial 列:默认值引用的序列随表走(不在独立序列里),合成的建表语句不会建它,先补上
+                let serial: Vec<(String, &str)> = if d == Dialect::Pg {
+                    src.columns
+                        .iter()
+                        .filter_map(|c| Some((serial_sequence(c.default.as_deref()?, sx)?, c.name.as_str())))
+                        .collect()
+                } else {
+                    vec![]
+                };
+                let pre: String = serial.iter().map(|(seq, _)| format!("CREATE SEQUENCE IF NOT EXISTS {};\n", ident(seq, d))).collect();
                 match create_sql.get(name) {
                     // 建表语句本来就跨多行;只查引号外的分号(会拆出第二条语句),有就整段注释掉
                     Some(ddl) if !single_statement(ddl) => blocks.push(format!(
@@ -632,29 +782,41 @@ pub fn diff(
                         t!("core.diff.suspicious"),
                         commented(ddl.trim())
                     )),
-                    Some(ddl) => blocks.push(format!("{header}\n{};", ddl.trim().trim_end_matches(';'))),
+                    Some(ddl) => {
+                        let owned: String = serial
+                            .iter()
+                            .map(|(seq, col)| format!("\nALTER SEQUENCE {} OWNED BY {}.{};", ident(seq, d), ident(name, d), ident(col, d)))
+                            .collect();
+                        blocks.push(format!("{header}\n{pre}{};{owned}", ddl.trim().trim_end_matches(';')))
+                    }
                     None => blocks.push(format!("{header}\n-- {}", comment_text(&t!("core.diff.no_ddl", table = name)))),
                 }
-                // 合成的 PG 建表语句不带外键与注释:另外补上(MySQL 的 SHOW CREATE TABLE、SQLite 的原始建表语句都已包含)
+                // 合成的 PG 建表语句不带外键、CHECK 与注释:另外补上(MySQL 的 SHOW CREATE TABLE、SQLite 的原始建表语句都已包含)
                 if d == Dialect::Pg {
                     let tq = ident(name, d);
                     let mut extra = vec![];
                     if let Some(stmt) = sx.table_comments.get(name).and_then(|c| table_comment_sql(name, Some(c), d)) {
                         extra.extend(checked(stmt));
                     }
+                    for c in sx.checks.get(name).into_iter().flatten() {
+                        extra.extend(checked_block(&check_add_sql(name, c, &[], d), &t!("core.diff.suspicious")));
+                    }
                     for c in &src.columns {
                         if let Some(cm) = comment_of(&c.comment) {
                             extra.extend(checked(column_comment_sql(&tq, &ident(&c.name, d), Some(cm), d)));
                         }
                     }
+                    // 建表语句被注释(或没有)时表不会建出来,后面补的语句也一并注释
+                    let created = create_sql.get(name).is_some_and(|ddl| single_statement(ddl));
+                    let keep = |e: String| if created || e.starts_with("-- ") { e } else { commented(&e) };
                     if let Some(last) = blocks.last_mut() {
                         for e in extra {
                             last.push('\n');
-                            last.push_str(&e);
+                            last.push_str(&keep(e));
                         }
                     }
                     for f in sx.fks.get(name).into_iter().flatten() {
-                        late.extend(checked(f.add_sql(name, d)));
+                        late.extend(checked(f.add_sql(name, d)).into_iter().map(keep));
                     }
                 }
             }
@@ -683,8 +845,12 @@ pub fn diff(
     if !late.is_empty() {
         blocks.push(format!("-- {}\n{}", t!("core.diff.new_fks"), late.join("\n")));
     }
+    let (programs, seq_blocks, fn_blocks) = diff_programs(sx, dx, d);
     let (objects, object_blocks) = diff_objects(sx, dx, d);
+    tables.extend(programs);
     tables.extend(objects);
+    blocks.splice(0..0, seq_blocks);
+    blocks.extend(fn_blocks);
     blocks.extend(object_blocks);
     let sql = if blocks.is_empty() {
         format!("-- {}", t!("core.diff.identical"))
@@ -804,7 +970,105 @@ pub(crate) fn fks_from_rows(d: Dialect, rows: &Rows) -> BTreeMap<String, Vec<Fk>
     }
 }
 
-/// 视图、触发器、外键与表注释。
+/// PG 序列的一行(类型, 步长, 最小, 最大, 起始, 缓存, 循环)→ 规范的选项文本。
+/// 值来自系统表,仍按白名单 / 整数校验后再拼,异常的整条跳过。
+fn pg_sequence_def(r: &[Option<String>]) -> Option<String> {
+    let ty = cell(r, 1);
+    if !["smallint", "integer", "bigint"].contains(&ty.as_str()) {
+        return None;
+    }
+    let num = |i| cell(r, i).parse::<i64>().ok();
+    let cycle = match cell(r, 7).as_str() {
+        "true" | "t" => "CYCLE",
+        "false" | "f" => "NO CYCLE",
+        _ => return None,
+    };
+    Some(format!(
+        "AS {ty} INCREMENT BY {} MINVALUE {} MAXVALUE {} START WITH {} CACHE {} {cycle}",
+        num(2)?,
+        num(3)?,
+        num(4)?,
+        num(5)?,
+        num(6)?
+    ))
+}
+
+/// MySQL 的 `CREATE DEFINER=`u`@`h` FUNCTION …` 去掉 DEFINER(两个库的账号常不同,也不该照搬)。
+/// 认不出的写法原样返回。
+fn strip_definer(sql: &str) -> String {
+    let Some(rest) = sql.strip_prefix("CREATE DEFINER=") else { return sql.to_string() };
+    // 跳过一个用户名或主机名:`…`(`` 转义)、'…'(\' 与 '' 转义)或不带引号的词
+    fn skip(s: &str) -> Option<&str> {
+        let mut it = s.char_indices();
+        let (_, q) = it.next()?;
+        if q == '`' || q == '\'' {
+            let mut prev_escape = false;
+            let b = s.as_bytes();
+            let mut i = 1;
+            while i < b.len() {
+                let c = b[i] as char;
+                if q == '\'' && c == '\\' && !prev_escape {
+                    prev_escape = true;
+                    i += 1;
+                    continue;
+                }
+                if c == q && !prev_escape {
+                    if b.get(i + 1) == Some(&(q as u8)) {
+                        i += 2;
+                        continue;
+                    }
+                    return Some(&s[i + 1..]);
+                }
+                prev_escape = false;
+                i += 1;
+            }
+            None
+        } else {
+            let end = s.find(|c: char| c == '@' || c.is_whitespace()).unwrap_or(s.len());
+            Some(&s[end..])
+        }
+    }
+    let after_user = match skip(rest) {
+        Some(r) => r,
+        None => return sql.to_string(),
+    };
+    let after_host = match after_user.strip_prefix('@').and_then(skip) {
+        Some(r) => r,
+        None => after_user,
+    };
+    match after_host.strip_prefix(' ') {
+        Some(tail) if tail.starts_with("FUNCTION ") || tail.starts_with("PROCEDURE ") => format!("CREATE {tail}"),
+        _ => sql.to_string(),
+    }
+}
+
+/// 去掉一层反斜杠转义(`\'` 还原成 `'`,`\\` 还原成 `\`),其余原样。
+fn unescape_mysql_clause(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' && matches!(it.peek(), Some('\\') | Some('\'')) {
+            out.push(it.next().expect("peeked"));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 表 → CHECK 约束(行:表, 约束名, 完整的 CHECK (…))。
+fn group_checks(rows: &Rows) -> BTreeMap<String, Vec<Check>> {
+    let mut out: BTreeMap<String, Vec<Check>> = BTreeMap::new();
+    for r in rows {
+        let def = cell(r, 2);
+        if !def.is_empty() {
+            out.entry(cell(r, 0)).or_default().push(Check { name: cell(r, 1), def });
+        }
+    }
+    out
+}
+
+/// 视图、触发器、外键、CHECK 约束、表注释、序列、函数与存储过程。
 async fn extras(state: &AppState, kind: &DbKind, id: &str, d: Dialect) -> AppResult<Extras> {
     let mut x = Extras::default();
     match d {
@@ -823,6 +1087,43 @@ async fn extras(state: &AppState, kind: &DbKind, id: &str, d: Dialect) -> AppRes
                 JOIN pg_namespace n ON n.oid = c.relnamespace \
                 WHERE c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid) AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' AND obj_description(c.oid, 'pg_class') IS NOT NULL").await? {
                 x.table_comments.insert(cell(&r, 0), cell(&r, 1));
+            }
+            x.checks = group_checks(&rows(state, kind, id, "SELECT rel.relname, con.conname, pg_get_constraintdef(con.oid) \
+                FROM pg_constraint con JOIN pg_class rel ON rel.oid = con.conrelid JOIN pg_namespace ns ON ns.oid = rel.relnamespace \
+                WHERE con.contype = 'c' AND pg_table_is_visible(rel.oid) AND left(ns.nspname, 3) <> 'pg_' AND ns.nspname <> 'information_schema' \
+                ORDER BY 1, 2").await?);
+            // 独立序列(pg_sequence 从 PG 10 起有;更老的版本不比较序列)。serial / identity 自带的(依赖类型 a / i)
+            // 与扩展建的(e)不算
+            let seqs = rows(state, kind, id, "SELECT c.relname, format_type(s.seqtypid, NULL), s.seqincrement::text, s.seqmin::text, \
+                s.seqmax::text, s.seqstart::text, s.seqcache::text, s.seqcycle::text \
+                FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+                WHERE pg_table_is_visible(c.oid) AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
+                AND NOT EXISTS (SELECT 1 FROM pg_depend dep WHERE dep.classid = 'pg_class'::regclass AND dep.objid = c.oid AND dep.deptype IN ('a', 'i', 'e')) \
+                ORDER BY 1").await.unwrap_or_default();
+            for r in seqs {
+                if let Some(def) = pg_sequence_def(&r) {
+                    x.sequences.insert(cell(&r, 0), def);
+                }
+            }
+            // 函数与存储过程:不含聚合 / 窗口函数(pg_get_functiondef 不支持)和扩展建的;prokind 从 PG 11 起有
+            let filter = "pg_function_is_visible(p.oid) AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
+                AND NOT EXISTS (SELECT 1 FROM pg_depend dep WHERE dep.classid = 'pg_proc'::regclass AND dep.objid = p.oid AND dep.deptype = 'e')";
+            let new = format!("SELECT p.oid::regprocedure::text, CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, \
+                pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                WHERE p.prokind IN ('f', 'p') AND {filter} ORDER BY 1");
+            let old = format!("SELECT p.oid::regprocedure::text, 'FUNCTION', pg_get_functiondef(p.oid) \
+                FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                WHERE NOT p.proisagg AND NOT p.proiswindow AND {filter} ORDER BY 1");
+            let fns = match rows(state, kind, id, &new).await {
+                Ok(r) => r,
+                Err(_) => rows(state, kind, id, &old).await?,
+            };
+            for r in fns {
+                let kind = if cell(&r, 1) == "PROCEDURE" { "PROCEDURE" } else { "FUNCTION" };
+                let (name, sql) = (cell(&r, 0), cell(&r, 2));
+                if !sql.is_empty() {
+                    x.routines.insert(name.clone(), Routine { kind, name, sql });
+                }
             }
         }
         Dialect::Mysql => {
@@ -853,6 +1154,42 @@ async fn extras(state: &AppState, kind: &DbKind, id: &str, d: Dialect) -> AppRes
             for r in rows(state, kind, id, "SELECT TABLE_NAME, TABLE_COMMENT FROM information_schema.TABLES \
                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_COMMENT <> ''").await? {
                 x.table_comments.insert(cell(&r, 0), cell(&r, 1));
+            }
+            // CHECK 约束:MariaDB 的 CHECK_CONSTRAINTS 自带表名;MySQL 8.0.16+ 要关联 TABLE_CONSTRAINTS;
+            // 更老的版本没有这张表(也不执行 CHECK),不比较
+            let maria = "SELECT TABLE_NAME, CONSTRAINT_NAME, CONCAT('CHECK (', CHECK_CLAUSE, ')') FROM information_schema.CHECK_CONSTRAINTS \
+                WHERE CONSTRAINT_SCHEMA = DATABASE() ORDER BY 1, 2";
+            let mysql = "SELECT tc.TABLE_NAME, cc.CONSTRAINT_NAME, CONCAT('CHECK (', cc.CHECK_CLAUSE, ')') \
+                FROM information_schema.CHECK_CONSTRAINTS cc JOIN information_schema.TABLE_CONSTRAINTS tc \
+                  ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME AND tc.CONSTRAINT_TYPE = 'CHECK' \
+                WHERE cc.CONSTRAINT_SCHEMA = DATABASE() ORDER BY 1, 2";
+            let checks = match rows(state, kind, id, maria).await {
+                Ok(r) => r,
+                // MySQL 的 CHECK_CLAUSE 比 SHOW CREATE TABLE 多转义一层(' 成了 \',\ 成了 \\),还原后才能执行
+                Err(_) => {
+                    let mut r = rows(state, kind, id, mysql).await.unwrap_or_default();
+                    for row in &mut r {
+                        if let Some(Some(def)) = row.get_mut(2) {
+                            *def = unescape_mysql_clause(def);
+                        }
+                    }
+                    r
+                }
+            };
+            x.checks = group_checks(&checks);
+            for r in rows(state, kind, id, "SELECT ROUTINE_TYPE, ROUTINE_NAME FROM information_schema.ROUTINES \
+                WHERE ROUTINE_SCHEMA = DATABASE() ORDER BY 1, 2").await? {
+                let kind_ = match cell(&r, 0).to_ascii_uppercase().as_str() {
+                    "FUNCTION" => "FUNCTION",
+                    "PROCEDURE" => "PROCEDURE",
+                    _ => continue,
+                };
+                let name = cell(&r, 1);
+                // 定义要有该例程的权限才看得到(否则为 NULL):看不到的不比较,免得报出假差异
+                let show = format!("SHOW CREATE {kind_} {}", ident(&name, d));
+                // 看不到的记成空定义:两边任一边为空就不比较这一个
+                let sql = rows(state, kind, id, &show).await.ok().and_then(|d| d.first().map(|row| cell(row, 2))).unwrap_or_default();
+                x.routines.insert(format!("{kind_} {name}"), Routine { kind: kind_, name, sql: strip_definer(&sql) });
             }
         }
         Dialect::Sqlite => {
@@ -1169,5 +1506,58 @@ mod tests {
                 assert!(!line.contains("victims"), "{d:?}:{line}");
             }
         }
+    }
+
+    #[test]
+    fn strip_definer_variants() {
+        let f = "FUNCTION `f`(x INT) RETURNS int\n    DETERMINISTIC\nRETURN x + 1";
+        assert_eq!(strip_definer(&format!("CREATE DEFINER=`root`@`%` {f}")), format!("CREATE {f}"));
+        assert_eq!(strip_definer(&format!("CREATE DEFINER=`a``b`@`h FUNCTION x` {f}")), format!("CREATE {f}"));
+        assert_eq!(strip_definer(&format!("CREATE DEFINER='u'@'localhost' {f}")), format!("CREATE {f}"));
+        assert_eq!(strip_definer("CREATE DEFINER=CURRENT_USER PROCEDURE `p`() SELECT 1"), "CREATE PROCEDURE `p`() SELECT 1");
+        // 认不出的原样返回
+        assert_eq!(strip_definer("CREATE DEFINER=`x"), "CREATE DEFINER=`x");
+        assert_eq!(strip_definer(&format!("CREATE {f}")), format!("CREATE {f}"));
+    }
+
+    #[test]
+    fn sequence_def_whitelist() {
+        let row = |ty: &str, inc: &str, cycle: &str| {
+            [Some("s"), Some(ty), Some(inc), Some("1"), Some("100"), Some("1"), Some("1"), Some(cycle)]
+                .map(|v| v.map(str::to_string))
+                .to_vec()
+        };
+        assert_eq!(
+            pg_sequence_def(&row("bigint", "2", "false")).as_deref(),
+            Some("AS bigint INCREMENT BY 2 MINVALUE 1 MAXVALUE 100 START WITH 1 CACHE 1 NO CYCLE")
+        );
+        assert!(pg_sequence_def(&row("text; DROP", "2", "false")).is_none());
+        assert!(pg_sequence_def(&row("bigint", "1; DROP", "false")).is_none());
+        assert!(pg_sequence_def(&row("bigint", "1", "maybe")).is_none());
+    }
+
+    #[test]
+    fn checks_sequences_routines() {
+        let (src, dst) = schemas();
+        let mut sx = Extras::default();
+        let mut dx = Extras::default();
+        sx.checks.insert("same".into(), vec![Check { name: "age_ok".into(), def: "CHECK ((age >= 0))".into() }]);
+        dx.checks.insert("same".into(), vec![Check { name: "age_ok".into(), def: "CHECK ((age > 0))".into() }]);
+        sx.sequences.insert("s1".into(), "AS bigint INCREMENT BY 1 MINVALUE 1 MAXVALUE 9 START WITH 1 CACHE 1 NO CYCLE".into());
+        let plain = Routine { kind: "FUNCTION", name: "f(integer)".into(), sql: "CREATE OR REPLACE FUNCTION public.f(x integer) RETURNS integer LANGUAGE sql AS $function$ SELECT x $function$".into() };
+        let multi = Routine { kind: "FUNCTION", name: "g()".into(), sql: "CREATE OR REPLACE FUNCTION public.g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$".into() };
+        sx.routines.insert(plain.name.clone(), plain);
+        sx.routines.insert(multi.name.clone(), multi);
+        dx.routines.insert("old()".into(), Routine { kind: "PROCEDURE", name: "old()".into(), sql: "CREATE OR REPLACE PROCEDURE public.old() LANGUAGE sql AS $$ SELECT 1 $$".into() });
+        let r = diff(&src, &dst, &HashMap::new(), (&sx, &dx), Dialect::Pg);
+        let sql = &r.sql;
+        assert!(sql.contains("ALTER TABLE \"same\" ADD CHECK ((age >= 0));"), "{sql}");
+        assert!(sql.contains("-- ALTER TABLE \"same\" DROP CONSTRAINT \"age_ok\";"), "{sql}");
+        assert!(sql.contains("\nCREATE SEQUENCE \"s1\" AS bigint"), "{sql}");
+        assert!(sql.contains("\nCREATE OR REPLACE FUNCTION public.f(x integer)"), "{sql}");
+        assert!(sql.contains("-- CREATE OR REPLACE FUNCTION public.g()"), "多条语句的函数体整段注释:{sql}");
+        assert!(sql.contains("-- DROP PROCEDURE old();"), "{sql}");
+        let kinds: Vec<(&str, &str)> = r.tables.iter().map(|t| (t.kind, t.status)).collect();
+        assert!(kinds.contains(&("sequence", "added")) && kinds.contains(&("routine", "removed")), "{kinds:?}");
     }
 }

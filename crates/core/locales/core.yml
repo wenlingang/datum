@@ -601,6 +601,54 @@ core:
       en: "The trigger body has several statements (BEGIN … END), so it is commented out; run it by hand in a client that supports DELIMITER"
       zh-CN: "触发器体里有多条语句(BEGIN … END),已注释;请在支持 DELIMITER 的客户端里手动执行"
       zh-TW: "觸發器本體有多條語句(BEGIN … END),已註解;請在支援 DELIMITER 的用戶端手動執行"
+    check_added:
+      en: "CHECK constraint only in the source: %{def}"
+      zh-CN: "只在源库有的 CHECK 约束:%{def}"
+      zh-TW: "只在來源庫有的 CHECK 限制:%{def}"
+    check_removed:
+      en: "CHECK constraint only in the target: %{def}"
+      zh-CN: "只在目标库有的 CHECK 约束:%{def}"
+      zh-TW: "只在目標庫有的 CHECK 限制:%{def}"
+    sequence:
+      en: "Sequence"
+      zh-CN: "序列"
+      zh-TW: "序列"
+    sequence_added:
+      en: "Sequence only in the source"
+      zh-CN: "只在源库有的序列"
+      zh-TW: "只在來源庫有的序列"
+    sequence_removed:
+      en: "Sequence only in the target"
+      zh-CN: "只在目标库有的序列"
+      zh-TW: "只在目標庫有的序列"
+    sequence_changed:
+      en: "Sequence options: %{from} → %{to}"
+      zh-CN: "序列选项:%{from} → %{to}"
+      zh-TW: "序列選項:%{from} → %{to}"
+    routine:
+      en: "Routine"
+      zh-CN: "函数 / 存储过程"
+      zh-TW: "函式 / 預存程序"
+    routine_added:
+      en: "Function or procedure only in the source"
+      zh-CN: "只在源库有的函数或存储过程"
+      zh-TW: "只在來源庫有的函式或預存程序"
+    routine_removed:
+      en: "Function or procedure only in the target"
+      zh-CN: "只在目标库有的函数或存储过程"
+      zh-TW: "只在目標庫有的函式或預存程序"
+    routine_changed:
+      en: "Function or procedure definition differs"
+      zh-CN: "函数或存储过程的定义不同"
+      zh-TW: "函式或預存程序的定義不同"
+    routine_replace:
+      en: "If the return type or parameter names changed, CREATE OR REPLACE fails: run the commented DROP below first"
+      zh-CN: "返回类型或参数名变了时 CREATE OR REPLACE 会失败:先执行下面注释掉的 DROP"
+      zh-TW: "回傳型別或參數名稱變了時 CREATE OR REPLACE 會失敗:先執行下面註解掉的 DROP"
+    routine_manual:
+      en: "The definition contains semicolons (several statements), so it is commented out to keep it from being split; uncomment and run it as one piece (MySQL needs a client that supports DELIMITER)"
+      zh-CN: "定义里有分号(多条语句),为免被按分号拆开已注释;请取消注释后整段手动执行(MySQL 需在支持 DELIMITER 的客户端里执行)"
+      zh-TW: "定義裡有分號(多條語句),為免被依分號拆開已註解;請取消註解後整段手動執行(MySQL 需在支援 DELIMITER 的用戶端執行)"
     col_comment:
       en: "Column %{col} comment: %{from} → %{to}"
       zh-CN: "列 %{col} 的注释:%{from} → %{to}"

@@ -1097,7 +1097,7 @@ export interface IndexAdvice {
 
 /** 表结构对比的一张表。 */
 export interface TableDiff {
-  kind: "table" | "view" | "trigger";
+  kind: "table" | "view" | "trigger" | "sequence" | "routine";
   name: string;
   status: "added" | "removed" | "changed";
   changes: string[];
