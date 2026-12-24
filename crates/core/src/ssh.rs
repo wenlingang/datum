@@ -637,7 +637,8 @@ pub struct Shared {
 ///
 /// 暴露面:PG 与 Redis 不开任何本地端口;MySQL 不加密时用只有本用户能连的 Unix 套接字;
 /// MySQL 要(或优先)TLS 时只能开 127.0.0.1 端口(与 `ssh -L` 相同),Linux 上只接受本用户进程的连接,
-/// macOS / Windows 上同一台机器的其他用户在隧道存活期间也能连到这个端口(数据库自身的认证仍然生效)。
+/// macOS 上只接受本进程发起的连接;Windows 上同一台机器的其他用户在隧道存活期间也能连到这个端口
+/// (数据库自身的认证仍然生效)。
 pub struct Tunnel {
     /// 本地转发端口(Listen::Tcp);其余为 0
     pub local_port: u16,
@@ -680,7 +681,27 @@ fn tcp_peer_uid(peer: std::net::SocketAddr, local_port: u16) -> Option<u32> {
     None
 }
 
-/// 这个连接是不是本用户的(只在 Linux 上查得到;其余平台放行)。
+/// macOS 等:连进来的连接是不是本进程自己发起的——本进程里能找到一个套接字,本端地址正是对方地址、
+/// 对端是这个转发端口。别的用户(以及本用户的其他进程)的连接都找不到。`/dev/fd` 读不了时为 None。
+#[cfg(all(unix, not(target_os = "linux")))]
+fn tcp_peer_is_own(peer: std::net::SocketAddr, local_port: u16) -> Option<bool> {
+    use std::os::fd::FromRawFd;
+    let fds: Vec<i32> =
+        std::fs::read_dir("/dev/fd").ok()?.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+    for fd in fds {
+        // 只借用描述符查两端地址(非套接字返回错误),绝不关闭它:关闭任何一个指向文件的描述符(包括副本)
+        // 都会释放本进程在该文件上的 POSIX 锁,SQLite 的锁会因此失效。描述符号被并发关闭、复用也只是查错对象,不影响安全。
+        // SAFETY: ManuallyDrop 保证不会 close;getsockname / getpeername 对任意描述符号都是只读的
+        let s = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(fd) });
+        if s.local_addr().ok() == Some(peer) && s.peer_addr().is_ok_and(|a| a.ip().is_loopback() && a.port() == local_port) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// 这个连接能不能转发:Linux 上要求是本用户的(/proc 读不了时放行),macOS 等要求是本进程发起的
+/// (查不了时拒绝);Windows 暂不检查。
 fn tcp_peer_allowed(peer: std::net::SocketAddr, local_port: u16) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -692,7 +713,11 @@ fn tcp_peer_allowed(peer: std::net::SocketAddr, local_port: u16) -> bool {
             _ => true,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        tcp_peer_is_own(peer, local_port).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
     {
         let _ = (peer, local_port);
         true
@@ -736,7 +761,7 @@ impl Tunnel {
                             accepted = listener.accept() => {
                                 let Ok((mut socket, peer)) = accepted else { continue };
                                 if !tcp_peer_allowed(peer, port) {
-                                    continue; // 别的用户的进程:直接断开
+                                    continue; // 别的用户 / 别的进程:直接断开
                                 }
                                 let shared = shared.clone();
                                 forwards.spawn(async move {
@@ -832,6 +857,31 @@ mod tests {
 
     const K1: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
     const K2: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIA6rWI3G1sz07DnfFlrouTcysQlj2P+jpNSOEWD9OJ3X";
+
+    /// 转发端口只接本进程发起的连接:本进程里连进来的放行,另起一个进程(同一用户)连进来的拒绝。
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn forward_port_accepts_only_own_process() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let _own = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_s, peer) = listener.accept().unwrap();
+        assert!(tcp_peer_allowed(peer, port));
+
+        // nc 从 stdin 读,stdin 不关就一直连着
+        let mut child = std::process::Command::new("nc")
+            .args(["127.0.0.1", &port.to_string()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (_s2, peer2) = listener.accept().unwrap();
+        let allowed = tcp_peer_allowed(peer2, port);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!allowed);
+    }
 
     #[test]
     fn recorded_host_key_type_is_negotiated_first() {

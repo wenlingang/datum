@@ -360,12 +360,17 @@ async fn tunnel_reconnects_after_ssh_session_drops() {
     assert!(one().await.is_ok());
     assert!(std::process::Command::new("sh").arg("-c").arg(&kill).status().unwrap().success());
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    // 池里的旧连接已断:第一次可能失败,随后池开新连接、隧道重连会话
+    assert!(one().await.is_err(), "SSH 会话没有被断开");
+    // 编辑器会话断了要用户重新连接(会话里的 USE / 变量不能悄悄丢掉),这里只验证隧道:
+    // 从连接池另取一条新连接,经同一个本地端点进来,隧道要自动重建 SSH 会话
     let mut ok = false;
     for _ in 0..3 {
-        if one().await.is_ok() {
-            ok = true;
-            break;
+        if let Ok(mut c) = st.my_pool.dedicated_conn(&id).await {
+            use mysql_async::prelude::Queryable;
+            if c.query_drop("SELECT 1").await.is_ok() {
+                ok = true;
+                break;
+            }
         }
     }
     assert!(ok, "隧道没有自动重连");
