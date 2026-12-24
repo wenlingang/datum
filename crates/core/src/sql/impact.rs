@@ -364,6 +364,25 @@ fn queries(from: &str, tail: &str, op: WriteOp) -> Option<ImpactQuery> {
     })
 }
 
+/// DELETE 后紧跟的修饰词(LOW_PRIORITY / QUICK / IGNORE)之后的位置,和其后是否紧跟 FROM。
+/// 按原文位置判断,不按「第一个单词」:引号标识符和非 ASCII 表名不进 `words`,
+/// 按单词找会把 ``DELETE `a`, b FROM …`` 读成只删 b。
+fn delete_lead(sql: &str, s: &Scan) -> Option<(usize, Option<usize>)> {
+    let mut at = s.words.first()?.end;
+    let mut idx = 1;
+    let gap = |from: usize, w: &Word| sql[from..w.start].trim().is_empty();
+    while let Some(w) = s.words.get(idx) {
+        if matches!(w.upper.as_str(), "LOW_PRIORITY" | "QUICK" | "IGNORE") && gap(at, w) {
+            at = w.end;
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let from = s.words.get(idx).filter(|w| w.upper == "FROM" && gap(at, w)).map(|w| w.end);
+    Some((at, from))
+}
+
 /// 改写一条写语句,每张目标表一组查询:单目标时与 [`impact_query`] 相同;MySQL 一次改多张表时
 /// 每张表各一组(`SELECT DISTINCT 目标.* FROM 联表 WHERE …`)。改写不了返回 None。
 pub fn impact_queries(stmt: &str, d: Dialect) -> Option<Vec<ImpactQuery>> {
@@ -379,15 +398,15 @@ pub fn impact_queries(stmt: &str, d: Dialect) -> Option<Vec<ImpactQuery>> {
     // 目标(别名或表名)的列表 + 联表 + WHERE 部分
     let (quals, refs, tail, op): (Vec<String>, &str, &str, WriteOp) = match first.upper.as_str() {
         "DELETE" => {
-            let lead = s.words.get(1..)?.iter().find(|w| !matches!(w.upper.as_str(), "LOW_PRIORITY" | "QUICK" | "IGNORE"))?;
-            let (list_start, list_end, refs_start) = if lead.upper == "FROM" {
+            let (lead, from_kw) = delete_lead(sql, &s)?;
+            let (list_start, list_end, refs_start) = if let Some(after_from) = from_kw {
                 // `DELETE FROM a, b USING 联表 WHERE …`
-                let using = s.find(lead.end, &["USING"])?;
-                (lead.end, using.start, using.end)
+                let using = s.find(after_from, &["USING"])?;
+                (after_from, using.start, using.end)
             } else {
                 // `DELETE a, b FROM 联表 WHERE …`
-                let from = s.find(lead.start, &["FROM"])?;
-                (lead.start, from.start, from.end)
+                let from = s.find(lead, &["FROM"])?;
+                (lead, from.start, from.end)
             };
             let tail = s.find(refs_start, &["WHERE"]).map(|w| w.start).unwrap_or(sql.len());
             let quals = split_top(&sql[list_start..list_end], &s.commas, list_start)
@@ -415,11 +434,17 @@ pub fn impact_queries(stmt: &str, d: Dialect) -> Option<Vec<ImpactQuery>> {
     if quals.len() < 2 || quals.iter().any(|q| q.is_empty()) {
         return None;
     }
+    // 外连接里可空一侧没匹配上时,DISTINCT 目标.* 会多出一行全 NULL,行数偏多:不预估
+    let rs = scan(refs, d)?;
+    if rs.words.iter().any(|w| matches!(w.upper.as_str(), "LEFT" | "RIGHT" | "NATURAL")) {
+        return None;
+    }
+    let norm = |t: &str| unquote(t.rsplit('.').next().unwrap_or(t)).to_lowercase();
     let mut out: Vec<ImpactQuery> = Vec::with_capacity(quals.len());
     for qual in &quals {
         let q = distinct_queries(refs, qual, tail, op.clone(), d)?;
-        // 两个目标指向同一张表(别名不同):说不清,不预估
-        if out.iter().any(|o| o.table.eq_ignore_ascii_case(&q.table)) {
+        // 两个目标指向同一张表(别名不同、引号或库名写法不同):说不清,不预估
+        if out.iter().any(|o| norm(&o.table) == norm(&q.table)) {
             return None;
         }
         out.push(q);
@@ -469,24 +494,21 @@ pub fn impact_query(stmt: &str, d: Dialect) -> Option<ImpactQuery> {
             })
         }
         "DELETE" => {
-            let from_kw = s.words.get(1..)?.iter().find(|w| {
-                !matches!(w.upper.as_str(), "LOW_PRIORITY" | "QUICK" | "IGNORE")
-            })?;
-            if from_kw.upper != "FROM" {
+            let (lead, from_kw) = delete_lead(sql, &s)?;
+            let Some(table_start) = from_kw else {
                 // MySQL 多表 DELETE:`DELETE t1 FROM 联表 WHERE …`(只删一张表时才预估)
                 if d != Dialect::Mysql {
                     return None;
                 }
-                let from = s.find(from_kw.start, &["FROM"])?;
-                let targets = &sql[from_kw.start..from.start];
-                if s.has_comma_between(from_kw.start, from.start) {
+                let from = s.find(lead, &["FROM"])?;
+                let targets = &sql[lead..from.start];
+                if s.has_comma_between(lead, from.start) {
                     return None;
                 }
                 let qual = targets.trim().trim_end_matches(".*").trim();
                 let tail = s.find(from.end, &["WHERE"]).map(|w| w.start).unwrap_or(sql.len());
                 return distinct_queries(&sql[from.end..tail], qual, &sql[tail..], WriteOp::Delete, d);
-            }
-            let table_start = from_kw.end;
+            };
             let tail = s.find(table_start, &["WHERE", "ORDER", "LIMIT", "RETURNING", "USING"]);
             let tail_start = tail.map(|w| w.start).unwrap_or(sql.len());
             if let Some(using) = tail.filter(|w| w.upper == "USING") {
@@ -738,6 +760,28 @@ mod tests {
         assert!(using.iter().all(|q| q.op == WriteOp::Delete));
         // 单目标与 impact_query 一致
         assert_eq!(impact_queries("DELETE FROM t WHERE id = 1", Pg).unwrap(), vec![impact_query("DELETE FROM t WHERE id = 1", Pg).unwrap()]);
+
+        // 引号目标不能被跳过(以前 ``DELETE `a`, b`` 会被读成只删 b,撤销快照漏掉 a)
+        assert_eq!(q("DELETE `a`, b FROM a JOIN b ON a.id = b.aid", Mysql), None);
+        assert_eq!(
+            impact_queries("DELETE `a`, b FROM a JOIN b ON a.id = b.aid", Mysql)
+                .unwrap()
+                .iter()
+                .map(|q| q.table.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            impact_queries("DELETE LOW_PRIORITY `x`, `y` FROM x JOIN y ON x.id = y.xid", Mysql).map(|v| v.len()),
+            Some(2)
+        );
+        assert_eq!(impact_query("DELETE `t1` FROM t1 JOIN t2 ON t1.id = t2.id", Mysql).unwrap().table, "t1");
+        assert_eq!(impact_query("DELETE QUICK FROM `t` WHERE id = 1", Mysql).unwrap().table, "`t`");
+        // 外连接:可空一侧会多算一行全 NULL,不预估
+        assert_eq!(all("DELETE p, c FROM p LEFT JOIN c ON c.pid = p.id WHERE p.id = 5"), None);
+        // 同一张表的不同写法
+        assert_eq!(all("DELETE a, b FROM t a JOIN `t` b ON a.p = b.id"), None);
+        assert_eq!(all("DELETE a, b FROM db.t a JOIN t b ON a.p = b.id"), None);
 
         // 说不清的不预估:列不带限定名、目标不在联表里、同一张表两个别名、非 MySQL
         assert_eq!(all("UPDATE t1 JOIN t2 ON t1.id = t2.id SET t1.a = 1, b = 2"), None);
