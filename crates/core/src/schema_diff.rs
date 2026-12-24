@@ -323,8 +323,16 @@ fn diff_programs(src: &Extras, dst: &Extras, d: Dialect) -> (Vec<TableDiff>, Vec
             Some(o) if o.sql.is_empty() || squash(&o.sql) == squash(&r.sql) => {}
             found => {
                 let mut sql = vec![header];
-                let create = routine_block(&r.sql);
+                let create = if d == Dialect::Pg && r.sql.contains("SECURITY DEFINER") {
+                    // 以属主权限运行的函数:建出来默认所有人可执行,源库的 EXECUTE 授权不会随脚本迁移,不能直接执行
+                    vec![format!("-- {}", comment_text(&t!("core.diff.routine_secdef"))), commented(&format!("{};", r.sql.trim().trim_end_matches(';')))]
+                } else {
+                    routine_block(&r.sql)
+                };
                 let manual = create.len() > 1;
+                if d == Dialect::Mysql && !r.sql.contains("SQL SECURITY INVOKER") {
+                    sql.push(format!("-- {}", comment_text(&t!("core.diff.routine_definer"))));
+                }
                 if let Some(o) = found {
                     items.push(entry("routine", &r.name, "changed", t!("core.diff.routine_changed").to_string()));
                     // PG 用 CREATE OR REPLACE 原地替换;MySQL 没有,先删后建(新定义要手动执行时删除也注释)

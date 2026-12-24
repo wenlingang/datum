@@ -221,6 +221,7 @@ async fn programs_roundtrip(st: &AppState, kind: DbKind, src: &str, dst: &str) {
             exec(st, kind, src, "CREATE FUNCTION add_one(x bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT x + 1 $$").await;
             exec(st, kind, src, "CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.balance := 0; RETURN NEW; END $$").await;
             exec(st, kind, dst, "CREATE PROCEDURE old_proc() LANGUAGE sql AS $$ SELECT 1 $$").await;
+            exec(st, kind, src, "CREATE FUNCTION elevated() RETURNS integer LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$").await;
         }
         DbKind::Mysql => {
             exec(st, kind, src, "CREATE FUNCTION add_one(x INT) RETURNS INT DETERMINISTIC RETURN x + 1").await;
@@ -256,7 +257,7 @@ async fn programs_roundtrip(st: &AppState, kind: DbKind, src: &str, dst: &str) {
             assert!(names.contains(&("routine", "add_one", "changed")), "{names:?}");
             assert!(names.contains(&("routine", "touch", "added")), "{names:?}");
             assert!(names.contains(&("routine", "old_proc", "removed")), "{names:?}");
-            assert!(!r.sql.contains("DEFINER"), "{}", r.sql);
+            assert!(!r.sql.contains("DEFINER="), "{}", r.sql);
         }
     }
     apply(st, kind, dst, &r.sql).await;
@@ -275,6 +276,8 @@ async fn programs_roundtrip(st: &AppState, kind: DbKind, src: &str, dst: &str) {
             assert!(!left.iter().any(|(_, n, _)| n.starts_with("add_one")), "{left:?}");
             assert!(left.contains(&("routine", "touch()", "added")), "{left:?}");
             assert!(left.contains(&("routine", "old_proc()", "removed")), "{left:?}");
+            // SECURITY DEFINER 函数只给注释掉的定义
+            assert!(left.contains(&("routine", "elevated()", "added")), "{left:?}");
         }
         _ => {
             assert!(!left.iter().any(|(_, n, _)| *n == "add_one"), "{left:?}");

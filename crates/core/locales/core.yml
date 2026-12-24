@@ -645,6 +645,14 @@ core:
       en: "If the return type or parameter names changed, CREATE OR REPLACE fails: run the commented DROP below first"
       zh-CN: "返回类型或参数名变了时 CREATE OR REPLACE 会失败:先执行下面注释掉的 DROP"
       zh-TW: "回傳型別或參數名稱變了時 CREATE OR REPLACE 會失敗:先執行下面註解掉的 DROP"
+    routine_secdef:
+      en: "SECURITY DEFINER function: once created anyone can execute it, and the source's EXECUTE grants aren't migrated, so it is commented out; set up privileges (e.g. REVOKE ALL ON FUNCTION … FROM PUBLIC) and run it by hand"
+      zh-CN: "SECURITY DEFINER 函数:建出来后所有人都能执行,源库的 EXECUTE 授权不会随脚本迁移,已注释;请配好权限(如 REVOKE ALL ON FUNCTION … FROM PUBLIC)后手动执行"
+      zh-TW: "SECURITY DEFINER 函式:建立後所有人都能執行,來源庫的 EXECUTE 授權不會隨腳本遷移,已註解;請設定好權限(如 REVOKE ALL ON FUNCTION … FROM PUBLIC)後手動執行"
+    routine_definer:
+      en: "DEFINER is removed: the account running this script becomes the definer, and the routine runs with its privileges"
+      zh-CN: "已去掉 DEFINER:执行脚本的账号会成为定义者,例程以它的权限运行"
+      zh-TW: "已移除 DEFINER:執行腳本的帳號會成為定義者,常式以它的權限執行"
     routine_manual:
       en: "The definition contains semicolons (several statements), so it is commented out to keep it from being split; uncomment and run it as one piece (MySQL needs a client that supports DELIMITER)"
       zh-CN: "定义里有分号(多条语句),为免被按分号拆开已注释;请取消注释后整段手动执行(MySQL 需在支持 DELIMITER 的客户端里执行)"
