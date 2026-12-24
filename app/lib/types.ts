@@ -245,6 +245,8 @@ export interface WriteImpact {
   wholeTable: boolean;
   columns: string[];
   rows: (string | null)[][];
+  /** 一次改多张表(MySQL)时每张表各自匹配的行数,count 为合计,不带预览行;单表时为空 */
+  tables: { table: string; count: number }[];
 }
 
 export type ThemePreference = "light" | "dark" | "system";

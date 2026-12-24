@@ -236,8 +236,8 @@ fn tables_of(e: &JournalEntry) -> Vec<String> {
     if out.is_empty() {
         for stmt in crate::sql::stmt::statements(&e.sql) {
             for d in [crate::sql::Dialect::Pg, crate::sql::Dialect::Mysql] {
-                if let Some(q) = crate::sql::impact::impact_query(&stmt, d) {
-                    out.push(norm(&q.table));
+                if let Some(qs) = crate::sql::impact::impact_queries(&stmt, d) {
+                    out.extend(qs.iter().map(|q| norm(&q.table)));
                     break;
                 }
             }

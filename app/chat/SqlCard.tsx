@@ -4,6 +4,7 @@
 import { cleanup, signal, Text, View } from "nsh";
 import { Editor } from "nsh/base";
 import { t } from "nsh/i18n";
+import { impactRowsText } from "../lib/i18n";
 import { errorText, sql as sqlNative } from "../lib/native";
 import type { DbKind, WriteImpact } from "../lib/types";
 import { toast } from "../store/toast";
@@ -53,7 +54,7 @@ function ImpactPreview(props: { sql: string }) {
     if (s.state === "error") return t("risk.impact_failed", { error: s.error });
     const n = s.impact.count.toLocaleString();
     if (s.impact.count === 0) return s.impact.wholeTable ? t("risk.impact_table_empty") : t("risk.impact_zero");
-    return s.impact.wholeTable ? t("risk.impact_table", { count: n }) : t("risk.impact_rows", { count: n });
+    return s.impact.wholeTable ? t("risk.impact_table", { count: n }) : impactRowsText(s.impact);
   };
   return (
     <If when={writes.length > 0}>

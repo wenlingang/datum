@@ -155,6 +155,15 @@ pub struct WriteImpact {
     pub whole_table: bool,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
+    /// 一次改多张表(MySQL)时每张表各自匹配的行数,`count` 为合计,不带预览行;单表时为空
+    pub tables: Vec<TableImpact>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TableImpact {
+    /// 表名,照语句原文
+    pub table: String,
+    pub count: u64,
 }
 
 /// 预估的统计查询最多跑多久(服务端限时,PG / MySQL)。
@@ -258,7 +267,7 @@ pub async fn cancel_query(state: &AppState, kind: &DbKind, id: &str) -> AppResul
 }
 
 /// 预估一条写语句的影响范围:改写成只读的 COUNT 与预览查询,在数据库强制只读的会话里执行。
-/// 改写不了的语句(一次改多张表、数据修改 CTE、INSERT 等)返回 None。
+/// 改写不了的语句(数据修改 CTE、INSERT 等)返回 None。
 pub async fn write_impact(state: &AppState, kind: &DbKind, id: &str, stmt: &str) -> AppResult<Option<WriteImpact>> {
     write_impact_on(state, kind, id, stmt, false).await
 }
@@ -272,16 +281,36 @@ async fn write_impact_on(state: &AppState, kind: &DbKind, id: &str, stmt: &str, 
     let Some(dialect) = Dialect::from_kind(kind) else {
         return Ok(None);
     };
-    let Some(q) = crate::sql::impact::impact_query(stmt, dialect) else {
+    let Some(mut qs) = crate::sql::impact::impact_queries(stmt, dialect) else {
         return Ok(None);
     };
-    let counted = read_only_bounded(state, kind, id, &q.count_sql, 1, meta).await?;
-    let count = counted
-        .rows
-        .first()
-        .and_then(|r| r.first().cloned().flatten())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .ok_or_else(|| AppError::new(ErrorKind::Query, t!("core.err.query_failed")))?;
+    let count_of = |sql: String| async move {
+        let counted = read_only_bounded(state, kind, id, &sql, 1, meta).await?;
+        counted
+            .rows
+            .first()
+            .and_then(|r| r.first().cloned().flatten())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .ok_or_else(|| AppError::new(ErrorKind::Query, t!("core.err.query_failed")))
+    };
+    if qs.len() > 1 {
+        // 一次改多张表:每张表各数一次,不带预览(各表列不同,混在一张表格里看不清)
+        let mut tables = Vec::with_capacity(qs.len());
+        for q in &qs {
+            tables.push(TableImpact { table: q.table.clone(), count: count_of(q.count_sql.clone()).await? });
+        }
+        return Ok(Some(WriteImpact {
+            count: tables.iter().map(|t| t.count).sum(),
+            whole_table: false,
+            columns: vec![],
+            rows: vec![],
+            tables,
+        }));
+    }
+    let Some(q) = qs.pop() else {
+        return Ok(None);
+    };
+    let count = count_of(q.count_sql.clone()).await?;
     let preview = if count == 0 {
         QueryResult { columns: vec![], rows: vec![], affected: None }
     } else {
@@ -292,6 +321,7 @@ async fn write_impact_on(state: &AppState, kind: &DbKind, id: &str, stmt: &str, 
         whole_table: q.whole_table,
         columns: preview.columns,
         rows: preview.rows,
+        tables: vec![],
     }))
 }
 

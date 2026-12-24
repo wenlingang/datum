@@ -4,7 +4,7 @@
 import { Clipboard, Scroll, Text, View } from "nsh";
 import { Button, Editor } from "nsh/base";
 import { t } from "nsh/i18n";
-import { tDyn } from "../lib/i18n";
+import { impactRowsText, tDyn } from "../lib/i18n";
 import type { AlterAlgorithm, AlterAssessment, AlterOpVerdict, AlterRisk } from "../lib/types";
 import { toast } from "../store/toast";
 import { Icon } from "../ui/kit";
@@ -26,7 +26,7 @@ function Impact(props: { s: ImpactState | undefined }) {
     if (v.state === "error") return t("risk.impact_failed", { error: v.error });
     const n = v.impact.count.toLocaleString();
     if (v.impact.count === 0) return v.impact.wholeTable ? t("risk.impact_table_empty") : t("risk.impact_zero");
-    return v.impact.wholeTable ? t("risk.impact_table", { count: n }) : t("risk.impact_rows", { count: n });
+    return v.impact.wholeTable ? t("risk.impact_table", { count: n }) : impactRowsText(v.impact);
   };
   const ok = () => {
     const v = s();
