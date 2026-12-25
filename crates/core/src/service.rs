@@ -439,7 +439,7 @@ pub struct UndoPrep {
 
 impl From<&UndoPrep> for crate::core::journal::UndoData {
     fn from(p: &UndoPrep) -> Self {
-        Self { statements: p.statements.clone(), rows: p.rows, snapshots: p.snapshots.clone() }
+        Self { statements: p.statements.clone(), rows: p.rows, snapshots: p.snapshots.clone(), after_meta: false }
     }
 }
 
@@ -723,7 +723,7 @@ pub async fn journal_undo_check(state: &AppState, kind: &DbKind, id: &str, entry
         for chunk in s.keys.chunks(KEY_CHUNK) {
             let r = if compare {
                 let sql = crate::sql::undo::select_keys_sql(&s.table, &s.primary_key, chunk, dialect);
-                query_read_only_timeout(state, kind, id, &sql, chunk.len() as u32 + 1, UNDO_TIMEOUT_MS).await
+                read_only_timeout(state, kind, id, &sql, chunk.len() as u32 + 1, UNDO_TIMEOUT_MS, undo.after_meta).await
             } else {
                 let sql = crate::sql::undo::count_keys_sql(&s.table, &s.primary_key, chunk, dialect);
                 query_read_only_timeout(state, kind, id, &sql, 1, UNDO_TIMEOUT_MS).await
@@ -749,8 +749,10 @@ pub async fn journal_undo_check(state: &AppState, kind: &DbKind, id: &str, entry
             let missing = s.total.saturating_sub(found);
             check.missing += missing;
             if compare {
-                // 找不到相同整行的指纹 = 不在了的行 + 又被改过的行
-                check.changed += crate::sql::undo::unmatched_fingerprints(&s.after, &now).saturating_sub(missing);
+                // 找不到相同整行的指纹 = 抓指纹之后才不在了的行 + 又被改过的行
+                // (抓指纹时就不在的行没有指纹,不能再扣一次)
+                let gone_since = missing.saturating_sub(s.total.saturating_sub(s.after.len()));
+                check.changed += crate::sql::undo::unmatched_fingerprints(&s.after, &now).saturating_sub(gone_since);
             }
         }
     }
@@ -800,6 +802,7 @@ pub async fn journal_capture_after(state: &AppState, entry: &mut crate::core::jo
         // 行数比快照少(同一批里又删掉了)也照样存:撤销前比对的是「执行后的样子」
         s.after = if ok { after } else { vec![] };
     }
+    undo.after_meta = meta && undo.snapshots.iter().any(|s| !s.after.is_empty());
 }
 
 pub async fn table_detail(

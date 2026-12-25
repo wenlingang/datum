@@ -79,6 +79,10 @@ pub struct UndoData {
     pub statements: Vec<String>,
     pub rows: usize,
     pub snapshots: Vec<UndoSnapshot>,
+    /// 执行后的指纹是在辅助会话上读的(MCP);撤销前核对要在同一种会话上读,
+    /// 否则时区、日期格式等会话设置不同,同样的值会渲染成不同的文本
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after_meta: bool,
 }
 
 /// 一条写操作记录。字段缺失时按默认值读(旧版本 / 手改过的文件不至于整行作废)。
@@ -642,6 +646,7 @@ mod tests {
             statements: vec!["UPDATE t SET a = '1' WHERE id = 1".into()],
             rows,
             snapshots: vec![UndoSnapshot { table: "t".into(), columns: vec!["id".into(), "a".into()], total: rows, ..Default::default() }],
+            ..Default::default()
         }
     }
 

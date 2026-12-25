@@ -202,6 +202,16 @@ fn server_db_flow(kind: DbKind, port: u16, user: &str, db: &str) {
     let log = commands::journal_list(&st, &prod_id, &JournalFilter::default());
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].source, "mcp");
+    // 执行后的行在辅助会话上抓了指纹;别人再改这一行,撤销前核对能发现
+    let d = commands::journal_get(&st, &prod_id, &log[0].id).unwrap();
+    let undo = d.entry.undo.as_ref().expect("有撤销数据");
+    assert!(undo.after_meta && undo.snapshots[0].after.len() == 1, "{undo:?}");
+    let check = rt.block_on(datum_core::service::journal_undo_check(&st, &kind, &prod_id, &log[0].id)).unwrap();
+    assert_eq!((check.missing, check.changed), (0, 0), "{check:?}");
+    rt.block_on(datum_core::service::query(&st, &kind, &prod_id, "UPDATE mcp_beans SET stock = 7 WHERE id = 2", None)).unwrap();
+    let check = rt.block_on(datum_core::service::journal_undo_check(&st, &kind, &prod_id, &log[0].id)).unwrap();
+    assert_eq!((check.missing, check.changed), (0, 1), "{check:?}");
+    rt.block_on(datum_core::service::query(&st, &kind, &prod_id, "UPDATE mcp_beans SET stock = 0 WHERE id = 2", None)).unwrap();
     let (_, text) = c.call("run_query", json!({ "connection": "ro", "sql": "SELECT stock FROM mcp_beans WHERE id = 2" }));
     assert!(text.contains("\n0"), "{text}");
 
@@ -312,6 +322,16 @@ fn mcp_end_to_end_over_http() {
     let log = commands::journal_list(&st, "mcp-dev", &JournalFilter::default());
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].source, "mcp");
+    // 执行后的行在辅助会话上抓了指纹;别人再改这一行,撤销前核对能发现
+    let d = commands::journal_get(&st, "mcp-dev", &log[0].id).unwrap();
+    let undo = d.entry.undo.as_ref().expect("有撤销数据");
+    assert!(undo.after_meta && undo.snapshots[0].after.len() == 1, "{undo:?}");
+    let kind = datum_core::core::connection::DbKind::Sqlite;
+    let check = rt.block_on(datum_core::service::journal_undo_check(&st, &kind, "mcp-dev", &log[0].id)).unwrap();
+    assert_eq!((check.missing, check.changed), (0, 0), "{check:?}");
+    rt.block_on(datum_core::service::query(&st, &kind, "mcp-dev", "UPDATE beans SET stock = 7 WHERE id = 1", None)).unwrap();
+    let check = rt.block_on(datum_core::service::journal_undo_check(&st, &kind, "mcp-dev", &log[0].id)).unwrap();
+    assert_eq!((check.missing, check.changed), (0, 1), "{check:?}");
 
     // 生产库:要确认,用户拒绝 → 不执行
     let (err, text) = c.call("execute_sql", json!({ "connection": "prod", "sql": "DELETE FROM beans" }));
