@@ -5,6 +5,10 @@ core:
       en: "Redis didn't answer within 60 seconds"
       zh-CN: "Redis 命令超过 60 秒没有响应"
       zh-TW: "Redis 指令超過 60 秒沒有回應"
+    redis_session_command:
+      en: "%{cmd} changes the state of the shared connection (database, transaction, subscription) and isn't run here; switch databases in the connection settings, use the Lua tab for transactions, Pub/Sub for subscriptions"
+      zh-CN: "%{cmd} 会改变共用连接的状态(当前库、事务、订阅),这里不执行;切换库请改连接设置,事务请用 Lua 脚本,订阅请用 Pub/Sub"
+      zh-TW: "%{cmd} 會改變共用連線的狀態(目前資料庫、交易、訂閱),這裡不執行;切換資料庫請改連線設定,交易請用 Lua 腳本,訂閱請用 Pub/Sub"
     connection_lost:
       en: "Connection lost"
       zh-CN: "连接已断开"
@@ -395,13 +399,13 @@ core:
       zh-TW: "檔案過大(%{size} MB),匯入上限為 %{limit} MB"
   export:
     table_rows:
-      en: "-- %{table} (%{count} rows)"
-      zh-CN: "-- %{table} (%{count} 行)"
-      zh-TW: "-- %{table} (%{count} 列)"
+      en: "%{table} (%{count} rows)"
+      zh-CN: "%{table} (%{count} 行)"
+      zh-TW: "%{table} (%{count} 列)"
     table_failed:
-      en: "-- %{table}: export failed · %{error}"
-      zh-CN: "-- %{table}: 导出失败 · %{error}"
-      zh-TW: "-- %{table}: 匯出失敗 · %{error}"
+      en: "%{table}: export failed · %{error}"
+      zh-CN: "%{table}: 导出失败 · %{error}"
+      zh-TW: "%{table}: 匯出失敗 · %{error}"
   filter:
     contains:
       en: Contains

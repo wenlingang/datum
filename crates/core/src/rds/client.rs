@@ -697,6 +697,9 @@ impl RedisPool {
         if parts.is_empty() {
             return Ok(String::new());
         }
+        if let Some(name) = session_command(&parts) {
+            return Err(AppError::new(ErrorKind::Query, t!("core.err.redis_session_command", cmd = name)));
+        }
         let mut cmd = redis::cmd(parts[0]);
         for a in &parts[1..] {
             cmd.arg(*a);
@@ -706,9 +709,41 @@ impl RedisPool {
     }
 }
 
+/// 会改变连接状态的命令:exec 走的是界面共用的多路复用连接,`SELECT 1` 之后 key 浏览、删除都会
+/// 落到另一个库上(prod 确认框却仍写着 db0);MULTI 之后界面的每条命令都只回 QUEUED;
+/// SUBSCRIBE / MONITOR / CLIENT REPLY 让连接不再正常应答。
+fn session_command(parts: &[&str]) -> Option<String> {
+    let name = parts.first()?.to_ascii_uppercase();
+    const BLOCKED: &[&str] = &[
+        "SELECT", "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE",
+        "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "MONITOR", "RESET", "QUIT", "AUTH", "HELLO", "READONLY",
+        "READWRITE", "SYNC", "PSYNC",
+    ];
+    if BLOCKED.contains(&name.as_str()) {
+        return Some(name);
+    }
+    let sub = parts.get(1).map(|s| s.to_ascii_uppercase());
+    match (name.as_str(), sub.as_deref()) {
+        ("CLIENT", Some(s @ ("REPLY" | "TRACKING" | "SETNAME" | "NO-EVICT" | "NO-TOUCH"))) => Some(format!("CLIENT {s}")),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_changing_commands_are_refused() {
+        for cmd in ["select 1", "SELECT 0", "multi", "subscribe ch", "MONITOR", "client reply off", "Client Tracking on", "reset", "hello 3"] {
+            let parts: Vec<&str> = cmd.split_whitespace().collect();
+            assert!(session_command(&parts).is_some(), "{cmd}");
+        }
+        for cmd in ["get k", "client list", "client kill id 1", "info", "scan 0", "publish ch x", "swapdb 0 1"] {
+            let parts: Vec<&str> = cmd.split_whitespace().collect();
+            assert!(session_command(&parts).is_none(), "{cmd}");
+        }
+    }
 
     #[test]
     fn main_err_classifies() {

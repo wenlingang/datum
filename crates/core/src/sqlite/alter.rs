@@ -14,7 +14,7 @@
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::sql::build::{ident as quote_ident, literal};
-use crate::sql::Dialect;
+use crate::sql::{comment_text, Dialect};
 use rusqlite::Connection;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -815,7 +815,7 @@ fn column_def(c: &ColumnSpec) -> String {
 }
 
 fn script_text(header: &str, pre: &[String], body: &[String], checks: &[String], post: &[String]) -> String {
-    let mut lines = vec![format!("-- {header}")];
+    let mut lines = vec![format!("-- {}", comment_text(header))];
     lines.extend(pre.iter().map(|s| format!("{s};")));
     lines.push("BEGIN;".into());
     lines.extend(body.iter().map(|s| format!("{};", s.trim_end_matches(';'))));
@@ -1106,8 +1106,8 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
     if !commented.is_empty() {
         sql.push_str(&format!("\n-- {}", t!("core.alter.commented_objects")));
         for c in &commented {
-            for line in c.lines() {
-                sql.push_str(&format!("\n-- {line}"));
+            for line in c.split(['\n', '\r']) {
+                sql.push_str(&format!("\n-- {}", comment_text(line)));
             }
         }
     }

@@ -966,9 +966,10 @@ pub async fn export_database(
         .await
         {
             Ok(r) => {
-                parts.push(
-                    t!("core.export.table_rows", table = t, count = r.rows.len()).to_string(),
-                );
+                parts.push(format!(
+                    "-- {}",
+                    crate::sql::comment_text(&t!("core.export.table_rows", table = t, count = r.rows.len()))
+                ));
                 if !r.rows.is_empty() {
                     parts.push(
                         r.rows
@@ -980,7 +981,7 @@ pub async fn export_database(
                 }
             }
             Err(e) => parts
-                .push(t!("core.export.table_failed", table = t, error = e.display()).to_string()),
+                .push(format!("-- {}", crate::sql::comment_text(&t!("core.export.table_failed", table = t, error = e.display())))),
         }
     }
     parts.join("\n\n")

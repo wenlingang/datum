@@ -18,7 +18,7 @@ use crate::core::connection::{Connection, DbKind, Env};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::schema_diff::Fk;
 use crate::sql::build::{ident, literal};
-use crate::sql::Dialect;
+use crate::sql::{comment_text, Dialect};
 use mapping::{is_integer_type, map_default, target_type, Ctx, DefaultOut, Ty, Warn};
 use read::{SrcIndex, SrcTable};
 use rust_i18n::t;
@@ -741,31 +741,34 @@ pub(crate) fn pg_serial_bump(seq: &str, table: &str, column: &str) -> String {
 fn preview_sql(src: &Connection, dst: &Connection, d: Dialect, tables: &[TablePlan], fks: &[FkPlan]) -> String {
     let mut out = vec![format!(
         "-- {}",
-        t!("core.transfer.preview_header", source = conn_label(src), target = conn_label(dst), count = tables.len())
+        comment_text(&t!("core.transfer.preview_header", source = conn_label(src), target = conn_label(dst), count = tables.len()))
     )];
     for tp in exec_order(tables).into_iter().map(|i| &tables[i]) {
         out.push(String::new());
         if let Some(e) = &tp.error {
-            out.push(format!("-- {}", t!("core.transfer.preview_table_error", table = &tp.source, error = e)));
+            out.push(format!("-- {}", comment_text(&t!("core.transfer.preview_table_error", table = &tp.source, error = e))));
             continue;
         }
         let rows = tp.est_rows.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
         out.push(format!(
             "-- {}",
-            t!(
+            comment_text(&t!(
                 format!("core.transfer.preview_{}", match tp.action { Action::Create => "create", Action::Append => "append", Action::Recreate => "recreate" }),
                 source = &tp.source,
                 target = &tp.target,
                 rows = rows
-            )
+            ))
         ));
         let cols: Vec<&ColumnPlan> = tp.columns.iter().filter(|c| !c.skipped).collect();
         let insert = |into: &str| {
             format!(
-                "-- INSERT INTO {} ({}) VALUES … -- {}",
-                ident(into, d),
-                cols.iter().map(|c| ident(&c.target_name, d)).collect::<Vec<_>>().join(", "),
-                t!("core.transfer.preview_copy")
+                "-- {}",
+                comment_text(&format!(
+                    "INSERT INTO {} ({}) VALUES … -- {}",
+                    ident(into, d),
+                    cols.iter().map(|c| ident(&c.target_name, d)).collect::<Vec<_>>().join(", "),
+                    t!("core.transfer.preview_copy")
+                ))
             )
         };
         if let Some((tmp, create_tmp)) = &tp.ddl.staging {
@@ -792,13 +795,12 @@ fn preview_sql(src: &Connection, dst: &Connection, d: Dialect, tables: &[TablePl
             match d {
                 Dialect::Pg if tp.action == Action::Append => out.push(format!(
                     "-- {};",
-                    pg_serial_bump(&format!("pg_get_serial_sequence({}, {})", ident(&tp.target, d), ident(c, d)), &tp.target, c)
+                    comment_text(&pg_serial_bump(&format!("pg_get_serial_sequence({}, {})", ident(&tp.target, d), ident(c, d)), &tp.target, c))
                 )),
                 Dialect::Pg => out.push(format!("{};", pg_serial_reset(&tp.target, c))),
                 Dialect::Mysql => out.push(format!(
-                    "-- ALTER TABLE {} AUTO_INCREMENT = <MAX({}) + 1>;",
-                    ident(&tp.target, d),
-                    ident(c, d)
+                    "-- {}",
+                    comment_text(&format!("ALTER TABLE {} AUTO_INCREMENT = <MAX({}) + 1>;", ident(&tp.target, d), ident(c, d)))
                 )),
                 Dialect::Sqlite => {}
             }
