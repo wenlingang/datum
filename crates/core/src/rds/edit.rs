@@ -5,7 +5,8 @@
 //! - 只按字段 / 成员 / 下标改界面上显示出来的那部分,不整体读写 key:大 key 本来就只读了前 1000 个元素;
 //! - 写之前核对类型:key 被删或换了类型时报错,不会让 HSET / SADD 之类把它悄悄重新建出来;
 //! - 多步改动(改字段名、删列表元素)用 MULTI/EXEC 一次提交。多路复用连接被别的请求共用,不能 WATCH,
-//!   所以「核对旧值」与事务之间仍有极短的窗口;换来的是不依赖 Lua(不少托管实例禁用 EVAL)。
+//!   所以「核对旧值」与事务之间仍有极短的窗口。列表按下标改 / 删下标会被别人的插入挤偏,
+//!   优先用一段 Lua 把核对和写入合成一步;实例禁用了 EVAL(不少托管实例如此)时退回 MULTI/EXEC。
 
 use super::client::{cell_text, main_err};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -153,13 +154,49 @@ fn check_score(s: &str) -> AppResult<&str> {
 }
 
 /// 列表下标处的当前值须与界面上显示的一致,否则说明列表已被改动(插入 / 删除会让下标整体错位)。
-async fn expect_list_item(con: &mut MultiplexedConnection, key: &str, index: i64, old: &str) -> AppResult<()> {
-    let cur: Option<Vec<u8>> = redis::cmd("LINDEX").arg(key).arg(index).query_async(con).await.map_err(main_err)?;
-    if cur.as_deref() == Some(old.as_bytes()) {
-        Ok(())
-    } else {
-        Err(invalid(t!("core.err.redis_list_changed", index = index)))
+/// 核对和写入放在同一段 Lua 里原子执行:分两步时,中间别人 LPUSH 一下就会改错 / 删错另一格。
+/// `tomb` 为 Some 时是删除:先把这一格换成独一无二的占位值,再 LREM 掉它
+/// (直接按值 LREM 会删掉第一个相同的值,列表里有重复值时删的未必是选中的那一格)。
+const LIST_CAS: &str = r#"
+if redis.call('LINDEX', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('LSET', KEYS[1], ARGV[1], ARGV[3])
+if ARGV[4] == '1' then redis.call('LREM', KEYS[1], 1, ARGV[3]) end
+return 1
+"#;
+
+async fn list_cas(con: &mut MultiplexedConnection, key: &str, index: i64, old: &str, new: &[u8], delete: bool) -> AppResult<()> {
+    let r: redis::RedisResult<i64> = redis::cmd("EVAL")
+        .arg(LIST_CAS)
+        .arg(1)
+        .arg(key)
+        .arg(index)
+        .arg(old.as_bytes())
+        .arg(new)
+        .arg(if delete { "1" } else { "0" })
+        .query_async(con)
+        .await;
+    match r {
+        Ok(1) => Ok(()),
+        Ok(_) => Err(invalid(t!("core.err.redis_list_changed", index = index))),
+        // 连接 / 超时问题照常报错;服务端拒绝(禁用 EVAL、ACL 没有 @scripting)时退回两步写法
+        Err(e) if e.is_io_error() || e.is_timeout() || e.is_connection_dropped() => Err(main_err(e)),
+        Err(_) => list_cas_fallback(con, key, index, old, new, delete).await,
     }
+}
+
+/// 不用 Lua 的写法:先 LINDEX 核对,再在一个事务里写入。核对与写入之间有极短的窗口。
+async fn list_cas_fallback(con: &mut MultiplexedConnection, key: &str, index: i64, old: &str, new: &[u8], delete: bool) -> AppResult<()> {
+    let cur: Option<Vec<u8>> = redis::cmd("LINDEX").arg(key).arg(index).query_async(con).await.map_err(main_err)?;
+    if cur.as_deref() != Some(old.as_bytes()) {
+        return Err(invalid(t!("core.err.redis_list_changed", index = index)));
+    }
+    let mut p = redis::pipe();
+    p.atomic().cmd("LSET").arg(key).arg(index).arg(new).ignore();
+    if delete {
+        p.cmd("LREM").arg(key).arg(1).arg(new).ignore();
+    }
+    let () = p.query_async(con).await.map_err(main_err)?;
+    Ok(())
 }
 
 pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -> AppResult<EditResult> {
@@ -217,8 +254,7 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
         }
         KeyEdit::ListSet { index, old, value } => {
             expect_type(con, key, "list").await?;
-            expect_list_item(con, key, *index, old).await?;
-            let () = redis::cmd("LSET").arg(key).arg(*index).arg(value.as_bytes()).query_async(con).await.map_err(main_err)?;
+            list_cas(con, key, *index, old, value.as_bytes(), false).await?;
             Ok(EditResult::n(1))
         }
         KeyEdit::ListPush { value, head } => {
@@ -236,17 +272,8 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
         }
         KeyEdit::ListDel { index, old } => {
             expect_type(con, key, "list").await?;
-            expect_list_item(con, key, *index, old).await?;
-            // 按下标删:先把这一格换成独一无二的占位值,再 LREM 掉这个占位值,两步在同一事务里。
-            // 直接按值 LREM 会删掉第一个相同的值,列表里有重复值时删的未必是选中的那一格。
             let tomb = format!("__datum_deleted__{}", uuid::Uuid::new_v4());
-            let () = redis::pipe()
-                .atomic()
-                .cmd("LSET").arg(key).arg(*index).arg(&tomb).ignore()
-                .cmd("LREM").arg(key).arg(1).arg(&tomb).ignore()
-                .query_async(con)
-                .await
-                .map_err(main_err)?;
+            list_cas(con, key, *index, old, tomb.as_bytes(), true).await?;
             Ok(EditResult::n(1))
         }
         KeyEdit::SetAdd { member } => {
