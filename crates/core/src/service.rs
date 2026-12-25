@@ -500,9 +500,10 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
         };
         let detail = match undo_table_detail(state, kind, id, schema.as_deref(), &name).await {
             Ok(d) => Some(d),
-            // 不带前缀的表名在辅助会话上可能查不到(PG 临时表、用户会话里 SET search_path),沿用以前的做法:
-            // 没有表结构时 UPDATE 因不知道主键不能撤销,DELETE 照常整行插回
-            Err(_) if schema.is_none() => None,
+            // PG 不带前缀的表名在辅助会话上可能查不到(临时表、用户会话里 SET search_path),沿用以前的做法:
+            // 没有表结构时 UPDATE 因不知道主键不能撤销,DELETE 照常整行插回(bytea 的文本形式 \x… 能原样插回;
+            // MySQL / SQLite 的 BLOB 没有表结构就写不对,所以只放过 PG)
+            Err(_) if schema.is_none() && *kind == DbKind::Pg => None,
             Err(_) => return Ok(no(unsupported_reason(Unsupported::NoTableDetail))),
         };
         // 有外键会跟着级联删 / 置空子表行时,插回父表行也恢复不了子表
