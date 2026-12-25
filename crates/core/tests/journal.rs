@@ -49,7 +49,7 @@ async fn run_logged(st: &AppState, kind: DbKind, id: &str, sql: &str, source: &s
     let prep = service::undo_prepare(st, &kind, id, sql).await.unwrap();
     assert!(prep.reason.is_none(), "{sql}: {:?}", prep.reason);
     let affected = exec(st, kind, id, sql).await;
-    let entry = JournalEntry {
+    let mut entry = JournalEntry {
         session: "previous-run".into(),
         conn_id: id.into(),
         conn_name: "journal".into(),
@@ -63,6 +63,8 @@ async fn run_logged(st: &AppState, kind: DbKind, id: &str, sql: &str, source: &s
         undo: Some(UndoData::from(&prep)),
         ..Default::default()
     };
+    // 界面记录时会先抓执行后的指纹
+    service::journal_capture_after(st, &mut entry, false).await;
     commands::journal_append(st, entry).unwrap().unwrap()
 }
 
@@ -129,6 +131,8 @@ async fn check_restart_round_trip(dir: PathBuf, c: Connection) {
     let check = service::journal_undo_check(&st, &kind, &id, &multi_b).await.unwrap();
     assert!(check.previous_session && check.checked, "{check:?}");
     assert_eq!((check.missing, check.existing), (0, 0));
+    let check = service::journal_undo_check(&st, &kind, &id, &multi_a).await.unwrap();
+    assert_eq!((check.missing, check.changed), (0, 0), "执行后没人再改过:{check:?}");
 
     // 倒序撤销这一批,再撤销第一条:数据回到原样
     undo_from_journal(&st, kind, &id, &multi_b).await;
@@ -150,7 +154,11 @@ async fn check_restart_round_trip(dir: PathBuf, c: Connection) {
     let upd = run_logged(&st, kind, &id, "UPDATE journal_items SET note = 'z' WHERE id IN (2, 3)", "editor", None).await;
     exec(&st, kind, &id, "DELETE FROM journal_items WHERE id = 3").await;
     let check = service::journal_undo_check(&st, &kind, &id, &upd).await.unwrap();
-    assert_eq!(check.missing, 1, "{check:?}");
+    assert_eq!((check.missing, check.changed), (1, 0), "{check:?}");
+    // 执行后别人又改了还在的那一行:撤销会覆盖它
+    exec(&st, kind, &id, "UPDATE journal_items SET status = 'other' WHERE id = 2").await;
+    let check = service::journal_undo_check(&st, &kind, &id, &upd).await.unwrap();
+    assert_eq!((check.missing, check.changed), (1, 1), "{check:?}");
 
     // 表格编辑:暂存的改动写成等价 SQL 抓快照,提交后可撤销
     exec(&st, kind, &id, "DELETE FROM journal_items").await;

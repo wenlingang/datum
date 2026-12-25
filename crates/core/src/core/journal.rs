@@ -66,6 +66,10 @@ pub struct UndoSnapshot {
     pub primary_key: Vec<String>,
     /// 每行的主键值(SQL 字面量),与 primary_key 对应
     pub keys: Vec<Vec<String>>,
+    /// UPDATE:执行后这些行的指纹(整行取值的哈希,顺序无关);撤销前比对,发现执行后又被改过的行。
+    /// 空表示没抓到(旧记录、执行后重查失败)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 /// 记录里的撤销数据:反向语句(按执行顺序)+ 快照。

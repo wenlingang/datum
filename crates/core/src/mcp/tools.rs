@@ -336,7 +336,7 @@ impl Tools<'_> {
         let started = std::time::Instant::now();
         let result = service::query_meta(self.state, &conn.kind, &conn.id, &stmt, Some(WRITE_ROWS)).await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let entry = JournalEntry {
+        let mut entry = JournalEntry {
             conn_id: conn.id.clone(),
             conn_name: conn.name.clone(),
             env: conn.env_label().into(),
@@ -352,6 +352,7 @@ impl Tools<'_> {
             undo_reason: undo.as_ref().and_then(|u| u.reason.clone()),
             ..Default::default()
         };
+        service::journal_capture_after(self.state, &mut entry, true).await;
         let _ = self.state.journal().append(entry);
         match result {
             Ok(mut r) => {

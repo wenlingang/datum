@@ -956,6 +956,8 @@ export interface UndoCheck {
   checked: boolean;
   missing: number;
   existing: number;
+  /** UPDATE:执行后又被改过的行数(撤销会覆盖那些改动) */
+  changed: number;
   error: string | null;
 }
 

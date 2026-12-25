@@ -22,8 +22,14 @@ impl Journal {
 
     /// 追加一条记录;返回记录 id,写日志关掉时为 null。
     pub async fn record(entry: JsonValue) -> Result<Option<String>, String> {
-        let entry: JournalEntry = from(entry, "journal entry")?;
-        spawn(async move { core_cmd::journal_append(&state(), entry) }).await?.map_err(err)
+        let mut entry: JournalEntry = from(entry, "journal entry")?;
+        spawn(async move {
+            // 界面在写语句执行完后才记;执行后的行与写入同在用户会话上读
+            service::journal_capture_after(&state(), &mut entry, false).await;
+            core_cmd::journal_append(&state(), entry)
+        })
+        .await?
+        .map_err(err)
     }
 
     /// 列表(最新在前):`filter` 为 `{ source, status, text, from, to, limit }`,都可省。
@@ -42,7 +48,7 @@ impl Journal {
         spawn(async move { core_cmd::journal_undoable(&state(), &conn_id) }).await.and_then(json)
     }
 
-    /// 撤销前核对:`{ previousSession, laterWrites, undoneBy, checked, missing, existing, error }`。
+    /// 撤销前核对:`{ previousSession, laterWrites, undoneBy, checked, missing, existing, changed, error }`。
     pub async fn undo_check(kind: String, conn_id: String, id: String) -> Result<JsonValue, String> {
         let k: DbKind = from(JsonValue::String(kind), "kind")?;
         spawn(async move { service::journal_undo_check(&state(), &k, &conn_id, &id).await })

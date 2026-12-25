@@ -628,6 +628,7 @@ fn journal_snapshot(
         total: snap.rows.len(),
         primary_key: if keys.is_some() { key.to_vec() } else { vec![] },
         keys: keys.unwrap_or_default(),
+        after: vec![],
     }
 }
 
@@ -686,6 +687,8 @@ pub struct UndoCheck {
     pub missing: usize,
     /// DELETE 的撤销:要插回去的行,现在又有了同主键的行数(插回去会冲突)
     pub existing: usize,
+    /// UPDATE 的撤销:执行后又被改过的行数(撤销会覆盖那些改动);执行后没抓到指纹的记录不比对
+    pub changed: usize,
     /// 核对查询出错(给人看的原因);出错不拦着撤销,只提醒
     pub error: Option<String>,
 }
@@ -713,10 +716,23 @@ pub async fn journal_undo_check(state: &AppState, kind: &DbKind, id: &str, entry
         return Ok(check);
     }
     for s in &undo.snapshots {
+        // UPDATE 抓过执行后的指纹:取回整行,数还在的行、比对有没有又被改过
+        let compare = !s.delete && !s.after.is_empty();
         let mut found = 0usize;
-        for chunk in s.keys.chunks(200) {
-            let sql = crate::sql::undo::count_keys_sql(&s.table, &s.primary_key, chunk, dialect);
-            match query_read_only_timeout(state, kind, id, &sql, 1, UNDO_TIMEOUT_MS).await {
+        let mut now = Vec::new();
+        for chunk in s.keys.chunks(KEY_CHUNK) {
+            let r = if compare {
+                let sql = crate::sql::undo::select_keys_sql(&s.table, &s.primary_key, chunk, dialect);
+                query_read_only_timeout(state, kind, id, &sql, chunk.len() as u32 + 1, UNDO_TIMEOUT_MS).await
+            } else {
+                let sql = crate::sql::undo::count_keys_sql(&s.table, &s.primary_key, chunk, dialect);
+                query_read_only_timeout(state, kind, id, &sql, 1, UNDO_TIMEOUT_MS).await
+            };
+            match r {
+                Ok(r) if compare => {
+                    found += r.rows.len();
+                    now.extend(r.rows.iter().map(|row| crate::sql::undo::row_fingerprint(row)));
+                }
                 Ok(r) => {
                     found += r.rows.first().and_then(|row| row.first()).and_then(|v| v.as_deref()).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
                 }
@@ -730,10 +746,60 @@ pub async fn journal_undo_check(state: &AppState, kind: &DbKind, id: &str, entry
         if s.delete {
             check.existing += found;
         } else {
-            check.missing += s.total.saturating_sub(found);
+            let missing = s.total.saturating_sub(found);
+            check.missing += missing;
+            if compare {
+                // 找不到相同整行的指纹 = 不在了的行 + 又被改过的行
+                check.changed += crate::sql::undo::unmatched_fingerprints(&s.after, &now).saturating_sub(missing);
+            }
         }
     }
     Ok(check)
+}
+
+/// 撤销核对 / 抓指纹时一次查询带的主键数。
+const KEY_CHUNK: usize = 200;
+
+/// 写语句执行成功后、写进记录之前调用:给 UPDATE 的快照抓执行后整行的指纹,撤销前据此发现之后又被别人改过的行。
+/// `meta` 与执行写入的会话一致(MCP 走辅助会话);用户会话停在事务里时读得到没提交的新值。
+/// 抓取失败只是少了这项比对,不影响记录本身。
+pub async fn journal_capture_after(state: &AppState, entry: &mut crate::core::journal::JournalEntry, meta: bool) {
+    if !entry.ok {
+        return;
+    }
+    let settings = state.journal().settings();
+    if !settings.enabled || !settings.store_rows {
+        return;
+    }
+    let Ok(kind) = serde_json::from_value::<DbKind>(serde_json::Value::String(entry.kind.clone())) else {
+        return;
+    };
+    let Some(dialect) = Dialect::from_kind(&kind) else {
+        return;
+    };
+    let id = entry.conn_id.clone();
+    let Some(undo) = entry.undo.as_mut() else {
+        return;
+    };
+    for s in undo.snapshots.iter_mut() {
+        if s.delete || s.primary_key.is_empty() || s.keys.len() != s.total || s.total == 0 {
+            continue;
+        }
+        let mut after = Vec::with_capacity(s.total);
+        let mut ok = true;
+        for chunk in s.keys.chunks(KEY_CHUNK) {
+            let sql = crate::sql::undo::select_keys_sql(&s.table, &s.primary_key, chunk, dialect);
+            match read_only_timeout(state, &kind, &id, &sql, chunk.len() as u32 + 1, UNDO_TIMEOUT_MS, meta).await {
+                Ok(r) => after.extend(r.rows.iter().map(|row| crate::sql::undo::row_fingerprint(row))),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        // 行数比快照少(同一批里又删掉了)也照样存:撤销前比对的是「执行后的样子」
+        s.after = if ok { after } else { vec![] };
+    }
 }
 
 pub async fn table_detail(
