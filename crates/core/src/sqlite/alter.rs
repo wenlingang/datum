@@ -912,6 +912,8 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
     let mut defs = vec![];
     // 新表沿用了 AUTOINCREMENT:DROP 旧表会连带删掉它在 sqlite_sequence 里的计数
     let mut autoinc = false;
+    // 新表有没有 rowid 别名列(唯一主键、类型恰好是 INTEGER):有的话 rowid 就是这列的值,跟着列复制
+    let mut new_alias = false;
     for c in &plan.columns {
         let mut s = ident(&c.name);
         let p = c.orig.as_deref().and_then(pcol);
@@ -923,6 +925,7 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
             s.push(' ');
             s.push_str(&ty);
         }
+        new_alias |= c.pk && new_pk.len() == 1 && ty.eq_ignore_ascii_case("INTEGER");
         let seg = |k: Seg| p.and_then(|p| p.segs.iter().find(|(x, _)| *x == k).map(|(_, t)| t.clone()));
         if c.pk && column_pk {
             // 原来就是唯一的列主键:沿用原写法(保留 AUTOINCREMENT、排序、冲突子句)
@@ -1010,12 +1013,19 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
 
     let mut body = vec!["PRAGMA legacy_alter_table = ON".to_string(), create];
     if !copy.is_empty() {
-        body.push(format!(
-            "INSERT INTO {} ({}) SELECT {} FROM {tq}",
-            ident(&tmp),
-            copy.iter().map(|c| ident(&c.name)).collect::<Vec<_>>().join(", "),
-            copy.iter().map(|c| ident(c.orig.as_deref().unwrap_or_default())).collect::<Vec<_>>().join(", ")
-        ));
+        // 普通 rowid 表(没有 INTEGER PRIMARY KEY 别名列)不带上 rowid 复制,新表会从 1 重新编号,
+        // 别处按 rowid 记的引用(应用里存的 rowid、外部内容的 FTS 表)就对不上了。
+        // rowid 的三个名字都被列名占用时没法引用它,只能照旧;WITHOUT ROWID 表或解析不了原表时不处理。
+        let rowid_table = parsed.is_some_and(|p| !p.options.to_ascii_uppercase().contains("WITHOUT"));
+        let used: HashSet<String> = snap.columns.iter().chain(&plan.columns).map(|c| lc(&c.name)).collect();
+        let rowid = ["rowid", "_rowid_", "oid"].into_iter().find(|n| !used.contains(*n)).filter(|_| rowid_table && !new_alias);
+        let mut into: Vec<String> = copy.iter().map(|c| ident(&c.name)).collect();
+        let mut from: Vec<String> = copy.iter().map(|c| ident(c.orig.as_deref().unwrap_or_default())).collect();
+        if let Some(r) = rowid {
+            into.insert(0, r.to_string());
+            from.insert(0, r.to_string());
+        }
+        body.push(format!("INSERT INTO {} ({}) SELECT {} FROM {tq}", ident(&tmp), into.join(", "), from.join(", ")));
     }
 
     // 受列改名 / 删列影响的视图:先删,改完再按原定义(跟着改名)重建

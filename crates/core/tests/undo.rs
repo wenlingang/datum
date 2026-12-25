@@ -140,6 +140,26 @@ async fn check_round_trips(st: &AppState, kind: DbKind, id: &str) {
         exec(st, kind, id, "DROP TABLE undo_q").await;
     }
 
+    // 生成列与 PG 的 GENERATED ALWAYS 标识列:插回时略过生成列、标识列保留原值
+    if kind != DbKind::Sqlite {
+        exec(st, kind, id, "DROP TABLE IF EXISTS undo_gen").await;
+        let ddl = match kind {
+            DbKind::Pg => "CREATE TABLE undo_gen (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a * 2) STORED)",
+            _ => "CREATE TABLE undo_gen (id INT AUTO_INCREMENT PRIMARY KEY, a INT, b INT AS (a * 2) VIRTUAL, c INT AS (a + 1) STORED)",
+        };
+        exec(st, kind, id, ddl).await;
+        exec(st, kind, id, "INSERT INTO undo_gen (a) VALUES (1), (2), (3)").await;
+        let gen_rows = || service::query(st, &kind, id, "SELECT * FROM undo_gen ORDER BY id", None);
+        let before_gen = gen_rows().await.unwrap().rows;
+        let sql = "DELETE FROM undo_gen WHERE a >= 2";
+        let prep = service::undo_prepare(st, &kind, id, sql).await.unwrap();
+        assert!(prep.reason.is_none(), "{:?}", prep.reason);
+        exec(st, kind, id, sql).await;
+        service::import_sql(st, &kind, id, prep.statements).await.unwrap();
+        assert_eq!(gen_rows().await.unwrap().rows, before_gen, "撤销后生成列重新算出、id 保持原值");
+        exec(st, kind, id, "DROP TABLE undo_gen").await;
+    }
+
     // 外键级联删除 / 置空子表行:撤销恢复不了子表,不提供
     exec(st, kind, id, "DROP TABLE IF EXISTS undo_child").await;
     exec(st, kind, id, "DROP TABLE IF EXISTS undo_parent").await;

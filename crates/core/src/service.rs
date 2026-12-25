@@ -514,6 +514,17 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
                 Err(_) => return Ok(no(unsupported_reason(Unsupported::NoTableDetail))),
             }
         }
+        // 生成列插不回去(PG / MySQL 会报错),PG 的 GENERATED ALWAYS 标识列插原值要加 OVERRIDING SYSTEM VALUE
+        let (generated, identity_always) = if is_delete {
+            match undo_generated_columns(state, kind, id, schema.as_deref(), &name, meta).await {
+                Ok(g) => g,
+                // 没有表结构的 PG 表(见上)查不到就照旧整行插回
+                Err(_) if detail.is_none() => (vec![], false),
+                Err(_) => return Ok(no(unsupported_reason(Unsupported::NoTableDetail))),
+            }
+        } else {
+            (vec![], false)
+        };
         // 二进制值让数据库写好字面量再取回(见 sql::undo 模块说明)
         let (sql, literal) = match &detail {
             Some(det) => undo::binary_safe_snapshot(&q.snapshot_sql, &det.columns, dialect),
@@ -526,7 +537,8 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
         let table_key: Vec<String> =
             detail.map(|d| d.columns.into_iter().filter(|c| c.is_pk).map(|c| c.name).collect()).unwrap_or_default();
         let primary_key = if matches!(q.op, crate::sql::impact::WriteOp::Update { .. }) { table_key.clone() } else { vec![] };
-        let snap = Snapshot { table: q.table, op: q.op, columns: r.columns, rows: r.rows, primary_key, literal };
+        let snap =
+            Snapshot { table: q.table, op: q.op, columns: r.columns, rows: r.rows, primary_key, literal, generated, identity_always };
         rows += snap.rows.len();
         match undo::statements(&snap, dialect) {
             Ok(s) => per_statement.push(s),
@@ -604,6 +616,46 @@ async fn cascades_on_delete(
         DbKind::Redis => return Ok(false),
     };
     Ok(!read_only_timeout(state, kind, id, &sql, 1, UNDO_TIMEOUT_MS, meta).await?.rows.is_empty())
+}
+
+/// 表里插不进值的列:PG / MySQL 的生成列(名字),以及 PG 有没有 GENERATED ALWAYS 标识列。
+/// SQLite 不用查:快照按 `PRAGMA table_info` 的列取值,本来就不含生成列。
+async fn undo_generated_columns(
+    state: &AppState,
+    kind: &DbKind,
+    id: &str,
+    schema: Option<&str>,
+    table: &str,
+    meta: bool,
+) -> AppResult<(Vec<String>, bool)> {
+    use crate::sql::build::literal;
+    let sql = match kind {
+        // attgenerated 是 PG 12 起才有的列,经 to_jsonb 取,老版本取到空值而不是报错
+        DbKind::Pg => format!(
+            "SELECT a.attname, CASE WHEN coalesce(to_jsonb(a) ->> 'attgenerated', '') <> '' THEN 'g' ELSE 'i' END \
+             FROM pg_catalog.pg_attribute AS a WHERE a.attrelid = {} AND a.attnum > 0 AND NOT a.attisdropped \
+             AND (coalesce(to_jsonb(a) ->> 'attgenerated', '') <> '' OR coalesce(to_jsonb(a) ->> 'attidentity', '') = 'a')",
+            pg::browse::regclass_in(schema, table)
+        ),
+        DbKind::Mysql => format!(
+            "SELECT COLUMN_NAME, 'g' FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
+             AND (EXTRA LIKE '%VIRTUAL GENERATED%' OR EXTRA LIKE '%STORED GENERATED%' OR EXTRA LIKE '%PERSISTENT GENERATED%')",
+            schema.map(|s| literal(s, Dialect::Mysql)).unwrap_or_else(|| "DATABASE()".into()),
+            literal(table, Dialect::Mysql)
+        ),
+        DbKind::Sqlite | DbKind::Redis => return Ok((vec![], false)),
+    };
+    let r = read_only_timeout(state, kind, id, &sql, 2000, UNDO_TIMEOUT_MS, meta).await?;
+    let mut generated = vec![];
+    let mut identity_always = false;
+    for row in r.rows {
+        match (row.first().cloned().flatten(), row.get(1).and_then(|v| v.as_deref())) {
+            (Some(name), Some("g")) => generated.push(name),
+            (Some(_), Some("i")) => identity_always = true,
+            _ => {}
+        }
+    }
+    Ok((generated, identity_always))
 }
 
 /// 快照 → 写操作记录里存的形状:前几行给人看,主键值留着撤销前核对。
