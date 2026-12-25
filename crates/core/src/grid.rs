@@ -3,6 +3,7 @@
 use crate::json::{self, Kind, Node, PathSeg};
 use rust_i18n::t;
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 pub type Cell = Option<String>;
 
@@ -276,15 +277,44 @@ pub fn filter_indices(
 
 // ---------------------------------------------------------------- 导出
 
-/// 查询结果 → CSV。含分隔符/引号/换行的字段用双引号包裹并转义。
-pub fn to_csv(columns: &[String], rows: &[&Vec<Cell>]) -> String {
-    fn esc(v: &str) -> String {
-        if v.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", v.replace('"', "\"\""))
-        } else {
-            v.to_string()
-        }
+/// 导出 CSV 时是否防止表格软件执行公式(设置 › 数据与隐私,默认关闭)。由界面偏好在启动和修改时写入。
+static CSV_FORMULA_GUARD: AtomicBool = AtomicBool::new(false);
+
+pub fn set_csv_formula_guard(on: bool) {
+    CSV_FORMULA_GUARD.store(on, AtomicOrdering::Relaxed);
+}
+
+pub fn csv_formula_guard() -> bool {
+    CSV_FORMULA_GUARD.load(AtomicOrdering::Relaxed)
+}
+
+/// 防公式:以 `= + - @`、制表符或回车开头且不是数字的值前加一个单引号,Excel / Numbers 打开时
+/// 按文本显示、不当公式执行;纯数字(如 `-5`)不动。
+pub fn csv_guarded(v: &str) -> std::borrow::Cow<'_, str> {
+    let formula_like = v.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        && v.trim().parse::<f64>().map_or(true, |n| !n.is_finite());
+    if formula_like { format!("'{v}").into() } else { v.into() }
+}
+
+/// CSV 的一个字段:`guard` 开启时先按 [`csv_guarded`] 处理;含分隔符 / 引号 / 换行的字段用双引号包裹并转义。
+/// 开启时含 `;` 的字段也加引号:分号做列表分隔符的区域(德、法等)里 Excel 会在 `;` 处切列,
+/// `x;=HYPERLINK(…)` 的后半段就成了一个独立的公式单元格。
+pub fn csv_cell(v: &str, guard: bool) -> String {
+    let v = if guard { csv_guarded(v) } else { v.into() };
+    if v.contains([',', '"', '\n', '\r']) || (guard && v.contains(';')) {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v.into_owned()
     }
+}
+
+/// 查询结果 → CSV(按当前设置决定是否防公式,见 [`csv_cell`])。
+pub fn to_csv(columns: &[String], rows: &[&Vec<Cell>]) -> String {
+    to_csv_with(columns, rows, csv_formula_guard())
+}
+
+pub fn to_csv_with(columns: &[String], rows: &[&Vec<Cell>], guard: bool) -> String {
+    let esc = |v: &str| csv_cell(v, guard);
     let mut lines = vec![columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(",")];
     for row in rows {
         lines.push(
@@ -732,6 +762,21 @@ mod tests {
         // 签名里带上路径:同列不同字段的条件不相同
         let g = FilterRow { path: vec![k("a"), k("s")], ..f.clone() };
         assert_ne!(filters_signature(&[f], Conj::And), filters_signature(&[g], Conj::And));
+    }
+
+    #[test]
+    fn csv_formula_guard_prefixes_only_formula_like_text() {
+        let cols = vec!["=hdr".to_string()];
+        let r1 = vec![Some("=HYPERLINK(\"http://x\",\"y\")".to_string()), Some("-5".into()), Some("+1.5e3".into())];
+        let r2 = vec![Some("@SUM(A1)".into()), Some("-inf".into()), Some("\tcmd".into())];
+        let r3 = vec![Some("a=b".into()), Some("x;=1+1".into()), Some("-- note".into())];
+        let rows = [&r1, &r2, &r3];
+        assert_eq!(
+            to_csv_with(&cols, &rows, true),
+            "'=hdr\r\n\"'=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\",-5,+1.5e3\r\n'@SUM(A1),'-inf,'\tcmd\r\na=b,\"x;=1+1\",'-- note"
+        );
+        // 默认关闭:原样导出
+        assert_eq!(to_csv_with(&cols, &rows[..1], false), "=hdr\r\n\"=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\",-5,+1.5e3");
     }
 
     #[test]

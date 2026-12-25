@@ -264,6 +264,8 @@ export interface Prefs {
   keymap?: Record<string, string | null>;
   /** 跳过的版本号:后台发现的新版本等于它时不提示;更高版本照常提示。 */
   skippedUpdate?: string | null;
+  /** 导出 / 复制 CSV 时防止表格软件执行公式;默认关闭 */
+  csvFormulaGuard?: boolean;
 }
 
 export type Protocol = "openai" | "anthropic" | string;

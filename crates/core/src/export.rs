@@ -92,6 +92,8 @@ pub struct FileSink {
     /// Excel:行收在这里,结束时整份写出
     xlsx_rows: Vec<Vec<Cell>>,
     part: PartFile,
+    /// CSV 防公式(开始导出时取一次设置,整份文件一致)
+    csv_guard: bool,
 }
 
 impl FileSink {
@@ -107,6 +109,7 @@ impl FileSink {
             rows: 0,
             xlsx_rows: vec![],
             part,
+            csv_guard: crate::grid::csv_formula_guard(),
         })
     }
 
@@ -150,14 +153,6 @@ impl FileSink {
     }
 }
 
-fn csv_field(v: &str) -> String {
-    if v.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", v.replace('"', "\"\""))
-    } else {
-        v.to_string()
-    }
-}
-
 fn md_field(v: &str) -> String {
     v.replace('|', "\\|").replace("\r\n", " ").replace('\n', " ")
 }
@@ -167,7 +162,7 @@ impl RowSink for FileSink {
         self.columns = columns.to_vec();
         match self.format {
             Format::Csv => {
-                let head = columns.iter().map(|c| csv_field(c)).collect::<Vec<_>>().join(",");
+                let head = columns.iter().map(|c| crate::grid::csv_cell(c, self.csv_guard)).collect::<Vec<_>>().join(",");
                 self.write(&head)?;
             }
             Format::Markdown => {
@@ -189,7 +184,7 @@ impl RowSink for FileSink {
         self.rows += 1;
         match self.format {
             Format::Csv => {
-                let line = row.iter().map(|c| csv_field(c.as_deref().unwrap_or(""))).collect::<Vec<_>>().join(",");
+                let line = row.iter().map(|c| crate::grid::csv_cell(c.as_deref().unwrap_or(""), self.csv_guard)).collect::<Vec<_>>().join(",");
                 self.write("\r\n")?;
                 self.write(&line)
             }

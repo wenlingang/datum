@@ -168,6 +168,14 @@ settings:
     en: "Off by default: on connections marked prod, AI only sees table structure — it does not run queries itself, and natural-language filters send no sample rows. When on, query results are sent to your AI provider."
     zh-CN: 默认关闭:标记为 prod 的连接上,AI 只能看表结构,不会自己执行查询,一句话筛选也不附带样例行。开启后,查询结果会发送给 AI 服务商。
     zh-TW: 預設關閉:標記為 prod 的連線上,AI 只能看資料表結構,不會自行執行查詢,一句話篩選也不附帶樣例列。開啟後,查詢結果會傳送給 AI 服務商。
+  csv_formula_guard:
+    en: Stop spreadsheet apps from running formulas in CSV
+    zh-CN: 导出 CSV 时防止表格软件执行公式
+    zh-TW: 匯出 CSV 時防止試算表軟體執行公式
+  csv_formula_guard_hint:
+    en: "Off by default. When on, exported or copied CSV cells that start with = + - @ and are not numbers get a leading single quote, so Excel and Numbers show them as text; the file then differs slightly from the values in the database. Excel exports are not affected."
+    zh-CN: 默认关闭。开启后,导出或复制为 CSV 时,以 = + - @ 开头且不是数字的单元格前加一个单引号,Excel、Numbers 打开时按文本显示;导出的内容会和库里的值不完全一致。Excel 格式导出不受影响。
+    zh-TW: 預設關閉。開啟後,匯出或複製為 CSV 時,以 = + - @ 開頭且不是數字的儲存格前加一個單引號,Excel、Numbers 開啟時以文字顯示;匯出的內容會和資料庫裡的值不完全一致。Excel 格式匯出不受影響。
   section_appearance:
     en: Appearance
     zh-CN: 外观
