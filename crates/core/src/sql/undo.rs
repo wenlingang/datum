@@ -26,6 +26,10 @@ pub struct Snapshot {
     pub primary_key: Vec<String>,
     /// 各列的值是否已是数据库写好的 SQL 字面量(见模块说明);空表示都不是
     pub literal: Vec<bool>,
+    /// DELETE 撤销时不能写入的列(PG / MySQL 的生成列):插回时略过,由数据库重新算
+    pub generated: Vec<String>,
+    /// 表里有 PG 的 GENERATED ALWAYS 标识列:插回原值要加 OVERRIDING SYSTEM VALUE
+    pub identity_always: bool,
 }
 
 /// 数据库写好的字面量是否规整:数字、NULL、'…'(内部单引号成对)、X'十六进制'。
@@ -204,12 +208,14 @@ pub fn statements(s: &Snapshot, d: Dialect) -> Result<Vec<String>, Unsupported> 
     match &s.op {
         WriteOp::WholeTable => Err(Unsupported::WholeTable),
         WriteOp::Delete => {
-            let cols = s.columns.iter().map(|c| ident(c, d)).collect::<Vec<_>>().join(", ");
+            let keep: Vec<usize> = (0..s.columns.len()).filter(|&i| !s.generated.contains(&s.columns[i])).collect();
+            let cols = keep.iter().map(|&i| ident(&s.columns[i], d)).collect::<Vec<_>>().join(", ");
+            let overriding = if s.identity_always && d == Dialect::Pg { " OVERRIDING SYSTEM VALUE" } else { "" };
             Ok(s.rows
                 .iter()
                 .map(|r| {
-                    let vals = (0..r.len()).map(|i| value(s, r, i, d)).collect::<Vec<_>>().join(", ");
-                    format!("INSERT INTO {} ({cols}) VALUES ({vals})", s.table)
+                    let vals = keep.iter().map(|&i| value(s, r, i, d)).collect::<Vec<_>>().join(", ");
+                    format!("INSERT INTO {} ({cols}){overriding} VALUES ({vals})", s.table)
                 })
                 .collect())
         }
@@ -268,6 +274,8 @@ mod tests {
             ],
             primary_key: pk.iter().map(|s| s.to_string()).collect(),
             literal: vec![],
+            generated: vec![],
+            identity_always: false,
         }
     }
 
@@ -307,6 +315,14 @@ mod tests {
         // MySQL 的标识符与反斜杠转义
         let s = statements(&snap(WriteOp::Delete, &[]), Mysql).unwrap();
         assert!(s[0].contains("(`id`, `status`, `note`)"), "{}", s[0]);
+        // 生成列插回时略过;PG 的 GENERATED ALWAYS 标识列要 OVERRIDING SYSTEM VALUE
+        let mut g = snap(WriteOp::Delete, &[]);
+        g.generated = vec!["status".into()];
+        g.identity_always = true;
+        let s = statements(&g, Pg).unwrap();
+        assert_eq!(s[0], "INSERT INTO public.\"Orders\" (\"id\", \"note\") OVERRIDING SYSTEM VALUE VALUES ('1', NULL)");
+        let s = statements(&g, Mysql).unwrap();
+        assert_eq!(s[1], "INSERT INTO public.\"Orders\" (`id`, `note`) VALUES ('2', 'x')");
     }
 
     #[test]

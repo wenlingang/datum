@@ -288,7 +288,7 @@ fn composite_primary_key_and_generated_column() {
     let r = gen_apply(&c, &p);
     assert!(r.sql.contains("PRIMARY KEY (\"a\", \"b\")"), "{}", r.sql);
     assert!(r.sql.contains("CHECK (a >= 0)"));
-    assert!(r.sql.contains("SELECT \"a\", \"b\" FROM"), "生成列不复制:{}", r.sql);
+    assert!(r.sql.contains("SELECT rowid, \"a\", \"b\" FROM"), "生成列不复制:{}", r.sql);
     assert_eq!(rows(&c, "SELECT a, b, c FROM t ORDER BY a"), vec![vec!["1", "2", "3"], vec!["3", "4", "7"]]);
     let s = snap(&c, "t");
     assert!(s.columns[0].pk && s.columns[1].pk);
@@ -439,4 +439,70 @@ fn rebuild_keeps_autoincrement_sequence() {
     col(&mut p, "age").data_type = "TEXT".into();
     gen_apply(&c, &p);
     assert_eq!(rows(&c, "SELECT name, seq FROM sqlite_sequence"), vec![vec!["t".to_string(), "2".to_string()]]);
+}
+
+/// 没有 INTEGER PRIMARY KEY 的表重建后 rowid 不变(删过中间行也不重新编号);
+/// 有别名列时照旧按列复制;rowid 的名字被列占用时换用 _rowid_ / oid。
+#[test]
+fn rebuild_keeps_rowid() {
+    let c = db("
+        CREATE TABLE t (code TEXT PRIMARY KEY, name TEXT, age INT);
+        INSERT INTO t VALUES ('a', 'x', 1), ('b', 'y', 2), ('c', 'z', 3);
+        DELETE FROM t WHERE code = 'b';
+    ");
+    let mut p = plan_of(&snap(&c, "t"));
+    col(&mut p, "age").data_type = "TEXT".into();
+    let script = gen_apply(&c, &p);
+    assert_eq!(script.mode, AlterMode::Rebuild, "{}", script.sql);
+    assert_eq!(rows(&c, "SELECT rowid, code FROM t ORDER BY rowid"), vec![vec!["1".to_string(), "a".into()], vec!["3".into(), "c".into()]]);
+
+    // 列名占用了 rowid:用 _rowid_ 引用真正的 rowid,rowid 列的值照常复制
+    let c = db("
+        CREATE TABLE t (rowid TEXT, name TEXT, age INT);
+        INSERT INTO t VALUES ('r1', 'x', 1), ('r2', 'y', 2), ('r3', 'z', 3);
+        DELETE FROM t WHERE name = 'y';
+    ");
+    let mut p = plan_of(&snap(&c, "t"));
+    col(&mut p, "age").data_type = "TEXT".into();
+    let script = gen_apply(&c, &p);
+    assert!(script.sql.contains("_rowid_"), "{}", script.sql);
+    assert_eq!(rows(&c, "SELECT _rowid_, rowid FROM t ORDER BY _rowid_"), vec![vec!["1".to_string(), "r1".into()], vec!["3".into(), "r3".into()]]);
+
+    // 去掉 INTEGER 主键(别名列变普通列):原来的 rowid 就是 id,照样保留
+    let c = db("
+        CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO t VALUES (5, 'x'), (9, 'y');
+    ");
+    let mut p = plan_of(&snap(&c, "t"));
+    col(&mut p, "id").pk = false;
+    gen_apply(&c, &p);
+    assert_eq!(rows(&c, "SELECT rowid, id FROM t ORDER BY rowid"), vec![vec!["5".to_string(), "5".into()], vec!["9".into(), "9".into()]]);
+
+    // 有别名列时不额外写 rowid
+    let c = db("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, age INT); INSERT INTO t VALUES (7, 'x', 1);");
+    let mut p = plan_of(&snap(&c, "t"));
+    col(&mut p, "age").data_type = "TEXT".into();
+    let script = gen_apply(&c, &p);
+    assert!(!script.sql.contains("rowid"), "{}", script.sql);
+    assert_eq!(rows(&c, "SELECT rowid, id FROM t"), vec![vec!["7".to_string(), "7".into()]]);
+
+    // 列上写 INTEGER PRIMARY KEY DESC 不是别名:rowid 也要保留
+    let c = db("
+        CREATE TABLE t (id INTEGER PRIMARY KEY DESC, name TEXT, age INT);
+        INSERT INTO t VALUES (10, 'x', 1), (20, 'y', 2), (30, 'z', 3);
+        DELETE FROM t WHERE id = 20;
+    ");
+    let before = rows(&c, "SELECT rowid, id FROM t ORDER BY id");
+    let mut p = plan_of(&snap(&c, "t"));
+    col(&mut p, "age").data_type = "TEXT".into();
+    let script = gen_apply(&c, &p);
+    assert!(script.sql.contains("PRIMARY KEY DESC") && script.sql.contains("SELECT rowid,"), "{}", script.sql);
+    assert_eq!(rows(&c, "SELECT rowid, id FROM t ORDER BY id"), before);
+
+    // WITHOUT ROWID 表不处理
+    let c = db("CREATE TABLE t (code TEXT PRIMARY KEY, age INT) WITHOUT ROWID; INSERT INTO t VALUES ('a', 1);");
+    let mut p = plan_of(&snap(&c, "t"));
+    col(&mut p, "age").data_type = "TEXT".into();
+    let script = gen_apply(&c, &p);
+    assert!(!script.sql.contains("rowid,"), "{}", script.sql);
 }
