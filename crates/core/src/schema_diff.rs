@@ -14,7 +14,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::pg::browse::{ColumnInfo, IndexInfo, TableDetail};
 use crate::service;
 use crate::sql::build::{ident, literal};
-use crate::sql::Dialect;
+use crate::sql::{commented, comment_text, Dialect};
 use crate::sqlite::alter as sqlite_alter;
 use crate::AppState;
 use rust_i18n::t;
@@ -70,10 +70,6 @@ fn default_sql(v: &str, d: Dialect) -> String {
     if is_num || is_expr { t.to_string() } else { literal(t, d) }
 }
 
-/// 写进注释的文字:换行、回车等控制字符换成空格,防止对象名把注释截断、后半截变成可执行语句。
-fn comment_text(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
-}
 
 /// 能否把这段文字当作「一条语句」放进可执行脚本:除末尾的分号外不能再有分号——
 /// 连字符串、引号标识符、注释里的也不行。不去猜引号与注释的边界:各数据库(以及编辑器的语句切分)
@@ -446,11 +442,6 @@ fn index_cols(i: &IndexInfo, d: Dialect) -> String {
 
 fn same_index(a: &IndexInfo, b: &IndexInfo) -> bool {
     norm(&a.columns.replace(' ', "")) == norm(&b.columns.replace(' ', "")) && a.is_unique == b.is_unique
-}
-
-/// 被注释掉的语句(删除类):每一行都加 `-- `,控制字符换成空格(对象名里的换行截不断注释)。
-fn commented(stmt: &str) -> String {
-    stmt.split(['\n', '\r']).map(|l| format!("-- {}", comment_text(l))).collect::<Vec<_>>().join("\n")
 }
 
 /// SQLite 改不了列定义、主键与外键:需要时用改表结构的生成器出一份重建表脚本,让目标表与源表一致。

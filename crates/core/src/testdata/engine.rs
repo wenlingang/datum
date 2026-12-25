@@ -663,7 +663,7 @@ mod tests {
         let rows = vec![vec![Value::Int(1), Value::Text("O'Neil \\".into()), Value::Bool(true), Value::Null, Value::Bytes(vec![0xde, 0xad])]];
         let cols: Vec<String> = ["id", "name", "ok", "x", "b"].iter().map(|s| s.to_string()).collect();
         let pg = insert_sql("t", &cols, &rows, Dialect::Pg);
-        assert!(pg.contains("(1, 'O''Neil \\', TRUE, NULL, decode('dead', 'hex'))"), "{pg}");
+        assert!(pg.contains("(1, E'O''Neil \\\\', TRUE, NULL, decode('dead', 'hex'))"), "{pg}");
         let my = insert_sql("t", &cols, &rows, Dialect::Mysql);
         assert!(my.starts_with("INSERT INTO `t` (`id`"), "{my}");
         assert!(my.contains("'O''Neil \\\\', 1, NULL, X'dead'"), "{my}");

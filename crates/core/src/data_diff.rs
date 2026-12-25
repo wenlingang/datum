@@ -18,7 +18,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::pg::browse::TableDetail;
 use crate::service;
 use crate::sql::build::{ident, literal};
-use crate::sql::Dialect;
+use crate::sql::{commented, comment_text, Dialect};
 use crate::AppState;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -888,10 +888,6 @@ pub async fn run(state: &AppState, spec: &Spec, job: &Job) -> AppResult<Report> 
 
 // ---------------------------------------------------------------- 同步脚本
 
-fn comment_text(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
-}
-
 /// 让目标表与源表一致的脚本:DELETE(默认注释)→ UPDATE → INSERT。
 pub fn script(rep: &Report, include_deletes: bool) -> String {
     let d = rep.dialect.unwrap_or(Dialect::Sqlite);
@@ -933,7 +929,7 @@ pub fn script(rep: &Report, include_deletes: bool) -> String {
         }
         for r in deletes {
             let stmt = format!("DELETE FROM {table} WHERE {};", where_key(r.target.as_deref().unwrap_or(&[])));
-            out.push(if include_deletes { stmt } else { format!("-- {stmt}") });
+            out.push(if include_deletes { stmt } else { commented(&stmt) });
         }
     }
 

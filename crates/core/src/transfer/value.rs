@@ -355,7 +355,7 @@ mod tests {
     fn text_escaping_per_dialect() {
         assert_eq!(l("it's", Conv::Text, Pg, Mysql), "'it''s'");
         assert_eq!(l("a\\b", Conv::Text, Pg, Mysql), "'a\\\\b'");
-        assert_eq!(l("a\\b", Conv::Text, Mysql, Pg), "'a\\b'");
+        assert_eq!(l("a\\b", Conv::Text, Mysql, Pg), "E'a\\\\b'");
         assert_eq!(l("中文 ✓", Conv::Text, Sqlite, Pg), "'中文 ✓'");
         assert_eq!(l("{\"a\": [1, 2]}", Conv::Json, Mysql, Pg), "'{\"a\": [1, 2]}'");
     }

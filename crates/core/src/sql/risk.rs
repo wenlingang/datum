@@ -370,10 +370,10 @@ fn top_level(clean: &str) -> String {
 static SESSION_HARMLESS: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)^(?:begin|start\s+transaction|commit|end|rollback|abort|savepoint|release|use)\b")
 });
-/// 读语句里能改数据的写法:数据修改 CTE、SELECT … INTO、FOR UPDATE 加锁。
+/// 读语句里能改数据的写法:数据修改 CTE、SELECT … INTO、FOR UPDATE / FOR SHARE 加锁。
 /// 只列语句词,不含能当函数名、列名的词(replace、comment、set……),免得常用查询误弹窗。
 static WRITE_IN_READ: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)\b(insert|update|delete|merge|upsert|into)\b"));
+    LazyLock::new(|| re(r"(?i)\b(insert|update|delete|merge|upsert|into|for\s+(?:key\s+)?share)\b"));
 static SHOW_HEAD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(show|desc|describe)\b"));
 
 /// prod 兜底用的只读判断(一条已去掉字符串与注释的语句):读关键字开头、没有写法、PRAGMA 只读、
@@ -548,7 +548,9 @@ static WRITE_WORD: LazyLock<Regex> = LazyLock::new(|| {
         r"rename|grant|revoke|call|do|exec|execute|copy|load|lock|unlock|vacuum|reindex|",
         r"cluster|refresh|comment|set|reset|into|outfile|dumpfile|nextval|setval|",
         r"pg_terminate_backend|pg_cancel_backend|lo_unlink|dblink_exec|sleep|pg_sleep|",
-        r"benchmark|kill|shutdown|flush|purge|handler|attach|detach)\b"
+        // FOR SHARE / FOR KEY SHARE 加共享行锁(FOR UPDATE、LOCK IN SHARE MODE 已由 update、lock 挡住):
+        // 只读会话不拦,MySQL 在用户事务里的保存点回滚也不释放,会一直挡住业务写入
+        r"benchmark|kill|shutdown|flush|purge|handler|attach|detach|for\s+(?:key\s+)?share)\b"
     ))
 });
 
@@ -1298,6 +1300,8 @@ mod tests {
             "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
             "SELECT * INTO t2 FROM t",
             "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR SHARE",
+            "SELECT * FROM t WHERE id = 1 FOR KEY SHARE",
             "SELECT 1; UPDATE t SET a = 1 WHERE id = 1",
             "/*!50000 DROP TABLE t */ SELECT 1",
             "SELECT pg_terminate_backend(123)",
@@ -1458,6 +1462,7 @@ mod tests {
         // 保存点、切库不确认;SELECT … FOR UPDATE 加锁要确认
         assert!(analyze_sql_mysql("USE shop; SAVEPOINT a; ROLLBACK TO a; RELEASE SAVEPOINT a", true).is_empty());
         assert_eq!(analyze_sql_strict("SELECT * FROM t WHERE id = 1 FOR UPDATE").len(), 1);
+        assert_eq!(analyze_sql_strict("SELECT * FROM t WHERE id = 1 FOR SHARE").len(), 1);
         // EXPLAIN / DESC ANALYZE 会执行里面的语句
         for sql in [
             "EXPLAIN ANALYZE CREATE TABLE t2 AS SELECT * FROM t",
