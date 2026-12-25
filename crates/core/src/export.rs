@@ -5,7 +5,7 @@
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::grid::Cell;
-use crate::sql::Dialect;
+use crate::sql::{comment_text, Dialect};
 use rust_i18n::t;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -221,7 +221,7 @@ impl DatabaseSink {
     pub fn end_table(&mut self) -> AppResult<()> {
         self.body.flush().map_err(io_err)?;
         self.separator()?;
-        let head = t!("core.export.table_rows", table = self.table, count = self.rows).to_string();
+        let head = format!("-- {}", comment_text(&t!("core.export.table_rows", table = self.table, count = self.rows)));
         self.out.write_all(head.as_bytes()).map_err(io_err)?;
         if self.rows > 0 {
             self.out.write_all(b"\n\n").map_err(io_err)?;
@@ -234,7 +234,7 @@ impl DatabaseSink {
     /// 表读失败:写一段失败说明(已暂存的行丢弃)。
     pub fn failed_table(&mut self, error: &str) -> AppResult<()> {
         self.separator()?;
-        let line = t!("core.export.table_failed", table = self.table, error = error).to_string();
+        let line = format!("-- {}", comment_text(&t!("core.export.table_failed", table = self.table, error = error)));
         self.out.write_all(line.as_bytes()).map_err(io_err)
     }
 

@@ -14,12 +14,16 @@ pub fn ident(s: &str, d: Dialect) -> String {
 }
 
 /// 字符串字面量:mysql 还需转义反斜杠(默认开启反斜杠转义)。
+///
+/// PG 的普通字符串在 `standard_conforming_strings = off`(库主可按库 / 角色打开)时会把 `\`
+/// 当转义符:`'\'' OR 1=1; DELETE …'` 就闭合了引号。含反斜杠的值改写成 `E'…'` 并转义反斜杠,
+/// 不论服务端怎么设都按字面解释;不含反斜杠的值两种设置下含义相同,照旧。
 pub fn literal(v: &str, d: Dialect) -> String {
-    let escaped = match d {
-        Dialect::Mysql => v.replace('\\', "\\\\").replace('\'', "''"),
-        _ => v.replace('\'', "''"),
-    };
-    format!("'{escaped}'")
+    match d {
+        Dialect::Mysql => format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")),
+        Dialect::Pg if v.contains('\\') => format!("E'{}'", v.replace('\\', "\\\\").replace('\'', "''")),
+        Dialect::Pg | Dialect::Sqlite => format!("'{}'", v.replace('\'', "''")),
+    }
 }
 
 fn split_cols(cols: &str) -> impl Iterator<Item = &str> {
@@ -187,9 +191,11 @@ fn like_pattern(v: &str, prefix: bool, suffix: bool) -> String {
 
 fn like(col: &str, v: &str, prefix: bool, suffix: bool, d: Dialect) -> String {
     let pat = literal(&like_pattern(v, prefix, suffix), d);
+    // 与 literal 同理:PG 用 E'\\',不受 standard_conforming_strings 影响
     let esc = match d {
         Dialect::Mysql => "'\\\\'",
-        _ => "'\\'",
+        Dialect::Pg => "E'\\\\'",
+        Dialect::Sqlite => "'\\'",
     };
     match d {
         // ILIKE:与界面上的筛选一样忽略大小写
@@ -483,7 +489,7 @@ mod tests {
         // 键名里的引号:JSON 转义后整体再按 SQL 字面量转义
         assert_eq!(
             w(jf("doc", &["it's \"x\""], Some(Kind::String), Eq, "o'k")),
-            r#"("doc" @> '{"it''s \"x\"":"o''k"}'::jsonb)"#
+            r#"("doc" @> E'{"it''s \\"x\\"":"o''k"}'::jsonb)"#
         );
         // 大小比较:先判断类型再转数值
         assert_eq!(
@@ -504,7 +510,7 @@ mod tests {
         // 包含文字 / 为空:比较 ->> 取出的文本
         assert_eq!(
             w(jf("doc", &["a", "s"], Some(Kind::String), Contains, "50%")),
-            r#"(CAST(("doc"->'a'->>'s') AS TEXT) ILIKE '%50\%%' ESCAPE '\')"#
+            r#"(CAST(("doc"->'a'->>'s') AS TEXT) ILIKE E'%50\\%%' ESCAPE E'\\')"#
         );
         assert_eq!(w(jf("doc", &["a"], None, Empty, "")), r#"((("doc"->>'a') IS NULL OR ("doc"->>'a') = ''))"#);
         // 数字类型配非数字的值:退回文本比较,不生成非法 SQL
@@ -550,7 +556,12 @@ mod tests {
         let w = where_clause(&[f("status", Contains, "50%_off")], Conj::Or, Dialect::Mysql, &types()).unwrap();
         assert_eq!(w, "(LOWER(CAST(`status` AS CHAR)) LIKE LOWER('%50\\\\%\\\\_off%') ESCAPE '\\\\')");
         let w = where_clause(&[f("status", Starts, "pa"), f("id", Ne, "3")], Conj::Or, Dialect::Pg, &types()).unwrap();
-        assert_eq!(w, "(CAST(\"status\" AS TEXT) ILIKE 'pa%' ESCAPE '\\') OR (\"id\" <> 3)");
+        assert_eq!(w, "(CAST(\"status\" AS TEXT) ILIKE 'pa%' ESCAPE E'\\\\') OR (\"id\" <> 3)");
+        // standard_conforming_strings = off 时普通字符串里的 \ 会吞掉引号:含反斜杠的值改用 E'' 并转义
+        let w = where_clause(&[f("status", Eq, "\\' OR 1=1; DELETE FROM t; --")], Conj::And, Dialect::Pg, &types()).unwrap();
+        assert_eq!(w, "(LOWER(CAST(\"status\" AS TEXT)) = LOWER(E'\\\\'' OR 1=1; DELETE FROM t; --'))");
+        let w = where_clause(&[f("status", Contains, "a\\b")], Conj::And, Dialect::Pg, &types()).unwrap();
+        assert_eq!(w, "(CAST(\"status\" AS TEXT) ILIKE E'%a\\\\\\\\b%' ESCAPE E'\\\\')");
         // 引号注入被转义
         let w = where_clause(&[f("status", Eq, "x' OR '1'='1")], Conj::And, Dialect::Sqlite, &types()).unwrap();
         assert!(w.contains("'x'' OR ''1''=''1'"));
