@@ -411,3 +411,32 @@ fn view_on_dropped_column_without_legacy_mode_would_fail() {
     )
     .unwrap();
 }
+
+/// 重建 AUTOINCREMENT 表:删过尾部行时,sqlite_sequence 的计数要保留,新插入的行不复用旧 id。
+#[test]
+fn rebuild_keeps_autoincrement_sequence() {
+    let c = db("
+        CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, age INT);
+        INSERT INTO t (name, age) VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4), ('e', 5);
+        DELETE FROM t WHERE id >= 4;
+    ");
+    let s = snap(&c, "t");
+    let mut p = plan_of(&s);
+    col(&mut p, "age").data_type = "TEXT".into(); // 改类型走重建
+    let script = gen_apply(&c, &p);
+    assert_eq!(script.mode, AlterMode::Rebuild, "{}", script.sql);
+    assert_eq!(rows(&c, "SELECT seq FROM sqlite_sequence WHERE name = 't'"), vec![vec!["5".to_string()]]);
+    c.execute_batch("INSERT INTO t (name) VALUES ('f')").unwrap();
+    assert_eq!(rows(&c, "SELECT max(id) FROM t"), vec![vec!["6".to_string()]]);
+
+    // 表空了(复制时新表还没有计数)也要搬过去
+    let c = db("
+        CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, age INT);
+        INSERT INTO t (name) VALUES ('a'), ('b');
+        DELETE FROM t;
+    ");
+    let mut p = plan_of(&snap(&c, "t"));
+    col(&mut p, "age").data_type = "TEXT".into();
+    gen_apply(&c, &p);
+    assert_eq!(rows(&c, "SELECT name, seq FROM sqlite_sequence"), vec![vec!["t".to_string(), "2".to_string()]]);
+}
