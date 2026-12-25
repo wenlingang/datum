@@ -169,11 +169,15 @@ pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -
             // SET 会清掉 TTL:读出剩余毫秒,与 SET 放进同一事务里补回(KEEPTTL 要 6.0,这样老版本也行)
             let pttl: i64 = redis::cmd("PTTL").arg(key).query_async(con).await.map_err(main_err)?;
             let mut p = redis::pipe();
-            p.atomic().cmd("SET").arg(key).arg(value.as_bytes()).arg("XX").ignore();
+            p.atomic().cmd("SET").arg(key).arg(value.as_bytes()).arg("XX");
             if pttl > 0 {
                 p.cmd("PEXPIRE").arg(key).arg(pttl).ignore();
             }
-            let () = p.query_async(con).await.map_err(main_err)?;
+            // XX:核对类型之后 key 恰好过期或被删时不写入,回 nil;不能当成已保存
+            let (set,): (Option<String>,) = p.query_async(con).await.map_err(main_err)?;
+            if set.is_none() {
+                return Err(invalid(t!("core.err.redis_key_gone", key = key)));
+            }
             Ok(EditResult::n(1))
         }
         KeyEdit::HashAdd { field, value } => {

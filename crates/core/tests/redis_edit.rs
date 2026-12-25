@@ -330,3 +330,29 @@ async fn binary_values_reach_the_decoder_intact() {
     assert_eq!((d.format, d.layers), (Format::Json, vec![Format::Gzip]));
     assert!(!e.raw.iter().any(|c| c.row == 1));
 }
+
+/// 保存字符串用的事务:key 在核对类型后过期时,SET XX 回 nil,要能读出来当成「没保存」。
+#[tokio::test]
+#[ignore]
+async fn string_set_xx_reports_missing_key() {
+    let Ok(port) = std::env::var("DATUM_TEST_REDIS") else {
+        return;
+    };
+    let client = redis::Client::open(format!("redis://127.0.0.1:{port}/15")).unwrap();
+    let mut con = client.get_multiplexed_async_connection().await.unwrap();
+    let () = redis::cmd("FLUSHDB").query_async(&mut con).await.unwrap();
+    let base = con.clone();
+    let run = |key: &'static str| {
+        let mut con = base.clone();
+        async move {
+            let mut p = redis::pipe();
+            p.atomic().cmd("SET").arg(key).arg("v").arg("XX");
+            p.cmd("PEXPIRE").arg(key).arg(100_000).ignore();
+            let (set,): (Option<String>,) = p.query_async(&mut con).await.unwrap();
+            set
+        }
+    };
+    assert_eq!(run("gone").await, None);
+    let () = redis::cmd("SET").arg("here").arg("x").query_async(&mut con).await.unwrap();
+    assert_eq!(run("here").await.as_deref(), Some("OK"));
+}

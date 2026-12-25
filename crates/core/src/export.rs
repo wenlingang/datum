@@ -8,7 +8,7 @@ use crate::grid::Cell;
 use crate::sql::{comment_text, Dialect};
 use rust_i18n::t;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 导出格式(与界面的 ExportFormat 同名)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -31,6 +31,55 @@ fn io_err(e: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Query, t!("core.err.export_write_failed")).with_detail(e.to_string())
 }
 
+/// 删除时顺带删掉的临时文件(导出中途出错、提前返回时不留垃圾)。
+struct TempPath(PathBuf);
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 导出先写进目标同目录下的临时文件,写完才改名替换目标:导出失败时已有文件原样保留,
+/// 不会被清空或删掉。覆盖已有文件时沿用它的权限;只读文件照旧拒绝覆盖;目标是符号链接时
+/// 替换它指向的文件(与直接写入时一致),链接本身不动。
+struct PartFile {
+    tmp: TempPath,
+    dest: PathBuf,
+}
+
+impl PartFile {
+    fn create(dest: &Path) -> AppResult<(Self, std::fs::File)> {
+        let existing = std::fs::metadata(dest).ok();
+        if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
+            return Err(io_err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        }
+        let dest = match existing {
+            Some(_) => std::fs::canonicalize(dest).map_err(io_err)?,
+            None => dest.to_path_buf(),
+        };
+        // 临时名不拼原文件名:原名很长时加上后缀会超出文件名长度上限
+        let tmp = dest.with_file_name(format!(".datum-{}.part", uuid::Uuid::new_v4().simple()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(io_err)?;
+        let tmp = TempPath(tmp);
+        if let Some(meta) = existing {
+            let _ = file.set_permissions(meta.permissions());
+        }
+        Ok((PartFile { tmp, dest }, file))
+    }
+
+    /// 写完的内容替换目标。调用前要先关掉临时文件的句柄(Windows 上打开着的文件不能改名)。
+    fn commit(self) -> AppResult<()> {
+        std::fs::rename(&self.tmp.0, &self.dest).map_err(io_err)
+    }
+}
+
+/// 刷出缓冲并关闭文件。
+fn close(out: BufWriter<std::fs::File>) -> AppResult<()> {
+    let file = out.into_inner().map_err(|e| io_err(e.error()))?;
+    file.sync_all().map_err(io_err)
+}
+
 /// 把一张表(一条查询)的结果按格式写进文件。
 pub struct FileSink {
     out: BufWriter<std::fs::File>,
@@ -42,12 +91,12 @@ pub struct FileSink {
     rows: u64,
     /// Excel:行收在这里,结束时整份写出
     xlsx_rows: Vec<Vec<Cell>>,
-    path: std::path::PathBuf,
+    part: PartFile,
 }
 
 impl FileSink {
     pub fn create(path: &Path, format: Format, table: &str, dialect: Dialect) -> AppResult<Self> {
-        let file = std::fs::File::create(path).map_err(io_err)?;
+        let (part, file) = PartFile::create(path)?;
         Ok(FileSink {
             out: BufWriter::with_capacity(256 * 1024, file),
             format,
@@ -57,7 +106,7 @@ impl FileSink {
             json_keys: vec![],
             rows: 0,
             xlsx_rows: vec![],
-            path: path.to_path_buf(),
+            part,
         })
     }
 
@@ -85,15 +134,15 @@ impl FileSink {
             }
             Format::Csv | Format::Markdown | Format::Sql => {}
         }
-        self.out.flush().map_err(io_err)?;
-        Ok(self.rows)
+        let FileSink { out, part, rows, .. } = self;
+        close(out)?;
+        part.commit()?;
+        Ok(rows)
     }
 
-    /// 出错时删掉写了一半的文件。
+    /// 出错时丢掉写了一半的临时文件,目标文件(若已存在)不动。
     pub fn abandon(self) {
-        let path = self.path.clone();
         drop(self);
-        let _ = std::fs::remove_file(path);
     }
 
     fn write(&mut self, s: &str) -> AppResult<()> {
@@ -186,17 +235,19 @@ pub struct DatabaseSink {
     columns: Vec<String>,
     /// 当前表的 INSERT 先写进临时文件:注释里的行数要等整张表读完才知道
     body: BufWriter<std::fs::File>,
-    body_path: std::path::PathBuf,
+    body_path: TempPath,
     rows: u64,
     tables_written: usize,
+    part: PartFile,
 }
 
 impl DatabaseSink {
     pub fn create(path: &Path, dialect: Dialect) -> AppResult<Self> {
-        let out = BufWriter::with_capacity(256 * 1024, std::fs::File::create(path).map_err(io_err)?);
-        let body_path = path.with_extension(format!("{}.part", std::process::id()));
-        let body = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&body_path).map_err(io_err)?);
-        Ok(DatabaseSink { out, dialect, table: String::new(), columns: vec![], body, body_path, rows: 0, tables_written: 0 })
+        let (part, file) = PartFile::create(path)?;
+        let out = BufWriter::with_capacity(256 * 1024, file);
+        let body_path = TempPath(part.tmp.0.with_extension("body"));
+        let body = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&body_path.0).map_err(io_err)?);
+        Ok(DatabaseSink { out, dialect, table: String::new(), columns: vec![], body, body_path, rows: 0, tables_written: 0, part })
     }
 
     /// 开始一张表。
@@ -204,7 +255,7 @@ impl DatabaseSink {
         self.table = table.to_string();
         self.columns.clear();
         self.rows = 0;
-        let f = std::fs::File::create(&self.body_path).map_err(io_err)?;
+        let f = std::fs::File::create(&self.body_path.0).map_err(io_err)?;
         self.body = BufWriter::with_capacity(256 * 1024, f);
         Ok(())
     }
@@ -225,7 +276,7 @@ impl DatabaseSink {
         self.out.write_all(head.as_bytes()).map_err(io_err)?;
         if self.rows > 0 {
             self.out.write_all(b"\n\n").map_err(io_err)?;
-            let mut f = std::fs::File::open(&self.body_path).map_err(io_err)?;
+            let mut f = std::fs::File::open(&self.body_path.0).map_err(io_err)?;
             std::io::copy(&mut f, &mut self.out).map_err(io_err)?;
         }
         Ok(())
@@ -238,10 +289,12 @@ impl DatabaseSink {
         self.out.write_all(line.as_bytes()).map_err(io_err)
     }
 
-    pub fn finish(mut self) -> AppResult<()> {
-        self.out.flush().map_err(io_err)?;
-        let _ = std::fs::remove_file(&self.body_path);
-        Ok(())
+    pub fn finish(self) -> AppResult<()> {
+        let DatabaseSink { out, body, body_path, part, .. } = self;
+        drop(body);
+        drop(body_path);
+        close(out)?;
+        part.commit()
     }
 }
 
@@ -261,8 +314,112 @@ impl RowSink for DatabaseSink {
     }
 }
 
-impl Drop for DatabaseSink {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.body_path);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("datum-export-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn failed_export_keeps_existing_file() {
+        let dir = tmp_dir();
+        let path = dir.join("out.csv");
+        std::fs::write(&path, "old").unwrap();
+        let mut sink = FileSink::create(&path, Format::Csv, "t", Dialect::Sqlite).unwrap();
+        sink.columns(&["a".into()]).unwrap();
+        sink.row(vec![Some("1".into())]).unwrap();
+        sink.abandon();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(entries(&dir), vec!["out.csv"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finished_export_replaces_file_and_keeps_permissions() {
+        let dir = tmp_dir();
+        let path = dir.join("out.csv");
+        std::fs::write(&path, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut sink = FileSink::create(&path, Format::Csv, "t", Dialect::Sqlite).unwrap();
+        sink.columns(&["a".into()]).unwrap();
+        sink.row(vec![Some("1".into())]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old", "写完之前不动目标文件");
+        assert_eq!(sink.finish().unwrap(), 1);
+        assert!(std::fs::read_to_string(&path).unwrap().contains('1'));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(entries(&dir), vec!["out.csv"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn database_export_commits_only_on_finish() {
+        let dir = tmp_dir();
+        let path = dir.join("db.sql");
+        std::fs::write(&path, "old").unwrap();
+        {
+            let mut sink = DatabaseSink::create(&path, Dialect::Sqlite).unwrap();
+            sink.begin_table("t").unwrap();
+            sink.columns(&["a".into()]).unwrap();
+            sink.row(vec![Some("1".into())]).unwrap();
+            sink.end_table().unwrap();
+            // 中途出错提前返回:sink 被丢弃
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(entries(&dir), vec!["db.sql"]);
+
+        let mut sink = DatabaseSink::create(&path, Dialect::Sqlite).unwrap();
+        sink.begin_table("t").unwrap();
+        sink.columns(&["a".into()]).unwrap();
+        sink.row(vec![Some("1".into())]).unwrap();
+        sink.end_table().unwrap();
+        sink.finish().unwrap();
+        let out = std::fs::read_to_string(&path).unwrap();
+        assert!(out.contains("INSERT INTO"), "{out}");
+        assert_eq!(entries(&dir), vec!["db.sql"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_target_is_refused_and_symlink_target_is_written_through() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir();
+        let ro = dir.join("ro.csv");
+        std::fs::write(&ro, "old").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(FileSink::create(&ro, Format::Csv, "t", Dialect::Sqlite).is_err());
+        assert_eq!(std::fs::read_to_string(&ro).unwrap(), "old");
+
+        let real = dir.join("real.csv");
+        std::fs::write(&real, "old").unwrap();
+        let link = dir.join("link.csv");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut sink = FileSink::create(&link, Format::Csv, "t", Dialect::Sqlite).unwrap();
+        sink.columns(&["a".into()]).unwrap();
+        sink.finish().unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_ne!(std::fs::read_to_string(&real).unwrap(), "old");
+        assert_eq!(entries(&dir), vec!["link.csv", "real.csv", "ro.csv"]);
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
