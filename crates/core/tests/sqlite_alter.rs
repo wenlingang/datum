@@ -486,6 +486,19 @@ fn rebuild_keeps_rowid() {
     assert!(!script.sql.contains("rowid"), "{}", script.sql);
     assert_eq!(rows(&c, "SELECT rowid, id FROM t"), vec![vec!["7".to_string(), "7".into()]]);
 
+    // 列上写 INTEGER PRIMARY KEY DESC 不是别名:rowid 也要保留
+    let c = db("
+        CREATE TABLE t (id INTEGER PRIMARY KEY DESC, name TEXT, age INT);
+        INSERT INTO t VALUES (10, 'x', 1), (20, 'y', 2), (30, 'z', 3);
+        DELETE FROM t WHERE id = 20;
+    ");
+    let before = rows(&c, "SELECT rowid, id FROM t ORDER BY id");
+    let mut p = plan_of(&snap(&c, "t"));
+    col(&mut p, "age").data_type = "TEXT".into();
+    let script = gen_apply(&c, &p);
+    assert!(script.sql.contains("PRIMARY KEY DESC") && script.sql.contains("SELECT rowid,"), "{}", script.sql);
+    assert_eq!(rows(&c, "SELECT rowid, id FROM t ORDER BY id"), before);
+
     // WITHOUT ROWID 表不处理
     let c = db("CREATE TABLE t (code TEXT PRIMARY KEY, age INT) WITHOUT ROWID; INSERT INTO t VALUES ('a', 1);");
     let mut p = plan_of(&snap(&c, "t"));

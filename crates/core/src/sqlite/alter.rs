@@ -925,17 +925,27 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
             s.push(' ');
             s.push_str(&ty);
         }
-        new_alias |= c.pk && new_pk.len() == 1 && ty.eq_ignore_ascii_case("INTEGER");
+        let integer_pk = c.pk && new_pk.len() == 1 && ty.eq_ignore_ascii_case("INTEGER");
         let seg = |k: Seg| p.and_then(|p| p.segs.iter().find(|(x, _)| *x == k).map(|(_, t)| t.clone()));
         if c.pk && column_pk {
             // 原来就是唯一的列主键:沿用原写法(保留 AUTOINCREMENT、排序、冲突子句)
             match seg(Seg::Primary).filter(|_| old_pk_count == 1 && c.orig.as_ref().is_some_and(|o| cx.old[&lc(o)].pk)) {
                 Some(t) => {
-                    autoinc |= t.to_ascii_uppercase().contains("AUTOINCREMENT");
+                    let upper = t.to_ascii_uppercase();
+                    autoinc |= upper.contains("AUTOINCREMENT");
+                    // 列上写 INTEGER PRIMARY KEY DESC 不是 rowid 别名(SQLite 的历史怪癖;表约束里写 DESC 仍是)
+                    if integer_pk && !upper.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| w == "DESC") {
+                        new_alias = true;
+                    }
                     s.push_str(&format!(" {}", rename_text(&t, &cx.rename)));
                 }
-                None => s.push_str(" PRIMARY KEY"),
+                None => {
+                    new_alias |= integer_pk;
+                    s.push_str(" PRIMARY KEY");
+                }
             }
+        } else {
+            new_alias |= integer_pk;
         }
         if c.not_null {
             s.push(' ');
