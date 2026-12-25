@@ -13,7 +13,7 @@
 //! 结构对比(`schema_diff`)里 SQLite 需要重建的表也用 [`generate`] 生成脚本。
 
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::sql::build::ident as quote_ident;
+use crate::sql::build::{ident as quote_ident, literal};
 use crate::sql::Dialect;
 use rusqlite::Connection;
 use rust_i18n::t;
@@ -910,6 +910,8 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
     let column_pk = !table_level_pk_kept && new_pk.len() == 1;
 
     let mut defs = vec![];
+    // 新表沿用了 AUTOINCREMENT:DROP 旧表会连带删掉它在 sqlite_sequence 里的计数
+    let mut autoinc = false;
     for c in &plan.columns {
         let mut s = ident(&c.name);
         let p = c.orig.as_deref().and_then(pcol);
@@ -925,7 +927,10 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
         if c.pk && column_pk {
             // 原来就是唯一的列主键:沿用原写法(保留 AUTOINCREMENT、排序、冲突子句)
             match seg(Seg::Primary).filter(|_| old_pk_count == 1 && c.orig.as_ref().is_some_and(|o| cx.old[&lc(o)].pk)) {
-                Some(t) => s.push_str(&format!(" {}", rename_text(&t, &cx.rename))),
+                Some(t) => {
+                    autoinc |= t.to_ascii_uppercase().contains("AUTOINCREMENT");
+                    s.push_str(&format!(" {}", rename_text(&t, &cx.rename)));
+                }
                 None => s.push_str(" PRIMARY KEY"),
             }
         }
@@ -1024,6 +1029,17 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
         .collect();
     for v in &views {
         body.push(format!("DROP VIEW {}", ident(&v.name)));
+    }
+    if autoinc {
+        // 把旧表的计数搬到新表(只往大里改):否则删过尾部行的表重建后会复用旧 id。
+        // 新表建表时带 AUTOINCREMENT,sqlite_sequence 一定已经存在;改名时它的计数跟着改名。
+        let (old_n, new_n) = (literal(table, Dialect::Sqlite), literal(&tmp, Dialect::Sqlite));
+        let old_seq = format!("(SELECT seq FROM sqlite_sequence WHERE name = {old_n})");
+        body.push(format!("UPDATE sqlite_sequence SET seq = {old_seq} WHERE name = {new_n} AND seq < {old_seq}"));
+        body.push(format!(
+            "INSERT INTO sqlite_sequence (name, seq) SELECT {new_n}, seq FROM sqlite_sequence WHERE name = {old_n} \
+             AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = {new_n})"
+        ));
     }
     body.push(format!("DROP TABLE {tq}"));
     body.push(format!("ALTER TABLE {} RENAME TO {tq}", ident(&tmp)));

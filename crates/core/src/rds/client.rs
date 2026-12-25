@@ -497,7 +497,10 @@ impl RedisPool {
         let mut cursor: u64 = 0;
         let mut keys: Vec<String> = vec![];
         loop {
-            let (next, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+            // 按字节读:库里只要有一个非 UTF-8 的 key(如 Spring 默认的 JDK 序列化 key),
+            // 按 String 解码整批都会失败、key 列表就打不开。界面和编辑都按文本 key 操作,
+            // 非 UTF-8 的 key 不列出(有损解码出来的名字指不回原 key)。
+            let (next, batch): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
                 .arg(cursor)
                 .arg("MATCH")
                 .arg(pattern)
@@ -506,7 +509,7 @@ impl RedisPool {
                 .query_async(&mut con)
                 .await
                 .map_err(main_err)?;
-            keys.extend(batch);
+            keys.extend(batch.into_iter().filter_map(|k| String::from_utf8(k).ok()));
             cursor = next;
             if cursor == 0 || keys.len() >= 2000 {
                 break;

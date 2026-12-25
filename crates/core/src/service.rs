@@ -452,6 +452,8 @@ fn unsupported_reason(u: crate::sql::undo::Unsupported) -> String {
         NoPrimaryKey => t!("core.undo.no_primary_key"),
         ChangesPrimaryKey => t!("core.undo.changes_primary_key"),
         UnknownColumns => t!("core.undo.unknown_columns"),
+        NoTableDetail => t!("core.undo.no_table_detail"),
+        Cascades => t!("core.undo.cascades"),
     }
     .to_string()
 }
@@ -491,20 +493,29 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
             return Ok(no(unsupported_reason(Unsupported::WholeTable)));
         }
         let max = undo::MAX_ROWS as u32 + 1;
-        let name = crate::sql::impact::unquote(q.table.rsplit('.').next().unwrap_or(&q.table));
-        let detail = table_detail(state, kind, id, &name).await.ok();
-        // 二进制值让数据库写好字面量再取回(见 sql::undo 模块说明)
-        let (sql, literal) = match &detail {
-            Some(det) => undo::binary_safe_snapshot(&q.snapshot_sql, &det.columns, dialect),
-            None => (q.snapshot_sql.clone(), vec![]),
+        let is_delete = matches!(q.op, crate::sql::impact::WriteOp::Delete);
+        // 表结构必须按语句里写的库 / schema 去取:取错表会拿错主键、把二进制列写坏,取不到就不提供撤销
+        let Some((schema, name)) = undo_target(kind, &q.table) else {
+            return Ok(no(unsupported_reason(Unsupported::NoTableDetail)));
         };
+        let Ok(detail) = undo_table_detail(state, kind, id, schema.as_deref(), &name).await else {
+            return Ok(no(unsupported_reason(Unsupported::NoTableDetail)));
+        };
+        // 有外键会跟着级联删 / 置空子表行时,插回父表行也恢复不了子表
+        if is_delete {
+            match cascades_on_delete(state, kind, id, schema.as_deref(), &name, meta).await {
+                Ok(false) => {}
+                Ok(true) => return Ok(no(unsupported_reason(Unsupported::Cascades))),
+                Err(_) => return Ok(no(unsupported_reason(Unsupported::NoTableDetail))),
+            }
+        }
+        // 二进制值让数据库写好字面量再取回(见 sql::undo 模块说明)
+        let (sql, literal) = undo::binary_safe_snapshot(&q.snapshot_sql, &detail.columns, dialect);
         let r = read_only_timeout(state, kind, id, &sql, max, UNDO_TIMEOUT_MS, meta).await?;
         if r.rows.len() > undo::MAX_ROWS {
             return Ok(no(unsupported_reason(Unsupported::TooManyRows)));
         }
-        let table_key: Vec<String> =
-            detail.map(|d| d.columns.into_iter().filter(|c| c.is_pk).map(|c| c.name).collect()).unwrap_or_default();
-        let is_delete = matches!(q.op, crate::sql::impact::WriteOp::Delete);
+        let table_key: Vec<String> = detail.columns.into_iter().filter(|c| c.is_pk).map(|c| c.name).collect();
         let primary_key = if matches!(q.op, crate::sql::impact::WriteOp::Update { .. }) { table_key.clone() } else { vec![] };
         let snap = Snapshot { table: q.table, op: q.op, columns: r.columns, rows: r.rows, primary_key, literal };
         rows += snap.rows.len();
@@ -520,6 +531,62 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
     // 后执行的先撤销
     let statements = per_statement.into_iter().rev().flatten().collect();
     Ok(UndoPrep { statements, rows, reason: None, snapshots })
+}
+
+/// 写语句目标表 → (库 / schema, 表名)。SQLite 只认 main 库;三段名不支持。
+fn undo_target(kind: &DbKind, table: &str) -> Option<(Option<String>, String)> {
+    let mut parts = crate::sql::impact::split_qualified(table);
+    let name = parts.pop()?;
+    let schema = match (parts.pop(), parts.is_empty()) {
+        (None, _) => None,
+        (Some(s), true) => Some(s),
+        (Some(_), false) => return None,
+    };
+    match (kind, schema) {
+        (DbKind::Sqlite, Some(s)) if s.eq_ignore_ascii_case("main") => Some((None, name)),
+        (DbKind::Sqlite, Some(_)) => None,
+        (_, schema) => Some((schema, name)),
+    }
+}
+
+async fn undo_table_detail(state: &AppState, kind: &DbKind, id: &str, schema: Option<&str>, table: &str) -> AppResult<TableDetail> {
+    match kind {
+        DbKind::Pg => pg::browse::table_detail_in(&state.pg_pool, id, schema, table).await,
+        DbKind::Mysql => my::browse::table_detail_in(&state.my_pool, id, schema, table).await,
+        _ => table_detail(state, kind, id, table).await,
+    }
+}
+
+/// 有没有外键在删这张表的行时级联删除 / 置空子表的行(ON DELETE CASCADE / SET NULL / SET DEFAULT)。
+async fn cascades_on_delete(
+    state: &AppState,
+    kind: &DbKind,
+    id: &str,
+    schema: Option<&str>,
+    table: &str,
+    meta: bool,
+) -> AppResult<bool> {
+    use crate::sql::build::literal;
+    let sql = match kind {
+        DbKind::Pg => format!(
+            "SELECT 1 FROM pg_catalog.pg_constraint WHERE contype = 'f' AND confrelid = {} AND confdeltype IN ('c', 'n', 'd') LIMIT 1",
+            pg::browse::regclass_in(schema, table)
+        ),
+        DbKind::Mysql => format!(
+            "SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE UNIQUE_CONSTRAINT_SCHEMA = {} \
+             AND REFERENCED_TABLE_NAME = {} AND DELETE_RULE IN ('CASCADE', 'SET NULL', 'SET DEFAULT') LIMIT 1",
+            schema.map(|s| literal(s, Dialect::Mysql)).unwrap_or_else(|| "DATABASE()".into()),
+            literal(table, Dialect::Mysql)
+        ),
+        DbKind::Sqlite => format!(
+            "SELECT 1 FROM sqlite_master AS m JOIN pragma_foreign_key_list(m.name) AS f \
+             WHERE m.type = 'table' AND f.\"table\" = {} COLLATE NOCASE \
+             AND upper(f.on_delete) IN ('CASCADE', 'SET NULL', 'SET DEFAULT') LIMIT 1",
+            literal(table, Dialect::Sqlite)
+        ),
+        DbKind::Redis => return Ok(false),
+    };
+    Ok(!read_only_timeout(state, kind, id, &sql, 1, UNDO_TIMEOUT_MS, meta).await?.rows.is_empty())
 }
 
 /// 快照 → 写操作记录里存的形状:前几行给人看,主键值留着撤销前核对。

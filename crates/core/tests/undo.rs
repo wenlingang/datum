@@ -112,6 +112,43 @@ async fn check_round_trips(st: &AppState, kind: DbKind, id: &str) {
     }
     exec(st, kind, id, "DROP TABLE undo_bin").await;
 
+    // 带库 / schema 前缀:表结构按语句里的那张表取(同名表主键不同,取错会按错误的键改回去)
+    if kind != DbKind::Sqlite {
+        exec(st, kind, id, "DROP TABLE IF EXISTS undo_q").await;
+        exec(st, kind, id, "CREATE TABLE undo_q (id INT PRIMARY KEY)").await;
+        exec(st, kind, id, "CREATE SCHEMA IF NOT EXISTS undo_s").await;
+        exec(st, kind, id, "DROP TABLE IF EXISTS undo_s.undo_q").await;
+        exec(st, kind, id, "CREATE TABLE undo_s.undo_q (code INT PRIMARY KEY, id INT, v VARCHAR(10))").await;
+        exec(st, kind, id, "INSERT INTO undo_s.undo_q VALUES (1, 7, 'a'), (2, 7, 'b')").await;
+        let sql = "UPDATE undo_s.undo_q SET v = 'z' WHERE code = 1";
+        let prep = service::undo_prepare(st, &kind, id, sql).await.unwrap();
+        assert!(prep.reason.is_none(), "{:?}", prep.reason);
+        exec(st, kind, id, sql).await;
+        service::import_sql(st, &kind, id, prep.statements).await.unwrap();
+        let rows = service::query(st, &kind, id, "SELECT code, v FROM undo_s.undo_q ORDER BY code", None).await.unwrap().rows;
+        let want: Vec<Vec<Option<String>>> = vec![vec![Some("1".into()), Some("a".into())], vec![Some("2".into()), Some("b".into())]];
+        assert_eq!(rows, want, "按 undo_s.undo_q 的主键撤销");
+        let r = service::undo_prepare(st, &kind, id, "DELETE FROM undo_nowhere.undo_q").await.unwrap();
+        assert!(r.reason.is_some(), "取不到表结构不提供撤销");
+        exec(st, kind, id, "DROP TABLE undo_s.undo_q").await;
+        exec(st, kind, id, "DROP SCHEMA undo_s").await;
+        exec(st, kind, id, "DROP TABLE undo_q").await;
+    }
+
+    // 外键级联删除 / 置空子表行:撤销恢复不了子表,不提供
+    exec(st, kind, id, "DROP TABLE IF EXISTS undo_child").await;
+    exec(st, kind, id, "DROP TABLE IF EXISTS undo_parent").await;
+    exec(st, kind, id, "CREATE TABLE undo_parent (id INT PRIMARY KEY)").await;
+    exec(st, kind, id, "CREATE TABLE undo_child (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES undo_parent (id) ON DELETE CASCADE)").await;
+    let r = service::undo_prepare(st, &kind, id, "DELETE FROM undo_parent WHERE id = 1").await.unwrap();
+    assert!(r.reason.as_deref().is_some_and(|x| x.contains("cascade")), "{:?}", r.reason);
+    let r = service::undo_prepare(st, &kind, id, "UPDATE undo_parent SET id = id WHERE id = 1").await.unwrap();
+    assert!(!r.reason.as_deref().unwrap_or("").contains("cascade"), "只拦 DELETE:{:?}", r.reason);
+    let r = service::undo_prepare(st, &kind, id, "DELETE FROM undo_child WHERE id = 1").await.unwrap();
+    assert!(r.reason.is_none(), "子表自己没被级联引用:{:?}", r.reason);
+    exec(st, kind, id, "DROP TABLE undo_child").await;
+    exec(st, kind, id, "DROP TABLE undo_parent").await;
+
     // 不能撤销的情况给出原因
     exec(st, kind, id, "CREATE TABLE IF NOT EXISTS undo_nopk (a INT, b INT)").await;
     let r = service::undo_prepare(st, &kind, id, "UPDATE undo_nopk SET b = 1").await.unwrap();

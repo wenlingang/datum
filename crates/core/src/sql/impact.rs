@@ -57,6 +57,27 @@ pub fn unquote(ident: &str) -> String {
     inner('"', '"').or_else(|| inner('`', '`')).or_else(|| inner('[', ']')).unwrap_or_else(|| t.to_string())
 }
 
+/// 把限定名(`a.b.c`,各段可加引号)按引号外的点拆开,每段去掉引号。
+pub fn split_qualified(name: &str) -> Vec<String> {
+    let mut parts = vec![];
+    let (mut start, mut quote) = (0, None::<char>);
+    for (i, c) in name.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '`') => quote = Some(c),
+            (None, '[') => quote = Some(']'),
+            (None, '.') => {
+                parts.push(unquote(&name[start..i]));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(unquote(&name[start..]));
+    parts
+}
+
 /// 读一个(可带 schema 前缀、各段可加引号的)标识符,返回 (原文, 剩余部分)。
 fn read_qualified(text: &str) -> Option<(&str, &str)> {
     let t = text.trim_start();
@@ -613,6 +634,15 @@ pub fn impact_query(stmt: &str, d: Dialect) -> Option<ImpactQuery> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn split_qualified_respects_quotes() {
+        assert_eq!(split_qualified("users"), vec!["users"]);
+        assert_eq!(split_qualified("otherdb.files"), vec!["otherdb", "files"]);
+        assert_eq!(split_qualified(r#""my.schema"."a""b""#), vec!["my.schema", "a\"b"]);
+        assert_eq!(split_qualified("`d.b`.`t`"), vec!["d.b", "t"]);
+        assert_eq!(split_qualified("[x.y].z"), vec!["x.y", "z"]);
+    }
+
     use super::*;
     use Dialect::*;
 

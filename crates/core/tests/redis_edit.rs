@@ -93,6 +93,9 @@ async fn edits_each_type() {
     edit(&st, "l", r#"{"op":"listDel","index":2,"old":"x"}"#).await.unwrap();
     assert_eq!(exec(&st, "LRANGE l 0 -1").await, "x\ny");
     assert!(edit(&st, "l", r#"{"op":"listSet","index":1,"old":"stale","value":"q"}"#).await.is_err());
+    assert!(edit(&st, "l", r#"{"op":"listDel","index":0,"old":"y"}"#).await.is_err());
+    assert!(edit(&st, "l", r#"{"op":"listSet","index":9,"old":"y","value":"q"}"#).await.is_err());
+    assert_eq!(exec(&st, "LRANGE l 0 -1").await, "x\ny", "核对不过时一格都不改");
     edit(&st, "l", r#"{"op":"listSet","index":1,"old":"y","value":"q"}"#).await.unwrap();
     edit(&st, "l", r#"{"op":"listPush","value":"h","head":true}"#).await.unwrap();
     edit(&st, "l", r#"{"op":"listPush","value":"t","head":false}"#).await.unwrap();
@@ -329,4 +332,18 @@ async fn binary_values_reach_the_decoder_intact() {
     let d = decode_cell(&e.fields[0].1, &e.raw, 0, 1);
     assert_eq!((d.format, d.layers), (Format::Json, vec![Format::Gzip]));
     assert!(!e.raw.iter().any(|c| c.row == 1));
+}
+
+/// 库里有非 UTF-8 的 key(如 JDK 序列化的 key)时,key 列表照样能打开,只是不列出这些 key。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn scan_skips_non_utf8_keys() {
+    let Some(st) = setup_db("rds-scan", "13").await else {
+        return;
+    };
+    let port: u16 = std::env::var("DATUM_TEST_REDIS").unwrap().parse().unwrap();
+    let mut raw = redis::Client::open(format!("redis://127.0.0.1:{port}/13")).unwrap().get_multiplexed_async_connection().await.unwrap();
+    let () = redis::cmd("SET").arg(b"\xac\xed\x00\x05t\x00\x03key".as_slice()).arg("v").query_async(&mut raw).await.unwrap();
+    let () = redis::cmd("SET").arg("plain").arg("v").query_async(&mut raw).await.unwrap();
+    assert_eq!(st.redis_pool.scan("rds-scan", "*").await.unwrap(), vec!["plain".to_string()]);
 }

@@ -58,6 +58,10 @@ pub enum Unsupported {
     ChangesPrimaryKey,
     /// UPDATE 的 SET 解析不了(如元组赋值)
     UnknownColumns,
+    /// 取不到目标表的结构(别的库里的 SQLite 表、三段名、表结构查询失败)
+    NoTableDetail,
+    /// DELETE 会经外键级联删除 / 置空子表的行
+    Cascades,
 }
 
 fn value(s: &Snapshot, row: &[Option<String>], i: usize, d: Dialect) -> String {
