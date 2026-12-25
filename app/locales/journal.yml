@@ -241,6 +241,10 @@ journal:
     en: "%{count} rows to restore no longer exist; those statements will change nothing."
     zh-CN: "有 %{count} 行已经不在了,恢复它们的语句不会改到任何行。"
     zh-TW: "有 %{count} 列已經不在了,還原它們的陳述式不會改到任何資料列。"
+  check_changed:
+    en: "%{count} rows were changed again after this write; undoing sets the columns it changed back and may overwrite those later changes."
+    zh-CN: "有 %{count} 行在这次改完后又被改过;撤销会把这次改的列改回去,可能覆盖之后的改动。"
+    zh-TW: "有 %{count} 列在這次改完後又被改過;復原會把這次改的欄位改回去,可能覆蓋之後的變動。"
   check_existing:
     en: "%{count} deleted rows have been added again with the same key; putting them back will likely fail, and then nothing is changed."
     zh-CN: "有 %{count} 行删掉后又插进了同主键的行;插回去多半会失败,失败时什么都不会改。"

@@ -131,17 +131,65 @@ pub fn key_literals(s: &Snapshot, key: &[String], d: Dialect) -> Option<Vec<Vec<
     Some(s.rows.iter().map(|r| idx.iter().map(|&i| value(s, r, i, d)).collect()).collect())
 }
 
-/// 统计 `keys` 里有几行现在还在表里的查询(按主键逐行 OR,调用方分批)。
-pub fn count_keys_sql(table: &str, key: &[String], keys: &[Vec<String>], d: Dialect) -> String {
-    let cond = keys
-        .iter()
+fn keys_cond(key: &[String], keys: &[Vec<String>], d: Dialect) -> String {
+    keys.iter()
         .map(|vals| {
             let parts: Vec<String> = key.iter().zip(vals).map(|(k, v)| format!("{} = {v}", ident(k, d))).collect();
             format!("({})", parts.join(" AND "))
         })
         .collect::<Vec<_>>()
-        .join(" OR ");
-    format!("SELECT COUNT(*) FROM {table} WHERE {cond}")
+        .join(" OR ")
+}
+
+/// 统计 `keys` 里有几行现在还在表里的查询(按主键逐行 OR,调用方分批)。
+pub fn count_keys_sql(table: &str, key: &[String], keys: &[Vec<String>], d: Dialect) -> String {
+    format!("SELECT COUNT(*) FROM {table} WHERE {}", keys_cond(key, keys, d))
+}
+
+/// 取回 `keys` 这些行现在的整行(算指纹用;调用方分批)。
+pub fn select_keys_sql(table: &str, key: &[String], keys: &[Vec<String>], d: Dialect) -> String {
+    format!("SELECT * FROM {table} WHERE {}", keys_cond(key, keys, d))
+}
+
+/// 一行取值的指纹(FNV-1a 64,十六进制)。要写进记录文件、跨版本比对,所以不用标准库的哈希。
+/// NULL 与空串、值之间的边界都编码进去,不会因拼接而撞上。
+pub fn row_fingerprint(row: &[Option<String>]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for v in row {
+        match v {
+            None => eat(&[0]),
+            Some(s) => {
+                eat(&[1]);
+                eat(&(s.len() as u64).to_le_bytes());
+                eat(s.as_bytes());
+            }
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// 执行后的指纹里,现在找不到相同整行的有几个(多重集合相减,顺序无关)。
+pub fn unmatched_fingerprints(after: &[String], now: &[String]) -> usize {
+    let mut left: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for f in now {
+        *left.entry(f.as_str()).or_default() += 1;
+    }
+    after
+        .iter()
+        .filter(|f| match left.get_mut(f.as_str()) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        })
+        .count()
 }
 
 fn index_of(columns: &[String], name: &str) -> Option<usize> {
@@ -297,5 +345,25 @@ mod tests {
         assert_eq!(statements(&snap(upd(None), &["id"]), Pg), Err(Unsupported::UnknownColumns));
         assert_eq!(statements(&snap(upd(Some(vec!["missing"])), &["id"]), Pg), Err(Unsupported::UnknownColumns));
         assert_eq!(statements(&snap(WriteOp::WholeTable, &["id"]), Pg), Err(Unsupported::WholeTable));
+    }
+
+    #[test]
+    fn fingerprints_distinguish_null_and_boundaries() {
+        let a = row_fingerprint(&[Some("ab".into()), Some("c".into())]);
+        let b = row_fingerprint(&[Some("a".into()), Some("bc".into())]);
+        let c = row_fingerprint(&[None, Some("c".into())]);
+        let d = row_fingerprint(&[Some(String::new()), Some("c".into())]);
+        assert_ne!(a, b);
+        assert_ne!(c, d);
+        assert_eq!(a, row_fingerprint(&[Some("ab".into()), Some("c".into())]));
+        assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn unmatched_is_a_multiset_difference() {
+        let f = |s: &str| s.to_string();
+        assert_eq!(unmatched_fingerprints(&[f("a"), f("b")], &[f("b"), f("a")]), 0);
+        assert_eq!(unmatched_fingerprints(&[f("a"), f("a")], &[f("a"), f("c")]), 1);
+        assert_eq!(unmatched_fingerprints(&[f("a"), f("b")], &[]), 2);
     }
 }

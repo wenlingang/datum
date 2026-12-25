@@ -66,6 +66,10 @@ pub struct UndoSnapshot {
     pub primary_key: Vec<String>,
     /// 每行的主键值(SQL 字面量),与 primary_key 对应
     pub keys: Vec<Vec<String>>,
+    /// UPDATE:执行后这些行的指纹(整行取值的哈希,顺序无关);撤销前比对,发现执行后又被改过的行。
+    /// 空表示没抓到(旧记录、执行后重查失败)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 /// 记录里的撤销数据:反向语句(按执行顺序)+ 快照。
@@ -75,6 +79,10 @@ pub struct UndoData {
     pub statements: Vec<String>,
     pub rows: usize,
     pub snapshots: Vec<UndoSnapshot>,
+    /// 执行后的指纹是在辅助会话上读的(MCP);撤销前核对要在同一种会话上读,
+    /// 否则时区、日期格式等会话设置不同,同样的值会渲染成不同的文本
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after_meta: bool,
 }
 
 /// 一条写操作记录。字段缺失时按默认值读(旧版本 / 手改过的文件不至于整行作废)。
@@ -638,6 +646,7 @@ mod tests {
             statements: vec!["UPDATE t SET a = '1' WHERE id = 1".into()],
             rows,
             snapshots: vec![UndoSnapshot { table: "t".into(), columns: vec!["id".into(), "a".into()], total: rows, ..Default::default() }],
+            ..Default::default()
         }
     }
 

@@ -102,7 +102,11 @@ function Notice(props: { tone: "warning" | "muted" | "ok"; text: string; testID?
 function CheckNotices(props: { check: UndoCheck }) {
   const c = () => props.check;
   const clean = () =>
-    c().checked && c().missing === 0 && c().existing === 0 && c().laterWrites === 0 && !c().previousSession && !c().error;
+    c().checked &&
+    c().missing === 0 &&
+    c().existing === 0 &&
+    c().changed === 0 &&
+    c().laterWrites === 0 && !c().previousSession && !c().error;
   return (
     <View testID="undo-check" class="gap-1.5 rounded-(--radius) border border-border bg-panel p-2.5">
       <If when={c().undoneBy}>
@@ -116,6 +120,9 @@ function CheckNotices(props: { check: UndoCheck }) {
       </If>
       <If when={c().missing > 0}>
         <Notice tone="warning" text={t("journal.check_missing", { count: c().missing })} />
+      </If>
+      <If when={c().changed > 0}>
+        <Notice tone="warning" text={t("journal.check_changed", { count: c().changed })} testID="undo-check-changed" />
       </If>
       <If when={c().existing > 0}>
         <Notice tone="warning" text={t("journal.check_existing", { count: c().existing })} />

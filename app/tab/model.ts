@@ -38,7 +38,7 @@ import { activate, conns, refreshTables, reportError } from "../store/conns";
 import { seconds, notifyTaskDone } from "../store/taskDone";
 import { askNotifyPermission } from "../lib/notify";
 import { forgetUndo, recordHistory } from "../store/history";
-import { journalIdsOf, newJournalId, recordWrite } from "../store/journal";
+import { journalIdsOf, journalSettled, newJournalId, recordWrite } from "../store/journal";
 import { maxRows } from "../store/prefs";
 import { hideInDemo } from "../store/privacy";
 import { toast } from "../store/toast";
@@ -782,6 +782,8 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
           ? recordWrite({ connId: m.connId, source: "editor", sql, ok: true, affected: r.affected ?? null, elapsedMs: elapsed, undo, batch: batchId })
           : null;
       if (!skipHistory) record(m, sql, elapsed, isQuery ? r.rows.length : null, isQuery ? null : (r.affected ?? null), undo, jid);
+      // 记录时要在同一会话上读这条改完的行,先于下一条语句,否则读到的是之后的样子
+      if (jid && undo) await journalSettled(jid);
     } catch (e) {
       if (!readOnly && isWrite(m, sql)) {
         recordWrite({ connId: m.connId, source: "editor", sql, ok: false, error: errorText(e), elapsedMs: Date.now() - started, batch: batchId });
