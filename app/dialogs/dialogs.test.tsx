@@ -3,7 +3,7 @@
 // 配置目录里要先放一个 SQLite 文件 test.db(测试连接、保存、导入都只用它)。
 // (TSX 读不到未声明的环境变量,配置目录经原生模块取得。)
 
-import { Db, Journal, Store } from "datum/native";
+import { Db, Grid, Journal, Store } from "datum/native";
 import { describe, expect, open, test } from "nsh/test";
 
 const CONFIG = Store.configDir();
@@ -327,6 +327,30 @@ describe("settings", () => {
     await app.waitUntil(() => saved() === true, { timeout: 5000 });
     await app.press("id:allow-prod-data");
     await app.waitUntil(() => saved() === false, { timeout: 5000 });
+    app.dispose();
+  });
+
+  test("CSV formula guard is off by default; turning it on is saved and applied to CSV output", async () => {
+    const app = await start();
+    await app.press("id:dev-settings");
+    await app.press("id:settings-section-privacy");
+    await app.waitFor("text:Stop spreadsheet apps from running formulas in CSV");
+    const saved = () => {
+      try {
+        return JSON.parse(Store.readSqlFile(`${CONFIG}/ui_prefs.json`)).csvFormulaGuard;
+      } catch {
+        return undefined;
+      }
+    };
+    const csv = () => Grid.toCsv(["v"], [["=1+1"], ["-5"]]);
+    expect(saved()).toBeFalsy();
+    expect(csv()).toBe("v\r\n=1+1\r\n-5");
+    await app.press("id:csv-formula-guard");
+    await app.waitUntil(() => saved() === true, { timeout: 5000 });
+    expect(csv()).toBe("v\r\n'=1+1\r\n-5");
+    await app.press("id:csv-formula-guard");
+    await app.waitUntil(() => saved() === false, { timeout: 5000 });
+    expect(csv()).toBe("v\r\n=1+1\r\n-5");
     app.dispose();
   });
 

@@ -704,6 +704,16 @@ function PrivacySection(props: { ctx: Ctx }) {
         <Text class={`${FS.sm} text-foreground`}>{t("settings.allow_prod_data")}</Text>
       </View>
       <Hint>{t("settings.allow_prod_data_hint")}</Hint>
+      <View class="flex-row items-center gap-2 pt-2">
+        <CheckBox
+          testID="csv-formula-guard"
+          checked={currentPrefs().csvFormulaGuard === true}
+          onChange={(v) => updatePrefs({ csvFormulaGuard: v })}
+          label={t("settings.csv_formula_guard")}
+        />
+        <Text class={`${FS.sm} text-foreground`}>{t("settings.csv_formula_guard")}</Text>
+      </View>
+      <Hint>{t("settings.csv_formula_guard_hint")}</Hint>
       {/* 演示模式:全局强制遮罩敏感数据、不能显示原值,隐藏连接细节(⌘⇧D / 顶栏按钮) */}
       <View class="pt-2">
         <SwitchField testID="demo-mode" checked={privacy.demo()} onChange={setDemoMode} label={t("mask.demo_mode")} />

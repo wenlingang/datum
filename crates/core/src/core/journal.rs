@@ -479,6 +479,8 @@ impl Journal {
         if format == "csv" {
             let mut w = csv::WriterBuilder::new().from_writer(vec![]);
             let _ = w.write_record(["time", "connection", "env", "database", "source", "status", "affected", "elapsed_ms", "sql", "error"]);
+            let guard = crate::grid::csv_formula_guard();
+            let cell = |v: String| if guard { crate::grid::csv_guarded(&v).into_owned() } else { v };
             for e in rows {
                 let _ = w.write_record([
                     time(e.ts),
@@ -491,7 +493,7 @@ impl Journal {
                     e.elapsed_ms.to_string(),
                     e.sql.clone(),
                     e.error.clone().unwrap_or_default(),
-                ]);
+                ].map(cell));
             }
             return String::from_utf8(w.into_inner().unwrap_or_default()).unwrap_or_default();
         }
