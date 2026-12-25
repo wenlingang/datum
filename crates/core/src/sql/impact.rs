@@ -59,6 +59,11 @@ pub fn unquote(ident: &str) -> String {
 
 /// 把限定名(`a.b.c`,各段可加引号)按引号外的点拆开,每段去掉引号。
 pub fn split_qualified(name: &str) -> Vec<String> {
+    split_qualified_raw(name).into_iter().map(unquote).collect()
+}
+
+/// 同 [`split_qualified`],各段保留原文(引号还在)。
+pub fn split_qualified_raw(name: &str) -> Vec<&str> {
     let mut parts = vec![];
     let (mut start, mut quote) = (0, None::<char>);
     for (i, c) in name.char_indices() {
@@ -68,13 +73,13 @@ pub fn split_qualified(name: &str) -> Vec<String> {
             (None, '"' | '`') => quote = Some(c),
             (None, '[') => quote = Some(']'),
             (None, '.') => {
-                parts.push(unquote(&name[start..i]));
+                parts.push(&name[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
     }
-    parts.push(unquote(&name[start..]));
+    parts.push(&name[start..]);
     parts
 }
 

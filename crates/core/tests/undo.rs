@@ -128,6 +128,11 @@ async fn check_round_trips(st: &AppState, kind: DbKind, id: &str) {
         let rows = service::query(st, &kind, id, "SELECT code, v FROM undo_s.undo_q ORDER BY code", None).await.unwrap().rows;
         let want: Vec<Vec<Option<String>>> = vec![vec![Some("1".into()), Some("a".into())], vec![Some("2".into()), Some("b".into())]];
         assert_eq!(rows, want, "按 undo_s.undo_q 的主键撤销");
+        if kind == DbKind::Pg {
+            // 没加引号的大写名字按 PG 的规则折成小写
+            let r = service::undo_prepare(st, &kind, id, "UPDATE Undo_S.Undo_Q SET v = 'z' WHERE code = 1").await.unwrap();
+            assert!(r.reason.is_none(), "{:?}", r.reason);
+        }
         let r = service::undo_prepare(st, &kind, id, "DELETE FROM undo_nowhere.undo_q").await.unwrap();
         assert!(r.reason.is_some(), "取不到表结构不提供撤销");
         exec(st, kind, id, "DROP TABLE undo_s.undo_q").await;

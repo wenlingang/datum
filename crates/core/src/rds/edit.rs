@@ -5,7 +5,8 @@
 //! - 只按字段 / 成员 / 下标改界面上显示出来的那部分,不整体读写 key:大 key 本来就只读了前 1000 个元素;
 //! - 写之前核对类型:key 被删或换了类型时报错,不会让 HSET / SADD 之类把它悄悄重新建出来;
 //! - 多步改动(改字段名、删列表元素)用 MULTI/EXEC 一次提交。多路复用连接被别的请求共用,不能 WATCH,
-//!   所以「核对旧值」与事务之间仍有极短的窗口;换来的是不依赖 Lua(不少托管实例禁用 EVAL)。
+//!   所以「核对旧值」与事务之间仍有极短的窗口。列表按下标改 / 删下标会被别人的插入挤偏,
+//!   优先用一段 Lua 把核对和写入合成一步;实例禁用了 EVAL(不少托管实例如此)时退回 MULTI/EXEC。
 
 use super::client::{cell_text, main_err};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -164,7 +165,7 @@ return 1
 "#;
 
 async fn list_cas(con: &mut MultiplexedConnection, key: &str, index: i64, old: &str, new: &[u8], delete: bool) -> AppResult<()> {
-    let ok: i64 = redis::cmd("EVAL")
+    let r: redis::RedisResult<i64> = redis::cmd("EVAL")
         .arg(LIST_CAS)
         .arg(1)
         .arg(key)
@@ -173,13 +174,29 @@ async fn list_cas(con: &mut MultiplexedConnection, key: &str, index: i64, old: &
         .arg(new)
         .arg(if delete { "1" } else { "0" })
         .query_async(con)
-        .await
-        .map_err(main_err)?;
-    if ok == 1 {
-        Ok(())
-    } else {
-        Err(invalid(t!("core.err.redis_list_changed", index = index)))
+        .await;
+    match r {
+        Ok(1) => Ok(()),
+        Ok(_) => Err(invalid(t!("core.err.redis_list_changed", index = index))),
+        // 连接 / 超时问题照常报错;服务端拒绝(禁用 EVAL、ACL 没有 @scripting)时退回两步写法
+        Err(e) if e.is_io_error() || e.is_timeout() || e.is_connection_dropped() => Err(main_err(e)),
+        Err(_) => list_cas_fallback(con, key, index, old, new, delete).await,
     }
+}
+
+/// 不用 Lua 的写法:先 LINDEX 核对,再在一个事务里写入。核对与写入之间有极短的窗口。
+async fn list_cas_fallback(con: &mut MultiplexedConnection, key: &str, index: i64, old: &str, new: &[u8], delete: bool) -> AppResult<()> {
+    let cur: Option<Vec<u8>> = redis::cmd("LINDEX").arg(key).arg(index).query_async(con).await.map_err(main_err)?;
+    if cur.as_deref() != Some(old.as_bytes()) {
+        return Err(invalid(t!("core.err.redis_list_changed", index = index)));
+    }
+    let mut p = redis::pipe();
+    p.atomic().cmd("LSET").arg(key).arg(index).arg(new).ignore();
+    if delete {
+        p.cmd("LREM").arg(key).arg(1).arg(new).ignore();
+    }
+    let () = p.query_async(con).await.map_err(main_err)?;
+    Ok(())
 }
 
 pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -> AppResult<EditResult> {

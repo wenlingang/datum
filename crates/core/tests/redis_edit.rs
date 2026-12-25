@@ -347,3 +347,42 @@ async fn scan_skips_non_utf8_keys() {
     let () = redis::cmd("SET").arg("plain").arg("v").query_async(&mut raw).await.unwrap();
     assert_eq!(st.redis_pool.scan("rds-scan", "*").await.unwrap(), vec!["plain".to_string()]);
 }
+
+/// 实例禁用了 EVAL(ACL 去掉 @scripting)时,列表按下标改 / 删退回 MULTI/EXEC,照样能用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn list_edit_without_eval() {
+    let Some(admin) = setup_db("rds-acl", "12").await else {
+        return;
+    };
+    service::redis_exec(&admin, "rds-acl", "ACL SETUSER datum_noeval on nopass ~* &* +@all -@scripting").await.unwrap();
+    let port: u16 = std::env::var("DATUM_TEST_REDIS").unwrap().parse().unwrap();
+    let dir = std::env::temp_dir().join(format!("datum-rds-acl-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let st = AppState::new(dir);
+    let c = Connection {
+        id: "rds-noeval".into(),
+        name: "rds".into(),
+        kind: DbKind::Redis,
+        env: Env::Local,
+        host: "127.0.0.1".into(),
+        port,
+        user: "datum_noeval".into(),
+        database: "12".into(),
+        plaintext_password: None,
+        file_path: None,
+        ssl_mode: SslMode::Disable,
+        mcp_access: Default::default(),
+        ssh: None,
+    };
+    commands::save_connection(&st, c, Some("x".into())).unwrap();
+    service::connect(&st, &DbKind::Redis, "rds-noeval").await.unwrap();
+    assert!(service::redis_exec(&st, "rds-noeval", "EVAL \"return 1\" 0").await.is_err(), "EVAL 应被 ACL 拒绝");
+    service::redis_exec(&st, "rds-noeval", "RPUSH l x y x").await.unwrap();
+    let ed = |json: &str| serde_json::from_str::<KeyEdit>(json).unwrap();
+    service::redis_edit(&st, "rds-noeval", None, "l", &ed(r#"{"op":"listDel","index":2,"old":"x"}"#)).await.unwrap();
+    service::redis_edit(&st, "rds-noeval", None, "l", &ed(r#"{"op":"listSet","index":1,"old":"y","value":"q"}"#)).await.unwrap();
+    assert!(service::redis_edit(&st, "rds-noeval", None, "l", &ed(r#"{"op":"listSet","index":1,"old":"y","value":"z"}"#)).await.is_err());
+    assert_eq!(service::redis_exec(&st, "rds-noeval", "LRANGE l 0 -1").await.unwrap(), "x\nq");
+    service::redis_exec(&admin, "rds-acl", "ACL DELUSER datum_noeval").await.unwrap();
+}

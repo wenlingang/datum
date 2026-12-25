@@ -1003,9 +1003,9 @@ core:
       zh-CN: 看不出这条 UPDATE 改了哪些列,不能撤销
       zh-TW: 看不出這條 UPDATE 改了哪些欄,無法復原
     no_table_detail:
-      en: "Couldn't read the target table's structure, so it can't be undone"
-      zh-CN: 读不到目标表的结构,不能撤销
-      zh-TW: 讀不到目標表的結構,無法復原
+      en: "Couldn't read the structure of the table in the given database or schema, so it can't be undone"
+      zh-CN: 读不到指定库或 schema 里这张表的结构,不能撤销
+      zh-TW: 讀不到指定庫或 schema 中這張表的結構,無法復原
     cascades:
       en: "Other tables have foreign keys that cascade on delete; their rows can't be restored, so this can't be undone"
       zh-CN: 有别的表通过外键级联删除或置空,子表的行恢复不了,不能撤销

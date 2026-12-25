@@ -496,6 +496,7 @@ impl RedisPool {
         let mut con = self.con(id).await?;
         let mut cursor: u64 = 0;
         let mut keys: Vec<String> = vec![];
+        let mut seen = 0usize;
         loop {
             // 按字节读:库里只要有一个非 UTF-8 的 key(如 Spring 默认的 JDK 序列化 key),
             // 按 String 解码整批都会失败、key 列表就打不开。界面和编辑都按文本 key 操作,
@@ -509,9 +510,11 @@ impl RedisPool {
                 .query_async(&mut con)
                 .await
                 .map_err(main_err)?;
+            seen += batch.len();
             keys.extend(batch.into_iter().filter_map(|k| String::from_utf8(k).ok()));
             cursor = next;
-            if cursor == 0 || keys.len() >= 2000 {
+            // 上限按扫到的 key 数算(含不列出的):全是二进制 key 的大库也不会把整个库扫一遍
+            if cursor == 0 || seen >= 2000 {
                 break;
             }
         }

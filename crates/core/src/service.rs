@@ -498,8 +498,12 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
         let Some((schema, name)) = undo_target(kind, &q.table) else {
             return Ok(no(unsupported_reason(Unsupported::NoTableDetail)));
         };
-        let Ok(detail) = undo_table_detail(state, kind, id, schema.as_deref(), &name).await else {
-            return Ok(no(unsupported_reason(Unsupported::NoTableDetail)));
+        let detail = match undo_table_detail(state, kind, id, schema.as_deref(), &name).await {
+            Ok(d) => Some(d),
+            // 不带前缀的表名在辅助会话上可能查不到(PG 临时表、用户会话里 SET search_path),沿用以前的做法:
+            // 没有表结构时 UPDATE 因不知道主键不能撤销,DELETE 照常整行插回
+            Err(_) if schema.is_none() => None,
+            Err(_) => return Ok(no(unsupported_reason(Unsupported::NoTableDetail))),
         };
         // 有外键会跟着级联删 / 置空子表行时,插回父表行也恢复不了子表
         if is_delete {
@@ -510,12 +514,16 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
             }
         }
         // 二进制值让数据库写好字面量再取回(见 sql::undo 模块说明)
-        let (sql, literal) = undo::binary_safe_snapshot(&q.snapshot_sql, &detail.columns, dialect);
+        let (sql, literal) = match &detail {
+            Some(det) => undo::binary_safe_snapshot(&q.snapshot_sql, &det.columns, dialect),
+            None => (q.snapshot_sql.clone(), vec![]),
+        };
         let r = read_only_timeout(state, kind, id, &sql, max, UNDO_TIMEOUT_MS, meta).await?;
         if r.rows.len() > undo::MAX_ROWS {
             return Ok(no(unsupported_reason(Unsupported::TooManyRows)));
         }
-        let table_key: Vec<String> = detail.columns.into_iter().filter(|c| c.is_pk).map(|c| c.name).collect();
+        let table_key: Vec<String> =
+            detail.map(|d| d.columns.into_iter().filter(|c| c.is_pk).map(|c| c.name).collect()).unwrap_or_default();
         let primary_key = if matches!(q.op, crate::sql::impact::WriteOp::Update { .. }) { table_key.clone() } else { vec![] };
         let snap = Snapshot { table: q.table, op: q.op, columns: r.columns, rows: r.rows, primary_key, literal };
         rows += snap.rows.len();
@@ -536,6 +544,14 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
 /// 写语句目标表 → (库 / schema, 表名)。SQLite 只认 main 库;三段名不支持。
 fn undo_target(kind: &DbKind, table: &str) -> Option<(Option<String>, String)> {
     let mut parts = crate::sql::impact::split_qualified(table);
+    if *kind == DbKind::Pg {
+        // PG 把没加引号的名字折成小写(`UPDATE Users` 改的是 users)
+        for (p, raw) in parts.iter_mut().zip(crate::sql::impact::split_qualified_raw(table)) {
+            if !raw.trim_start().starts_with('"') {
+                *p = p.to_lowercase();
+            }
+        }
+    }
     let name = parts.pop()?;
     let schema = match (parts.pop(), parts.is_empty()) {
         (None, _) => None,
