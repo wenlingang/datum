@@ -354,7 +354,7 @@ function TablesPane(props: { conn: Connection; search: string; onSearch: (v: str
       </View>
 
       {/* 表列表 */}
-      <View class="min-h-0 flex-1" classList={{ "opacity-40": props.dbOpen }}>
+      <View class="relative min-h-0 flex-1" classList={{ "opacity-40": props.dbOpen }}>
         {/* 四种状态分开:加载中 / 出错(原因 + 重试)/ 空 / 搜索无匹配(+ 清除) */}
         <If when={tables() === undefined}>
           <If when={conns.isLoading(conn().id)}>

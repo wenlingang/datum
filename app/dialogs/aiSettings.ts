@@ -65,7 +65,8 @@ export function mergeModels(p: ProviderConfig, ids: string[]): { provider: Provi
   const have = new Set(p.models.map((m) => m.id));
   const fresh = ids.filter((id, i) => !have.has(id) && ids.indexOf(id) === i);
   let models = [...p.models, ...fresh.map((id) => ({ id, enabled: false }))];
-  if (models.length > 0 && !models.some((m) => m.enabled)) {
+  // 只在首次拉到模型时默认启用第一个;用户之前特意全部取消勾选的不改
+  if (p.models.length === 0 && models.length > 0 && !models.some((m) => m.enabled)) {
     models = models.map((m, i) => (i === 0 ? { ...m, enabled: true } : m));
   }
   return { provider: { ...p, models }, added: fresh.length };

@@ -248,7 +248,7 @@ INSERT INTO products_backup (id, category_id, sku, name, origin, region, roast_l
   await app.keyboard.press("mod+shift+enter");
   await app.waitFor("text:/Executed successfully/", T);
   await app.rightClick("id:table-list >> label:products");
-  await app.press("label:Compare with Another Table");
+  await app.press("label:Compare with Another Table…");
   await app.waitFor("id:data-diff", T);
   // 目标默认是同一连接里的同名表,改选副本:点下拉框里显示的表名打开,再选 products_backup
   await app.waitFor("id:ddiff-target-table >> text:products", T);

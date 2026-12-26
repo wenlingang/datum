@@ -94,8 +94,9 @@ function ConnectionForm(props: {
   const error = signal<string | null>(null);
   /** 逐字段的校验提示(失焦或保存时算,字段一改就清掉) */
   const errors = signal<Partial<Record<ConnField, string>>>({});
-  /** 「高级」(SSL / SSH / MCP)默认收起;编辑已开 SSH 隧道的连接时展开,免得看不到 */
-  const advanced = signal(initial.ssh);
+  /** 「高级」(SSL / SSH / MCP)默认收起;编辑已开 SSH 隧道的连接、或 prod 上开着 MCP(有数据外发警告)时展开,免得看不到 */
+  const mcpWarns = (x: { env: string; mcpAccess: string }) => x.env === "prod" && x.mcpAccess !== "off";
+  const advanced = signal(initial.ssh || mcpWarns(initial));
   let attempt = 0;
   let fadeTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => {
@@ -377,7 +378,10 @@ function ConnectionForm(props: {
               testID="conn-env"
               options={ENVS.map((e) => ({ value: e, label: envLabel(e), color: envToken(e) }))}
               value={d().env}
-              onChange={(env) => replace(withSslDefault({ ...d(), env, mcpAccess: mcpAccessFor(d().mcpAccess, env) }, sslTouched))}
+              onChange={(env) => {
+                replace(withSslDefault({ ...d(), env, mcpAccess: mcpAccessFor(d().mcpAccess, env) }, sslTouched));
+                if (mcpWarns(d())) advanced.set(true);
+              }}
             />
             <If when={d().env === "prod"}>
               <Hint class={FS.xs}>{t("conn_form.prod_env_hint")}</Hint>

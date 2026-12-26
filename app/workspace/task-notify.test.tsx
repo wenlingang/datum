@@ -98,7 +98,7 @@ test("导入 SQL 在后台完成:发系统通知(只写连接名与条数)", asy
   await app.press("id:rail-c-a");
   await app.waitFor("id:table-list >> label:orders");
   await app.press("label:Connection Actions");
-  await app.press("label:Import Database (SQL)");
+  await app.press("label:Import Database (SQL)…");
   await app.waitFor("id:import");
   await app.type("id:import-sql", "INSERT INTO orders VALUES (1); INSERT INTO orders VALUES (2);");
   await app.setLifecycle("background");
