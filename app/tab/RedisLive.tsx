@@ -316,7 +316,13 @@ export function RedisLive(props: { connId: string }) {
   async function stopSession() {
     const sid = session();
     if (!sid) return;
-    await db.redisLiveStop(sid).catch(() => {});
+    error.set(null);
+    try {
+      await db.redisLiveStop(sid);
+    } catch (e) {
+      // 停止失败要写出来:会话可能仍在接收,状态行照实显示「接收中」
+      if (alive && session() === sid) error.set(t("rlive.stop_failed", { error: errorText(e) }));
+    }
     // 轮询拿到「已结束」后自己停
     paused.set(false);
     void poll();

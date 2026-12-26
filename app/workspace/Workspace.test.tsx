@@ -12,7 +12,10 @@ test("空工作区:提示选连接,竖轨列出连接", async () => {
   const app = await open("../App.tsx", desktop);
   await app.waitFor("text:Ready");
   expect(app.count("id:empty-workspace")).toBe(1);
-  expect(app.shows("id:empty-new-query")).toBe(true);
+  // 有连接但没选中:提示去左侧选连接,不给点了只会报错的「新建 SQL 查询」
+  expect(app.shows("id:empty-hint >> text:Pick a connection on the left to browse its tables or write SQL")).toBe(true);
+  expect(app.shows("id:empty-new-query")).toBe(false);
+  expect(app.shows("id:empty-new-conn")).toBe(false);
   expect(app.count("id:rail-c-roastery")).toBe(1);
 });
 

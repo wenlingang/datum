@@ -189,6 +189,19 @@ test("停止、重新生成:停止后保留已收到的内容;重新生成替换
   app.dispose();
 });
 
+test("回复进行中在输入框按 Esc 停止", async () => {
+  const app = await open("./testing/slow.tsx", { ...SIZE, clock: {} });
+  const clock = app.clock!;
+  await app.type("id:ai-input", "讲讲这个库");
+  await app.keyboard.press("enter");
+  await clock.runFor(300);
+  expect(app.shows("id:ai-stop")).toBe(true);
+  await app.keyboard.press("escape");
+  await clock.runFor(500);
+  await app.waitFor("id:ai-stopped");
+  app.dispose();
+});
+
 test("出错可重试;空会话的建议点一下就发出", async () => {
   const app = await open("./testing/error.tsx", SIZE);
   await app.press("id:ai-suggestion-0");

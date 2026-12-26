@@ -21,7 +21,7 @@ import { conns, loadTables, refreshTables } from "../store/conns";
 import { notifyTaskDone } from "../store/taskDone";
 import { recordWrite } from "../store/journal";
 import { formatBytes } from "../tab/RedisInsight";
-import { Btn, DbIcon, IconButton, TextField, color, EmptyState } from "../ui/kit";
+import { Btn, DbIcon, EnvBadge, IconButton, TextField, color, EmptyState } from "../ui/kit";
 import { ErrorText } from "../ui/error";
 import { FS, MONO } from "../ui/text";
 import { CheckBox, Dropdown, Field, Segmented } from "./controls";
@@ -36,6 +36,8 @@ const JSON_EXT = /\.(json|jsonl|ndjson)$/i;
 interface Report {
   ok: boolean;
   text: string;
+  /** 用户主动取消:中性样式,不当成错误 */
+  neutral?: boolean;
 }
 
 export function ImportDataView(props: { connId: string; running: Signal<boolean>; onClose: () => void }) {
@@ -211,7 +213,7 @@ export function ImportDataView(props: { connId: string; running: Signal<boolean>
         toastInApp: false,
       });
     }
-    if (p.cancelled) report.set({ ok: false, text: t("import_data.cancelled") });
+    if (p.cancelled) report.set({ ok: false, neutral: true, text: t("import_data.cancelled") });
     else if (p.error) report.set({ ok: false, text: t("import.failed", { error: p.error }) });
     else {
       let text = t("import_data.done", { count: p.rows.toLocaleString(), table: target() });
@@ -286,231 +288,238 @@ export function ImportDataView(props: { connId: string; running: Signal<boolean>
     return Math.min(100, Math.round((p.bytes / p.totalBytes) * 100));
   };
 
+  // 内容区可滚动、按钮栏固定在外面:小窗口(900×600)下「开始导入」不会被挤出屏幕
   return (
-    <View class="gap-3.5">
-      <View class="flex-row gap-3">
-        <Field label={t("import.target")} style={{ width: 220 }} class="">
-          <Dropdown
-            testID="import-data-target"
-            items={sqliteConns().map((c) => ({ value: c.id, title: c.name, leading: () => <DbIcon kind={c.kind} size={14} /> }))}
-            value={connId()}
-            label={current()?.name ?? ""}
-            placeholder={t("import_data.choose_sqlite")}
-            accessibilityLabel={t("import.target")}
-            disabled={running()}
-            leading={current() ? <DbIcon kind={current()!.kind} size={16} /> : undefined}
-            onChange={(id) => {
-              connId.set(id);
-              appendTable.set(null);
-              tableCols.set(null);
-              report.set(null);
-              if (mode() === "append" && !conns.tables(id)) void loadTables(id);
-            }}
-          />
-        </Field>
-        <Field label={t("import_data.file")}>
-          <View class="flex-row gap-2">
-            <TextField
-              testID="import-data-path"
-              class="flex-1"
-              value={path()}
-              placeholder={t("import_data.file_placeholder")}
-              disabled={running()}
-              onChange={({ value }) => setPath(value, true)}
-            />
-            <IconButton
-              icon="folder-open"
-              tooltip={t("import_data.choose_file")}
-              onPress={() => void pickFile()}
-              color="foreground"
-              class="h-8 w-8 border border-input"
-            />
-          </View>
-        </Field>
-      </View>
-
-      <If when={format() === "csv"}>
-        <View class="flex-row items-end gap-3">
-          <Field label={t("import_data.delimiter")}>
-            <Dropdown
-              testID="import-data-delimiter"
-              items={(["auto", "comma", "tab", "semicolon"] as ImportDelimiter[]).map((d) => ({ value: d, title: delimiterLabel(d) }))}
-              value={delimiter()}
-              label={delimiterLabel(delimiter())}
-              accessibilityLabel={t("import_data.delimiter")}
-              disabled={busy()}
-              onChange={(v) => option(delimiter)(v as ImportDelimiter)}
-            />
-          </Field>
-          <Field label={t("import_data.quote")}>
-            <Dropdown
-              testID="import-data-quote"
-              items={(["double", "single", "none"] as ImportQuote[]).map((q) => ({ value: q, title: t(`import_data.quote_${q}`) }))}
-              value={quote()}
-              label={t(`import_data.quote_${quote()}`)}
-              accessibilityLabel={t("import_data.quote")}
-              disabled={busy()}
-              onChange={(v) => option(quote)(v as ImportQuote)}
-            />
-          </Field>
-          <Field label={t("import_data.encoding")}>
-            <Dropdown
-              testID="import-data-encoding"
-              items={(["utf8", "gbk"] as ImportEncoding[]).map((e) => ({ value: e, title: t(`import_data.encoding_${e}`) }))}
-              value={encoding()}
-              label={t(`import_data.encoding_${encoding()}`)}
-              accessibilityLabel={t("import_data.encoding")}
-              disabled={busy()}
-              onChange={(v) => option(encoding)(v as ImportEncoding)}
-            />
-          </Field>
-          <View class="h-8 flex-row items-center gap-2">
-            <CheckBox
-              testID="import-data-header"
-              checked={hasHeader()}
-              label={t("import_data.has_header")}
-              onChange={(v) => {
-                if (!busy()) option(hasHeader)(v);
-              }}
-            />
-            <Text class={`${FS.sm} text-foreground`}>{t("import_data.has_header")}</Text>
-          </View>
-        </View>
-      </If>
-
-      <View class="flex-row items-start gap-3">
-        <Field label={t("import_data.into")} style={{ width: 220 }} class="">
-          <Segmented
-            testID="import-data-mode"
-            options={[
-              { value: "create", label: t("import_data.mode_create") },
-              { value: "append", label: t("import_data.mode_append") },
-            ]}
-            value={mode()}
-            onChange={(m) => {
-              if (!running()) setMode(m);
-            }}
-          />
-        </Field>
-        <Field label={t("import_data.table")}>
-          <If
-            when={mode() === "create"}
-            else={
+    <View class="min-h-0 shrink gap-3.5">
+      <Scroll class="min-h-0 shrink" contentClass="gap-3.5" testID="import-data-body">
+        <View class="flex-row gap-3">
+          <Field label={t("import.target")} style={{ width: 220 }} class="">
+            <View class="flex-row items-center gap-2">
               <Dropdown
-                testID="import-data-append-table"
-                items={(connId() ? (conns.tables(connId()!) ?? []) : []).map((n) => ({ value: n, title: n, icon: "table" }))}
-                value={appendTable()}
-                label={appendTable() ?? ""}
-                placeholder={t("import_data.choose_table")}
-                accessibilityLabel={t("import_data.table")}
-                disabled={running() || !connId()}
-                onChange={(n) => void chooseAppendTable(n)}
+                testID="import-data-target"
+                items={sqliteConns().map((c) => ({ value: c.id, title: c.name, leading: () => <DbIcon kind={c.kind} size={14} /> }))}
+                value={connId()}
+                label={current()?.name ?? ""}
+                placeholder={t("import_data.choose_sqlite")}
+                accessibilityLabel={t("import.target")}
+                disabled={running()}
+                leading={current() ? <DbIcon kind={current()!.kind} size={16} /> : undefined}
+                onChange={(id) => {
+                  connId.set(id);
+                  appendTable.set(null);
+                  tableCols.set(null);
+                  report.set(null);
+                  if (mode() === "append" && !conns.tables(id)) void loadTables(id);
+                }}
+                class="min-w-0 flex-1"
               />
-            }
-          >
-            <TextField
-              testID="import-data-table"
-              value={tableName()}
-              placeholder={t("import_data.table_placeholder")}
-              disabled={running()}
-              mono
-              onChange={({ value }) => {
-                tableName.set(value);
-                report.set(null);
+              <If when={current()}>{(c) => <EnvBadge env={c().env} />}</If>
+            </View>
+          </Field>
+          <Field label={t("import_data.file")}>
+            <View class="flex-row gap-2">
+              <TextField
+                testID="import-data-path"
+                class="flex-1"
+                value={path()}
+                placeholder={t("import_data.file_placeholder")}
+                disabled={running()}
+                onChange={({ value }) => setPath(value, true)}
+              />
+              <IconButton
+                icon="folder-open"
+                tooltip={t("import_data.choose_file")}
+                onPress={() => void pickFile()}
+                color="foreground"
+                class="h-8 w-8 border border-input"
+              />
+            </View>
+          </Field>
+        </View>
+
+        <If when={format() === "csv"}>
+          <View class="flex-row items-end gap-3">
+            <Field label={t("import_data.delimiter")}>
+              <Dropdown
+                testID="import-data-delimiter"
+                items={(["auto", "comma", "tab", "semicolon"] as ImportDelimiter[]).map((d) => ({ value: d, title: delimiterLabel(d) }))}
+                value={delimiter()}
+                label={delimiterLabel(delimiter())}
+                accessibilityLabel={t("import_data.delimiter")}
+                disabled={busy()}
+                onChange={(v) => option(delimiter)(v as ImportDelimiter)}
+              />
+            </Field>
+            <Field label={t("import_data.quote")}>
+              <Dropdown
+                testID="import-data-quote"
+                items={(["double", "single", "none"] as ImportQuote[]).map((q) => ({ value: q, title: t(`import_data.quote_${q}`) }))}
+                value={quote()}
+                label={t(`import_data.quote_${quote()}`)}
+                accessibilityLabel={t("import_data.quote")}
+                disabled={busy()}
+                onChange={(v) => option(quote)(v as ImportQuote)}
+              />
+            </Field>
+            <Field label={t("import_data.encoding")}>
+              <Dropdown
+                testID="import-data-encoding"
+                items={(["utf8", "gbk"] as ImportEncoding[]).map((e) => ({ value: e, title: t(`import_data.encoding_${e}`) }))}
+                value={encoding()}
+                label={t(`import_data.encoding_${encoding()}`)}
+                accessibilityLabel={t("import_data.encoding")}
+                disabled={busy()}
+                onChange={(v) => option(encoding)(v as ImportEncoding)}
+              />
+            </Field>
+            <View class="h-8 flex-row items-center gap-2">
+              <CheckBox
+                testID="import-data-header"
+                checked={hasHeader()}
+                label={t("import_data.has_header")}
+                onChange={(v) => {
+                  if (!busy()) option(hasHeader)(v);
+                }}
+              />
+              <Text class={`${FS.sm} text-foreground`}>{t("import_data.has_header")}</Text>
+            </View>
+          </View>
+        </If>
+
+        <View class="flex-row items-start gap-3">
+          <Field label={t("import_data.into")} style={{ width: 220 }} class="">
+            <Segmented
+              testID="import-data-mode"
+              options={[
+                { value: "create", label: t("import_data.mode_create") },
+                { value: "append", label: t("import_data.mode_append") },
+              ]}
+              value={mode()}
+              onChange={(m) => {
+                if (!running()) setMode(m);
               }}
             />
-          </If>
-        </Field>
-      </View>
+          </Field>
+          <Field label={t("import_data.table")}>
+            <If
+              when={mode() === "create"}
+              else={
+                <Dropdown
+                  testID="import-data-append-table"
+                  items={(connId() ? (conns.tables(connId()!) ?? []) : []).map((n) => ({ value: n, title: n, icon: "table" }))}
+                  value={appendTable()}
+                  label={appendTable() ?? ""}
+                  placeholder={t("import_data.choose_table")}
+                  accessibilityLabel={t("import_data.table")}
+                  disabled={running() || !connId()}
+                  onChange={(n) => void chooseAppendTable(n)}
+                />
+              }
+            >
+              <TextField
+                testID="import-data-table"
+                value={tableName()}
+                placeholder={t("import_data.table_placeholder")}
+                disabled={running()}
+                mono
+                onChange={({ value }) => {
+                  tableName.set(value);
+                  report.set(null);
+                }}
+              />
+            </If>
+          </Field>
+        </View>
 
-      <View class="gap-1.5">
-        <View class="flex-row items-center gap-2">
-          <Text class={`${FS.xs} font-bold text-fg-faint`}>{t("import_data.columns")}</Text>
-          <Text testID="import-data-summary" class={`${FS.xs} flex-1 text-fg-faint line-clamp-1`}>
-            {loadingPreview() ? t("import_data.loading") : summary()}
-          </Text>
-        </View>
-        <If when={preview()?.badEncoding}>
-          <Text testID="import-data-encoding-hint" class={`${FS.xs}`} style={{ color: color("warning") }}>
-            {t("import_data.bad_encoding")}
-          </Text>
-        </If>
-        <View class="overflow-hidden rounded-(--radius-lg) border border-border bg-background" style={{ height: 300 }}>
-          <If
-            when={preview()}
-            else={
-              <View class="flex-1 items-center justify-center px-6">
-                <If when={previewError()} else={<EmptyState compact title={t("import_data.empty")} />}>
-                  {(e) => <ErrorText testID="import-data-preview-error" text={e()} />}
-                </If>
-              </View>
-            }
-          >
-            {(p) => (
-              <Scroll horizontal class="flex-1" contentClass="flex-row">
-                <Each of={columns()} key={(c) => c.index}>
-                  {(c, i) => (
-                    <View
-                      class="w-[168px] border-r border-border"
-                      classList={{ "opacity-50": !c().include }}
-                      testID={`import-col-${i()}`}
-                    >
-                      <View class="gap-1.5 border-b border-border bg-panel p-2">
-                        <View class="flex-row items-center gap-1.5">
-                          <CheckBox
-                            testID={`import-col-include-${i()}`}
-                            checked={c().include}
-                            label={t("import_data.include_column", { name: c().name })}
-                            onChange={(v) => {
-                              if (!running()) updateColumn(i(), { include: v });
-                            }}
-                          />
-                          <TextField
-                            testID={`import-col-name-${i()}`}
-                            class="min-w-0 flex-1"
-                            value={c().name}
-                            mono
-                            invalid={c().include && (!c().name.trim() || missing(c()))}
-                            disabled={running()}
-                            onChange={({ value }) => updateColumn(i(), { name: value })}
-                          />
-                        </View>
-                        <Dropdown
-                          testID={`import-col-type-${i()}`}
-                          small
-                          items={TYPES.map((ty) => ({ value: ty, title: ty }))}
-                          value={c().type}
-                          label={c().type}
-                          accessibilityLabel={t("import_data.column_type", { name: c().name })}
-                          disabled={running()}
-                          onChange={(v) => updateColumn(i(), { type: v as ImportColType })}
-                        />
-                        <Text class={`${FS["2xs"]} line-clamp-1`} style={{ color: color(missing(c()) ? "warning" : "fg-faint") }}>
-                          {missing(c())
-                            ? t("import_data.not_in_table")
-                            : c().key && c().key !== c().name
-                              ? t("import_data.from_key", { key: c().key })
-                              : " "}
-                        </Text>
-                      </View>
-                      <Each of={p().rows.slice(0, SAMPLE_ROWS)}>
-                        {(r) => (
-                          <Text
-                            class={`${FS.xs} ${MONO} h-6 px-2 pt-1 line-clamp-1`}
-                            classList={{ "text-foreground": r()[c().index] != null, "text-fg-faint": r()[c().index] == null }}
-                          >
-                            {r()[c().index] ?? "NULL"}
-                          </Text>
-                        )}
-                      </Each>
-                    </View>
-                  )}
-                </Each>
-              </Scroll>
-            )}
+        <View class="gap-1.5">
+          <View class="flex-row items-center gap-2">
+            <Text class={`${FS.xs} font-bold text-fg-faint`}>{t("import_data.columns")}</Text>
+            <Text testID="import-data-summary" class={`${FS.xs} flex-1 text-fg-faint line-clamp-1`}>
+              {loadingPreview() ? t("import_data.loading") : summary()}
+            </Text>
+          </View>
+          <If when={preview()?.badEncoding}>
+            <Text testID="import-data-encoding-hint" class={`${FS.xs}`} style={{ color: color("warning") }}>
+              {t("import_data.bad_encoding")}
+            </Text>
           </If>
+          <View class="overflow-hidden rounded-(--radius-lg) border border-border bg-background" style={{ height: 300 }}>
+            <If
+              when={preview()}
+              else={
+                <View class="flex-1 items-center justify-center px-6">
+                  <If when={previewError()} else={<EmptyState compact title={t("import_data.empty")} />}>
+                    {(e) => <ErrorText testID="import-data-preview-error" text={e()} />}
+                  </If>
+                </View>
+              }
+            >
+              {(p) => (
+                <Scroll horizontal class="flex-1" contentClass="flex-row">
+                  <Each of={columns()} key={(c) => c.index}>
+                    {(c, i) => (
+                      <View
+                        class="w-[168px] border-r border-border"
+                        classList={{ "opacity-50": !c().include }}
+                        testID={`import-col-${i()}`}
+                      >
+                        <View class="gap-1.5 border-b border-border bg-panel p-2">
+                          <View class="flex-row items-center gap-1.5">
+                            <CheckBox
+                              testID={`import-col-include-${i()}`}
+                              checked={c().include}
+                              label={t("import_data.include_column", { name: c().name })}
+                              onChange={(v) => {
+                                if (!running()) updateColumn(i(), { include: v });
+                              }}
+                            />
+                            <TextField
+                              testID={`import-col-name-${i()}`}
+                              class="min-w-0 flex-1"
+                              value={c().name}
+                              mono
+                              invalid={c().include && (!c().name.trim() || missing(c()))}
+                              disabled={running()}
+                              onChange={({ value }) => updateColumn(i(), { name: value })}
+                            />
+                          </View>
+                          <Dropdown
+                            testID={`import-col-type-${i()}`}
+                            small
+                            items={TYPES.map((ty) => ({ value: ty, title: ty }))}
+                            value={c().type}
+                            label={c().type}
+                            accessibilityLabel={t("import_data.column_type", { name: c().name })}
+                            disabled={running()}
+                            onChange={(v) => updateColumn(i(), { type: v as ImportColType })}
+                          />
+                          <Text class={`${FS["2xs"]} line-clamp-1`} style={{ color: color(missing(c()) ? "warning" : "fg-faint") }}>
+                            {missing(c())
+                              ? t("import_data.not_in_table")
+                              : c().key && c().key !== c().name
+                                ? t("import_data.from_key", { key: c().key })
+                                : " "}
+                          </Text>
+                        </View>
+                        <Each of={p().rows.slice(0, SAMPLE_ROWS)}>
+                          {(r) => (
+                            <Text
+                              class={`${FS.xs} ${MONO} h-6 px-2 pt-1 line-clamp-1`}
+                              classList={{ "text-foreground": r()[c().index] != null, "text-fg-faint": r()[c().index] == null }}
+                            >
+                              {r()[c().index] ?? "NULL"}
+                            </Text>
+                          )}
+                        </Each>
+                      </View>
+                    )}
+                  </Each>
+                </Scroll>
+              )}
+            </If>
+          </View>
         </View>
-      </View>
+      </Scroll>
 
       <If when={running() ? (progress() ?? { rows: 0, bytes: 0, totalBytes: 0 }) : null}>
         {(p) => (
@@ -531,9 +540,16 @@ export function ImportDataView(props: { connId: string; running: Signal<boolean>
 
       <If when={report()}>
         {(r) => (
-          <View class="rounded-(--radius-lg) px-3 py-2.5" style={{ backgroundColor: color(r().ok ? "selection" : "deleted") }}>
-            <If when={r().ok} else={<ErrorText testID="import-data-report" text={r().text} />}>
-              <Text testID="import-data-report" class={`${FS.sm} text-foreground`}>
+          <View
+            class="rounded-(--radius-lg) px-3 py-2.5"
+            style={{ backgroundColor: color(r().neutral ? "raised" : r().ok ? "selection" : "deleted") }}
+          >
+            <If when={r().ok || r().neutral} else={<ErrorText testID="import-data-report" text={r().text} />}>
+              <Text
+                testID="import-data-report"
+                class={`${FS.sm}`}
+                classList={{ "text-foreground": !r().neutral, "text-muted-foreground": !!r().neutral }}
+              >
                 {r().text}
               </Text>
             </If>

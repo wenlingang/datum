@@ -17,15 +17,20 @@ import { FS } from "../ui/text";
 import {
   askFix,
   canSend,
+  clearRestoreDraft,
   convoKey,
+  generating,
   newConversation,
   openConversation,
+  preparingText,
   quoteSelection,
   regenerate,
   removeConversation,
+  restoreDraft,
   sendText,
   target,
 } from "./actions";
+import { bindWhileFocused } from "../lib/keys";
 import { cardKey } from "./cards";
 import { chatDeps } from "./deps";
 import { ModelPicker } from "./ModelPicker";
@@ -80,19 +85,21 @@ function HistoryMenu() {
       placement="bottom"
       align="end"
       popupClass="max-h-[360px] min-w-64"
-      trigger={<IconButton small icon="rotate-ccw-clock" tooltip={t("chat.history")} />}
+      trigger={<IconButton small icon="rotate-ccw-clock" tooltip={generating() ? t("chat.busy_generating") : t("chat.history")} />}
     >
+      {/* 生成中不能切换 / 新建:条目置灰(菜单项没有 tooltip,原因写在触发按钮的提示里) */}
       <Each of={historyList()} key={(h) => h.key}>
         {(h) => (
           <MCheck
             label={`${h().title || t("chat.untitled")} · ${whenText(h().updatedAt)}`}
             checked={h().key === convoKey()}
+            disabled={generating()}
             onSelect={() => openConversation(h().key)}
           />
         )}
       </Each>
       <MSep />
-      <MItem label={t("chat.new_chat")} onSelect={newConversation} />
+      <MItem label={t("chat.new_chat")} disabled={generating()} onSelect={newConversation} />
     </DropMenu>
   );
 }
@@ -103,7 +110,13 @@ function HistoryRail() {
     <View testID="ai-history-rail" class="w-[240px] shrink-0 border-r border-border">
       <View class="h-10 shrink-0 flex-row items-center px-3">
         <SectionLabel class="flex-1">{t("chat.history")}</SectionLabel>
-        <IconButton small icon="plus" tooltip={t("chat.new_chat")} onPress={newConversation} />
+        <IconButton
+          small
+          icon="plus"
+          tooltip={generating() ? t("chat.busy_generating") : t("chat.new_chat")}
+          disabled={generating()}
+          onPress={newConversation}
+        />
       </View>
       <If when={historyList().length > 0} else={<Hint class={`${FS.xs} px-3`}>{t("chat.history_empty")}</Hint>}>
         <List each={historyList()} keyExtractor={(h) => h.key} estimatedItemSize={48} class="flex-1" contentClass="px-1.5 pb-2">
@@ -113,8 +126,13 @@ function HistoryRail() {
               role="button"
               accessibilityLabel={h().title || t("chat.untitled")}
               onPress={() => openConversation(h().key)}
+              tooltip={generating() && h().key !== convoKey() ? tip(t("chat.busy_generating")) : undefined}
               class="flex-row items-start gap-1 rounded-(--radius) py-1.5 pl-2.5 pr-1"
-              classList={{ "bg-raised": h().key === convoKey(), "hover:bg-list-hover": h().key !== convoKey() }}
+              classList={{
+                "bg-raised": h().key === convoKey(),
+                "hover:bg-list-hover": h().key !== convoKey() && !generating(),
+                "opacity-50": generating() && h().key !== convoKey(),
+              }}
             >
               <View class="min-w-0 flex-1 gap-0.5">
                 <Text
@@ -124,7 +142,7 @@ function HistoryRail() {
                 </Text>
                 <Text class={`${FS.xs} text-fg-faint`}>{whenText(h().updatedAt)}</Text>
               </View>
-              <IconButton small icon="trash" tooltip={t("chat.delete_convo")} onPress={() => removeConversation(h().key)} />
+              <IconButton small icon="trash" tooltip={t("chat.delete_convo")} onPress={() => void removeConversation(h().key)} />
             </View>
           )}
         </List>
@@ -148,7 +166,8 @@ function Header(props: { label: string | null; hasMessages: boolean; wide: boole
           variant="ghost"
           icon="plus"
           label={t("chat.new_chat")}
-          tooltip={t("chat.new_chat_tooltip")}
+          tooltip={generating() ? t("chat.busy_generating") : t("chat.new_chat_tooltip")}
+          disabled={generating()}
           testID="ai-new"
           onPress={newConversation}
         />
@@ -402,6 +421,23 @@ function MessageRow(props: {
   );
 }
 
+/** 已发送、正在拉表结构的消息:用户消息先上屏,下方是「正在读取表结构…」。 */
+function PreparingRow(props: { text: string }) {
+  return (
+    <View testID="ai-preparing" class={`${COLUMN} gap-4 px-3 pb-4`}>
+      <View class="flex-row justify-end">
+        <View class="max-w-[85%] rounded-(--radius-lg) rounded-br-(--radius-sm) border border-border bg-raised px-3 py-2">
+          <Text class={`${FS.sm} select-text text-foreground`}>{props.text}</Text>
+        </View>
+      </View>
+      <View class="flex-row items-center gap-2">
+        <Icon name="loader-circle" size={12} color="ai" />
+        <Text class={`${FS.xs} text-muted-foreground`}>{t("chat.reading_schema")}</Text>
+      </View>
+    </View>
+  );
+}
+
 function PendingRef(props: { sql: string }) {
   return (
     <View class="flex-row items-start gap-1.5 rounded-(--radius) border border-border bg-raised px-2 py-1.5">
@@ -477,6 +513,8 @@ export function ChatPanel(props: { wide?: boolean } = {}) {
     return !!b && !!head && b.connId !== head.id;
   };
   const cardTarget = () => bound() ?? target();
+  /** 正在拉表结构、还没交给 AI 的消息:先上屏 */
+  const pending = () => preparingText(key());
   const hasInput = () => draft().trim().length > 0 || aiStore.pendingRef() !== null;
   const showFix = () => {
     const last = messages()[messages().length - 1];
@@ -515,7 +553,19 @@ export function ChatPanel(props: { wide?: boolean } = {}) {
 
   // 新消息到来时滚到底部(流式中的增长由列表的 maintainVisibleContentPosition 跟随)
   effect(() => {
-    if (messages().length > 0) queueMicrotask(() => list?.scrollToEnd({ animated: false }));
+    if (messages().length > 0 || pending() !== null) queueMicrotask(() => list?.scrollToEnd({ animated: false }));
+  });
+
+  // 发送没成功(拼上下文出错):原文放回输入框;期间又输入了内容则接在原文后面
+  effect(() => {
+    const r = restoreDraft();
+    if (!r) return;
+    untracked(() => {
+      const cur = draft();
+      draft.set(cur.trim() ? `${r.typed}\n${cur}` : r.typed);
+      if (r.quoted !== null && aiStore.pendingRef() === null) setPendingRef(r.quoted);
+      clearRestoreDraft();
+    });
   });
 
   return (
@@ -539,7 +589,7 @@ export function ChatPanel(props: { wide?: boolean } = {}) {
         </View>
       </If>
       <View class="min-h-0 flex-1">
-        <If when={messages().length > 0} else={<Welcome canAsk={canSend()} setup={status() !== null && !ready() ? status()?.error || t("chat.unavailable") : null} />}>
+        <If when={messages().length > 0 || pending() !== null} else={<Welcome canAsk={canSend()} setup={status() !== null && !ready() ? status()?.error || t("chat.unavailable") : null} />}>
           <List
             ref={list}
             testID="ai-messages"
@@ -557,11 +607,14 @@ export function ChatPanel(props: { wide?: boolean } = {}) {
             class="flex-1"
             contentClass="pt-3"
             footer={() => (
-              <If when={showFix()}>
-                <View class={`${COLUMN} flex-row px-3 pb-3`}>
-                  <Btn small variant="outline" label={t("chat.fix")} onPress={askFix} testID="ai-fix" />
-                </View>
-              </If>
+              <>
+                <If when={pending()}>{(text) => <PreparingRow text={text()} />}</If>
+                <If when={showFix()}>
+                  <View class={`${COLUMN} flex-row px-3 pb-3`}>
+                    <Btn small variant="outline" label={t("chat.fix")} onPress={askFix} testID="ai-fix" />
+                  </View>
+                </If>
+              </>
             )}
           >
             {(m, i) => (
@@ -604,7 +657,7 @@ export function ChatPanel(props: { wide?: boolean } = {}) {
         inputHeight={inputHeight()}
         onInputHeight={(h) => inputHeight.set(h)}
         placeholder={placeholder()}
-        inputDisabled={!canSend() && !streaming()}
+        inputDisabled={!canSend() && !streaming() && pending() === null}
         sendDisabled={!canSend() || !hasInput()}
         streaming={streaming()}
         onSend={send}
@@ -627,6 +680,9 @@ function Composer(props: {
   streaming: boolean;
   onSend: () => void;
 }) {
+  const focused = signal(false);
+  // 回复进行中按 Esc 停止(输入框聚焦时;压过 Input 自己的 Esc)
+  bindWhileFocused(() => focused() && props.streaming, ["escape"], () => stopStreaming());
   return (
     <View class={`${COLUMN} shrink-0 px-3 pb-2.5 pt-1`}>
       <View class="gap-1.5 rounded-(--radius-lg) border border-input bg-background p-1.5 focus-within:border-ring">
@@ -637,6 +693,8 @@ function Composer(props: {
           submitBehavior="submit"
           value={props.draft}
           onChange={({ value }) => props.onDraft(value)}
+          onFocus={() => focused.set(true)}
+          onBlur={() => focused.set(false)}
           onSubmit={() => {
             if (!props.streaming) props.onSend();
           }}

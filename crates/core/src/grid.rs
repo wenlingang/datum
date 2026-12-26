@@ -522,13 +522,14 @@ pub enum CellTier {
     Strong,
     /// 软值(enum、bool-true、默认)
     Normal,
-    /// 次级(数字、时间)
+    /// 次级(数字、时间、bool-false)
     Dim,
     /// 不透明哈希块(uuid/bytea)
     Hash,
     /// 凹陷(NULL、0001- 空时间戳)
     Null,
-    /// 唯一语义色:bool-false
+    /// 语义色(红)。bool-false 已改用中性的 Dim:红色在产品里表示 prod / 错误 / 断开,
+    /// 用来表示「假」容易误读;保留变体只为不破坏绑定层的映射,classify_cell 不再产出
     Negative,
 }
 
@@ -547,13 +548,10 @@ pub fn classify_cell(value: Option<&str>, data_type: Option<&str>) -> CellStyle 
     };
     let t = data_type.unwrap_or("").to_lowercase();
     if t.contains("bool") || value == "true" || value == "false" {
-        let truthy = value == "true" || value == "t";
+        // SQLite / MySQL 的布尔列存的是 1 / 0
+        let truthy = ["true", "t", "1"].iter().any(|k| value.eq_ignore_ascii_case(k));
         return CellStyle {
-            tier: if truthy {
-                CellTier::Normal
-            } else {
-                CellTier::Negative
-            },
+            tier: if truthy { CellTier::Normal } else { CellTier::Dim },
             mono: true,
         };
     }
@@ -827,10 +825,14 @@ mod tests {
     #[test]
     fn classifies_cells() {
         assert_eq!(classify_cell(None, None).tier, CellTier::Null);
+        // 布尔:真为软值,假为中性的次级灰(不用红色);SQLite / MySQL 的 1 / 0 同样认
         assert_eq!(
             classify_cell(Some("false"), Some("boolean")).tier,
-            CellTier::Negative
+            CellTier::Dim
         );
+        assert_eq!(classify_cell(Some("true"), Some("boolean")).tier, CellTier::Normal);
+        assert_eq!(classify_cell(Some("1"), Some("BOOLEAN")).tier, CellTier::Normal);
+        assert_eq!(classify_cell(Some("0"), Some("BOOLEAN")).tier, CellTier::Dim);
         assert_eq!(classify_cell(Some("-3.5"), None).tier, CellTier::Dim);
         assert_eq!(
             classify_cell(Some("0001-01-01"), Some("timestamp")).tier,

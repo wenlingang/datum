@@ -11,7 +11,10 @@ import { askNotifyPermission } from "../lib/notify";
 import { conns, refreshTables } from "../store/conns";
 import { notifyTaskDone } from "../store/taskDone";
 import { recordWrite } from "../store/journal";
-import { Btn, DbIcon, color, SectionLabel } from "../ui/kit";
+import { hideInDemo } from "../store/privacy";
+import type { AlterState, ImpactState, RiskGate } from "../tab/model";
+import { RiskGateDialog } from "../tab/RiskDialog";
+import { Btn, DbIcon, EnvBadge, color, SectionLabel } from "../ui/kit";
 import { editorText } from "../ui/editor";
 import { FS } from "../ui/text";
 import { DialogFrame, Dropdown, Segmented } from "./controls";
@@ -23,6 +26,9 @@ interface Report {
   ok: boolean;
   text: string;
 }
+
+/** prod 导入审查框里最多列出的命中条数(高危优先);整份转储逐条列出会卡住界面。 */
+const MAX_REVIEW = 30;
 
 export function ImportDialog(props: { connId: string; mode: ImportMode; open: boolean; onClose: () => void }) {
   const running = signal(false);
@@ -69,6 +75,8 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
   const text = signal("");
   const fileName = signal<string | null>(null);
   const report = signal<Report | null>(null);
+  /** prod 目标:执行前的风险审查(与编辑器同一套 analyze(sql, strict)) */
+  const gate = signal<RiskGate | null>(null);
   // 编辑器不受控:用户输入只回报到 text;选文件载入的内容经 setValue 推回(见 ui/editor)
   const sqlText = editorText(
     () => text(),
@@ -125,11 +133,39 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
     }
   }
 
-  async function run() {
+  /** 开始导入:目标是 prod 连接时先过风险审查(与编辑器同一套),确认后才执行。 */
+  function run() {
     const conn = current();
+    const src = text();
     // 用最新的文本(停顿还没到 300ms 时缓存可能是旧的)
-    const stmts = settled() === text() ? statements() : split(text());
+    const stmts = settled() === src ? statements() : split(src);
     if (!conn || stmts.length === 0 || running()) return;
+    // prod 从严:带 WHERE 的 UPDATE / DELETE 与其他写语句也列出
+    const all = conn.env === "prod" ? sql.analyze(src, true) : [];
+    if (all.length === 0) {
+      void execute(conn.id, stmts);
+      return;
+    }
+    const findings = [...all.filter((f) => f.level === "danger"), ...all.filter((f) => f.level !== "danger")].slice(0, MAX_REVIEW);
+    const hidden = all.length - findings.length;
+    const database = conn.kind === "sqlite" ? hideInDemo(conn.filePath ?? "") : conn.database;
+    gate.set({
+      findings,
+      targetLabel: conn.name,
+      database: database ? database : null,
+      relational: true,
+      // 脚本里前面的语句会改变后面语句的影响范围,不做预估
+      impacts: signal<ImpactState[]>(findings.map(() => ({ state: "none" as const }))),
+      alters: signal<AlterState[]>(findings.map(() => ({ state: "none" as const }))),
+      noImpact: true,
+      note: hidden > 0 ? t("import.prod_note_more", { count: stmts.length, hidden }) : t("import.prod_note", { count: stmts.length }),
+      onConfirm: () => void execute(conn.id, stmts),
+    });
+  }
+
+  async function execute(id: string, stmts: string[]) {
+    const conn = choices().find((c) => c.id === id);
+    if (!conn || running()) return;
     props.running.set(true);
     report.set(null);
     // 写操作留痕:整段脚本记一条(超长的由写日志截断并标记);只读脚本不记
@@ -170,20 +206,24 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
     <View class="gap-3.5">
       <View class="gap-1.5">
         {label(t("import.target"))}
-        <Dropdown
-          testID="import-target"
-          items={choices().map((c) => ({ value: c.id, title: c.name, leading: () => <DbIcon kind={c.kind} size={14} /> }))}
-          value={connId()}
-          label={current()?.name ?? ""}
-          placeholder={t("import.choose_db")}
-          accessibilityLabel={t("import.target")}
-          disabled={running()}
-          leading={current() ? <DbIcon kind={current()!.kind} size={16} /> : undefined}
-          onChange={(id) => {
-            connId.set(id);
-            report.set(null);
-          }}
-        />
+        <View class="flex-row items-center gap-2">
+          <Dropdown
+            testID="import-target"
+            items={choices().map((c) => ({ value: c.id, title: c.name, leading: () => <DbIcon kind={c.kind} size={14} /> }))}
+            value={connId()}
+            label={current()?.name ?? ""}
+            placeholder={t("import.choose_db")}
+            accessibilityLabel={t("import.target")}
+            disabled={running()}
+            leading={current() ? <DbIcon kind={current()!.kind} size={16} /> : undefined}
+            onChange={(id) => {
+              connId.set(id);
+              report.set(null);
+            }}
+            class="min-w-0 flex-1"
+          />
+          <If when={current()}>{(c) => <EnvBadge env={c().env} />}</If>
+        </View>
       </View>
       <View class="gap-1.5">
         <View class="flex-row items-center justify-between">
@@ -239,9 +279,18 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
           loading={running()}
           label={running() ? t("import.importing") : t("import.start")}
           disabled={!current() || (settled() === text() ? count() === 0 : !text().trim())}
-          onPress={() => void run()}
+          onPress={run}
         />
       </View>
+      <RiskGateDialog
+        gate={gate()}
+        onCancel={() => gate.set(null)}
+        onConfirm={() => {
+          const g = gate();
+          gate.set(null);
+          g?.onConfirm();
+        }}
+      />
     </View>
   );
 }

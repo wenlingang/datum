@@ -384,10 +384,18 @@ function StringBody(props: { ctx: Ctx; value: RedisKeyValue }) {
   const ctx = props.ctx;
   const original = () => props.value.rows[0]?.[0] ?? "";
   const draft = signal(untracked(original));
-  // 重读后(保存成功、刷新)以新值为准
+  // 重读后(保存成功、刷新、改 TTL)跟上新值;但有没保存的草稿时留着草稿,不被服务器值盖掉
+  // (保存成功时草稿就是新值,自然不再算修改;想要服务器值点「还原」)
+  let seen = untracked(original);
+  let seenKey = untracked(() => props.value.key);
   effect(() => {
     const v = original();
-    untracked(() => draft.set(v));
+    const k = props.value.key;
+    untracked(() => {
+      if (draft() === seen || k !== seenKey) draft.set(v);
+      seen = v;
+      seenKey = k;
+    });
   });
   const dirty = () => draft() !== original();
   const locked = () => ctx.readOnly || !!props.value.truncated;

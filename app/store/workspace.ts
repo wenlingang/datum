@@ -6,8 +6,11 @@
 // 这里只存 tab 的身份与标题;`state` 字段留给 tab/ 挂它的模型对象。
 
 import { batch, signal, type Signal } from "nsh";
+import { AlertDialog } from "nsh/base";
+import { t } from "nsh/i18n";
 import type { DbKind } from "../lib/types";
 import { activate, conns } from "./conns";
+import { shortcutLabel } from "./keymap";
 
 export type TabKind =
   /** 表浏览(纯网格,分页);Redis 的 key 也走这里 */
@@ -84,6 +87,8 @@ const updateAvailable = signal(false);
 type ToolsProvider = (tab: WorkTab) => ResultTools | null;
 const resultToolsProvider = signal<{ fn: ToolsProvider } | null>(null);
 let nextTabId = 1;
+/** tab/ 注册:这个 tab 有没有还没提交的暂存编辑(关闭前要确认) */
+let stagedGuard: ((tab: WorkTab) => boolean) | null = null;
 
 export const workspace = {
   tabs: () => tabs(),
@@ -152,8 +157,44 @@ export function findTableTab(connId: string, table: string): WorkTab | undefined
   return tabs().find((t) => t.kind === "table" && t.connId === connId && t.table === table);
 }
 
-/** 关闭 tab;若它是该连接的激活 tab,激活同连接里原位置的邻居(右边优先,其次左边)。 */
+/** tab/ 注册暂存编辑的判断:关 tab 前据此确认。 */
+export function setStagedGuard(fn: ((tab: WorkTab) => boolean) | null) {
+  stagedGuard = fn;
+}
+
+const stagedIn = (list: WorkTab[]) => (stagedGuard ? list.filter((x) => stagedGuard!(x)) : []);
+
+/** 确认丢弃这些 tab 里的暂存编辑(丢弃并关闭 / 取消)。调用方先用 stagedIn 判断有没有,没有就不弹、同步关闭。 */
+async function confirmDropStaged(staged: WorkTab[]): Promise<boolean> {
+  const { action } = await AlertDialog.show({
+    title: t("workspace.close_staged_title"),
+    description: t("workspace.close_staged_desc", {
+      tabs: staged.map((x) => `“${x.title()}”`).join(", "),
+      key: shortcutLabel("tab::Commit"),
+    }),
+    actions: [
+      { id: "cancel", label: t("workspace.close_staged_cancel"), role: "cancel" },
+      { id: "discard", label: t("workspace.close_staged_confirm"), role: "destructive" },
+    ],
+    closeOnEscape: true,
+  });
+  return action === "discard";
+}
+
+/** 关闭 tab;有暂存编辑时先确认。若它是该连接的激活 tab,激活同连接里原位置的邻居(右边优先,其次左边)。 */
 export function closeTab(id: string) {
+  const closing = tabs().find((t) => t.id === id);
+  if (!closing) return;
+  if (stagedIn([closing]).length > 0) {
+    void confirmDropStaged([closing]).then((ok) => {
+      if (ok) dropTab(id);
+    });
+    return;
+  }
+  dropTab(id);
+}
+
+function dropTab(id: string) {
   const all = tabs();
   const closing = all.find((t) => t.id === id);
   if (!closing) return;
@@ -175,10 +216,12 @@ export function closeTab(id: string) {
   });
 }
 
-/** 关闭同连接下的其他 tab。 */
-export function closeOtherTabs(id: string) {
+/** 关闭同连接下的其他 tab(其中有暂存编辑时先确认)。 */
+export async function closeOtherTabs(id: string) {
   const keep = tabs().find((t) => t.id === id);
   if (!keep) return;
+  const staged = stagedIn(tabs().filter((t) => t.id !== id && t.connId === keep.connId));
+  if (staged.length > 0 && !(await confirmDropStaged(staged))) return;
   batch(() => {
     tabs.update((l) => l.filter((t) => t.id === id || t.connId !== keep.connId));
     focusTab(keep);
@@ -195,11 +238,14 @@ export function tabsBeside(id: string, side: "left" | "right"): WorkTab[] {
 }
 
 /** 关闭左侧 / 右侧全部:只关同一连接里那一边的 tab;当前 tab 被关掉时切到 `id`。 */
-export function closeTabsBeside(id: string, side: "left" | "right") {
+export async function closeTabsBeside(id: string, side: "left" | "right") {
   const keep = tabs().find((t) => t.id === id);
   if (!keep) return;
-  const drop = new Set(tabsBeside(id, side).map((t) => t.id));
-  if (!drop.size) return;
+  const beside = tabsBeside(id, side);
+  if (!beside.length) return;
+  const staged = stagedIn(beside);
+  if (staged.length > 0 && !(await confirmDropStaged(staged))) return;
+  const drop = new Set(beside.map((t) => t.id));
   const active = workspace.activeTab();
   batch(() => {
     tabs.update((l) => l.filter((t) => !drop.has(t.id)));

@@ -206,12 +206,12 @@ function TableDetailBody(props: { view: TableDetailView }) {
           height={tableHeight(d().columns.length, 12)}
           columns={[
             // 列宽合计 ≈ 弹窗内宽(760 − 左右内边距 48 − 边框),不出横向滚动
-            ["name", "Name", 160],
-            ["type", "Type", 140],
-            ["default", "Default", 110],
-            ["comment", "Comment", 140],
-            ["notNull", "NotNull", 76],
-            ["pk", "Primary", 76],
+            ["name", t("detail.col_name"), 160],
+            ["type", t("detail.col_type"), 140],
+            ["default", t("detail.col_default"), 110],
+            ["comment", t("detail.col_comment"), 140],
+            ["notNull", t("detail.col_not_null"), 76],
+            ["pk", t("detail.col_primary"), 76],
           ]}
           data={d().columns}
           cell={(c, key) =>
@@ -240,10 +240,10 @@ function TableDetailBody(props: { view: TableDetailView }) {
           label={t("detail.indexes_n", { count: d().indexes.length })}
           height={tableHeight(d().indexes.length, 6)}
           columns={[
-            ["name", "Name", 272],
-            ["columns", "Columns", 272],
-            ["primary", "Primary", 79],
-            ["unique", "Unique", 79],
+            ["name", t("detail.col_name"), 272],
+            ["columns", t("detail.col_columns"), 272],
+            ["primary", t("detail.col_primary"), 79],
+            ["unique", t("detail.col_unique"), 79],
           ]}
           data={d().indexes}
           cell={(i, key) =>

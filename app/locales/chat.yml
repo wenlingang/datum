@@ -126,6 +126,26 @@ chat:
     en: Delete conversation
     zh-CN: 删除对话
     zh-TW: 刪除對話
+  delete_convo_title:
+    en: "Delete conversation “%{title}”?"
+    zh-CN: "删除对话「%{title}」?"
+    zh-TW: "刪除對話「%{title}」?"
+  delete_convo_desc:
+    en: "The conversation and the state of its SQL cards will be removed. This can't be undone."
+    zh-CN: "对话及其中 SQL 卡片的状态都会删除,此操作不可撤销。"
+    zh-TW: "對話及其中 SQL 卡片的狀態都會刪除,此操作無法復原。"
+  busy_generating:
+    en: "A reply is being generated. Wait for it to finish or stop it first"
+    zh-CN: "正在生成回复,请等它完成或先停止"
+    zh-TW: "正在產生回覆,請等它完成或先停止"
+  reading_schema:
+    en: "Reading table structure…"
+    zh-CN: "正在读取表结构…"
+    zh-TW: "正在讀取資料表結構…"
+  prepare_failed:
+    en: "Failed to send: %{error}"
+    zh-CN: "发送失败:%{error}"
+    zh-TW: "傳送失敗:%{error}"
   unavailable:
     en: AI is unavailable
     zh-CN: AI 暂不可用
@@ -378,6 +398,10 @@ sql_card:
     en: Contains destructive statements (DROP / TRUNCATE / DELETE or UPDATE without WHERE). This can't be undone.
     zh-CN: 包含破坏性语句(DROP / TRUNCATE / 无 WHERE 的 DELETE 或 UPDATE),不可撤销。
     zh-TW: 包含破壞性陳述式(DROP / TRUNCATE / 無 WHERE 的 DELETE 或 UPDATE),無法復原。
+  prod_hint:
+    en: "This is a production connection. Check the statements and the affected rows before running."
+    zh-CN: "这是生产(prod)连接,请核对语句和影响范围后再执行。"
+    zh-TW: "這是正式環境(prod)連線,請核對陳述式和影響範圍後再執行。"
   cancel:
     en: Cancel
     zh-CN: 取消

@@ -2,7 +2,7 @@
 // 单击展开完整 SQL,双击再次执行(同连接)或填入编辑器(跨连接)。对应 GPUI 版 tab/history.rs。
 
 import { List, signal, Text, View } from "nsh";
-import { Editor } from "nsh/base";
+import { AlertDialog, Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import type { HistoryEntry } from "../lib/types";
 import { conns } from "../store/conns";
@@ -67,6 +67,20 @@ export function HistoryPanel(props: { m: TabModel }) {
   const expanded = signal<string | null>(null);
   const entries = () => history().filter((e) => e.connId === m.connId);
   const height = () => Math.min(420, entries().length * 50 + (expanded() ? 150 : 0));
+  async function clearAll() {
+    const { action } = await AlertDialog.show({
+      title: t("history.clear_title", { name: conns.get(m.connId)?.name ?? "" }),
+      description: t("history.clear_desc", { count: entries().length }),
+      actions: [
+        { id: "cancel", label: t("history.clear_cancel"), role: "cancel" },
+        { id: "clear", label: t("history.clear"), role: "destructive" },
+      ],
+      closeOnEscape: true,
+    });
+    if (action !== "clear") return;
+    clearHistory(m.connId);
+    toast.success(t("history.cleared"));
+  }
   return (
     <View class="w-[480px]">
       <View class="flex-row items-center justify-between border-b border-border px-3 py-2">
@@ -83,10 +97,7 @@ export function HistoryPanel(props: { m: TabModel }) {
             variant="ghost"
             label={t("history.clear")}
             tooltip={t("history.clear_tooltip")}
-            onPress={() => {
-              clearHistory(m.connId);
-              toast.success(t("history.cleared"));
-            }}
+            onPress={() => void clearAll()}
           />
         </If>
       </View>

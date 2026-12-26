@@ -159,10 +159,10 @@ function GridCell(props: { m: TabModel; row: number; col: number }) {
         "text-center": align() === "center",
         "text-cell-strong": !masked() && style().tier === "strong",
         "text-cell": !masked() && style().tier === "normal",
-        "text-cell-dim": masked() || style().tier === "dim",
+        // 布尔假也是中性灰:红色在这里表示 prod / 错误 / 断开,不拿来表示「假」
+        "text-cell-dim": masked() || style().tier === "dim" || style().tier === "negative",
         "text-cell-hash": style().tier === "hash",
         "text-cell-null": style().tier === "null",
-        "text-negative": style().tier === "negative",
         // JSON 列压成一行的文本用等宽,结构更好认(双击展开成树)
         "font-mono": masked() || style().mono || isJsonType(type()),
         "bg-deleted opacity-55 line-through": deleted(),

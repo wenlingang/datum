@@ -119,12 +119,32 @@ export function SchemaDiff(props: { connId: string }) {
         </View>
       </View>
 
-      <If when={error()}>{(e) => <ErrorText class="px-5 pt-3" text={e()} />}</If>
+      {/* 出错时报告已清空:只显示「对比失败:原因」+ 重试,不再同时显示空态提示 */}
       <If
         when={report()}
         else={
           <View class="flex-1 items-center justify-center p-6">
-            <If when={busy()} else={<Hint>{t("sdiff.empty")}</Hint>}>
+            <If
+              when={busy()}
+              else={
+                <If when={error()} else={<Hint>{t("sdiff.empty")}</Hint>}>
+                  {(e) => (
+                    <View testID="sdiff-error" class="w-full max-w-[560px] items-center gap-2">
+                      <ErrorText class="self-stretch" text={t("sdiff.failed", { error: e() })} />
+                      <Btn
+                        testID="sdiff-retry"
+                        small
+                        variant="outline"
+                        icon="refresh-cw"
+                        label={t("sdiff.retry")}
+                        disabled={!target()}
+                        onPress={() => void compare()}
+                      />
+                    </View>
+                  )}
+                </If>
+              }
+            >
               <Loading label={t("sdiff.running")} />
             </If>
           </View>

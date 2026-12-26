@@ -12,7 +12,8 @@ import { workspace } from "../store/workspace";
 import { openDataDiff, openDiagnostics, openJournal, openRedisInsight, openRedisLive, openRedisLua, openSchemaDiff, openTable, openTransfer } from "../tab";
 import { NewKeyDialog } from "../tab/RedisKeyEditor";
 import { MiddleEllipsis } from "../ui/ellipsis";
-import { color, EnvBadge, envLabel, envToken, Icon, IconButton, type IconName, SearchField, tip } from "../ui/kit";
+import { ErrorText } from "../ui/error";
+import { color, EmptyState, EnvBadge, envLabel, envToken, Icon, IconButton, type IconName, Loading, SearchField, tip } from "../ui/kit";
 import { CtxMenu, DropMenu, MItem, MSep, MSub } from "../ui/menu";
 import { FS, MONO } from "../ui/text";
 import { openErdForActive } from "./commands";
@@ -128,7 +129,7 @@ function DbMenuItems(props: { kind: DbKind; db: string }) {
 }
 
 /** 连接竖轨:每个连接一个中性方块 + 放大的数据库标志(靠标志轮廓认类型,不按库上色),
- *  右下角环境色点;跟在后面的「+」新建连接。
+ *  右下角环境色点(环境色与状态色是两组色相);断开时标志调暗、右上角加 circle-alert 图标;跟在后面的「+」新建连接。
  *  连接多了只滚图标列表,「+」在滚动区外面,不会被滚走。 */
 function Rail() {
   return (
@@ -137,6 +138,7 @@ function Rail() {
         <Each of={conns.list()} key={(c) => c.id}>
           {(c) => {
             const active = () => conns.activeId() === c().id;
+            const lost = () => conns.state(c().id) === "lost";
             return (
               <CtxMenu trigger={
                 // 未选中:中性底 + 前景色标志;当前连接:整块主色、白色标志,左边缘一条品牌渐变竖条。
@@ -150,22 +152,30 @@ function Rail() {
                     selected={active()}
                     testID={`rail-${c().id}`}
                     accessibilityLabel={c().name}
-                    tooltip={tip(() => `${c().name} · ${envLabel(c().env).toLowerCase()}`)}
+                    tooltip={tip(() =>
+                      lost()
+                        ? `${c().name} · ${envLabel(c().env).toLowerCase()} · ${t("workspace.status_lost")}`
+                        : `${c().name} · ${envLabel(c().env).toLowerCase()}`,
+                    )}
                     class="relative size-[34px] items-center justify-center rounded-[9px]"
                     classList={{ "bg-primary": active(), "bg-raised hover:bg-list-hover": !active() }}
                   >
-                    <Icon name={DB_ICON[c().kind]} size={18} color={active() ? "primary-foreground" : "foreground"} />
+                    {/* 用户会话断了:标志整体调暗 */}
+                    <View style={{ opacity: lost() ? 0.4 : 1 }}>
+                      <Icon name={DB_ICON[c().kind]} size={18} color={active() ? "primary-foreground" : "foreground"} />
+                    </View>
                     <View
                       class="pointer-events-none absolute -bottom-[3px] -right-[3px] size-[10px] rounded-full border-2 border-rail"
                       style={{ backgroundColor: color(envToken(c().env)) }}
                     />
-                    {/* 用户会话断了:右上角红点(右下角的环境色不变) */}
-                    <If when={conns.state(c().id) === "lost"}>
+                    {/* 断开:右上角 circle-alert 图标(靠形状区分,不是第二个色点;右下角的环境色不变) */}
+                    <If when={lost()}>
                       <View
                         testID={`rail-lost:${c().id}`}
-                        class="pointer-events-none absolute -top-[3px] -right-[3px] size-[10px] rounded-full border-2 border-rail"
-                        style={{ backgroundColor: color("negative") }}
-                      />
+                        class="pointer-events-none absolute -top-[4px] -right-[4px] rounded-full bg-rail p-px"
+                      >
+                        <Icon name="circle-alert" size={11} color="negative" />
+                      </View>
                     </If>
                   </Button>
                 </View>
@@ -190,6 +200,19 @@ function Rail() {
         />
       </View>
     </View>
+  );
+}
+
+/** 表列表里的「重试」小按钮。 */
+function RetryButton(props: { onPress: () => void }) {
+  return (
+    <Button
+      onPress={props.onPress}
+      testID="table-list-retry"
+      class="h-6 rounded-(--radius) px-2 hover:bg-list-hover active:bg-secondary-active"
+    >
+      <Text class={`${FS.xs} text-foreground`}>{t("sidebar.retry")}</Text>
+    </Button>
   );
 }
 
@@ -326,23 +349,52 @@ function TablesPane(props: { conn: Connection; search: string; onSearch: (v: str
 
       {/* 表列表 */}
       <View class="min-h-0 flex-1" classList={{ "opacity-40": props.dbOpen }}>
+        {/* 四种状态分开:加载中 / 出错(原因 + 重试)/ 空 / 搜索无匹配(+ 清除) */}
         <If when={tables() === undefined}>
-          <If
-            when={conns.isLoading(conn().id)}
-            else={
-              <View class="flex-row items-center gap-2 px-5 py-2">
-                <Text class={`${FS.xs} text-fg-faint`}>{t("sidebar.not_loaded")}</Text>
-                <Button
-                  onPress={() => void loadTables(conn().id)}
-                  class="h-6 rounded-(--radius) px-2 hover:bg-list-hover active:bg-secondary-active"
-                >
-                  <Text class={`${FS.xs} text-foreground`}>{t("sidebar.retry")}</Text>
-                </Button>
-              </View>
-            }
-          >
-            <Text class={`${FS.xs} px-5 py-2 text-fg-faint`}>{t("sidebar.loading")}</Text>
+          <If when={conns.isLoading(conn().id)}>
+            <Loading testID="table-list-loading" label={t("sidebar.loading")} class="px-5 py-2" />
           </If>
+          <If when={!conns.isLoading(conn().id)}>
+            <If
+              when={conns.loadError(conn().id)}
+              else={
+                <View class="flex-row items-center gap-2 px-5 py-2">
+                  <Text class={`${FS.xs} text-fg-faint`}>{t("sidebar.not_loaded")}</Text>
+                  <RetryButton onPress={() => void loadTables(conn().id)} />
+                </View>
+              }
+            >
+              {(err) => (
+                <View testID="table-list-error" class="items-start gap-1 px-3 py-2">
+                  <ErrorText
+                    size="xs"
+                    class="self-stretch"
+                    text={t(conn().kind === "redis" ? "sidebar.load_keys_failed" : "sidebar.load_tables_failed", { error: err() })}
+                  />
+                  <RetryButton onPress={() => void loadTables(conn().id)} />
+                </View>
+              )}
+            </If>
+          </If>
+        </If>
+        <If when={tables()?.length === 0}>
+          <EmptyState
+            compact
+            testID="table-list-empty"
+            title={t(conn().kind === "redis" ? "sidebar.empty_keys" : "sidebar.empty_tables")}
+          />
+        </If>
+        <If when={(tables()?.length ?? 0) > 0 && filtered().length === 0}>
+          <View testID="table-list-no-match" class="items-center gap-1.5 px-4 py-6">
+            <Text class={`${FS.xs} text-center text-fg-faint`}>{t("sidebar.no_match", { q: props.search.trim() })}</Text>
+            <Button
+              onPress={() => props.onSearch("")}
+              testID="table-list-clear-search"
+              class="h-6 rounded-(--radius) px-2 hover:bg-list-hover active:bg-secondary-active"
+            >
+              <Text class={`${FS.xs} text-foreground`}>{t("search_field.clear")}</Text>
+            </Button>
+          </View>
         </If>
         <List
           each={filtered()}

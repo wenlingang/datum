@@ -2,7 +2,7 @@
 // 都套在 nsh/base 的行为组件上,颜色只用主题 token。
 
 import { batch, Overlay, Scroll, signal, Text, View, type JSX, type ViewRef } from "nsh";
-import { Button, Checkbox, Dialog, Input, Select, Switch, Toggle, ToggleGroup, type InputProps } from "nsh/base";
+import { AlertDialog, Button, Checkbox, Dialog, Input, Select, Switch, Toggle, ToggleGroup, type InputProps } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bindWhileFocused } from "../lib/keys";
 import { color as tokenColor, Icon, IconButton, SectionLabel, TextField, tip, Btn, type IconName, type ButtonVariant } from "../ui/kit";
@@ -25,9 +25,18 @@ export function DialogFrame(props: {
   closeOnBackdrop?: boolean;
   /** 读屏角色:确认类用 alertdialog */
   role?: "dialog" | "alertdialog";
+  /** 有未保存的修改:为真时 Esc / 点遮罩 / × 不直接关,交给 `onRequestClose`
+   *  (不给则先问「放弃修改?」,选放弃才 `onClose`)。为假时照常关。 */
+  dirty?: boolean;
+  /** dirty 时用户想关:`"cancel"` 是 Esc 或点遮罩(原生不区分),`"dismiss"` 是右上角 × */
+  onRequestClose?: (via: "cancel" | "dismiss") => void;
   testID?: string;
   children: JSX.Element;
 }) {
+  const requestClose = (via: "cancel" | "dismiss") => {
+    if (props.onRequestClose) props.onRequestClose(via);
+    else void confirmDiscard().then((ok) => ok && props.onClose());
+  };
   return (
     <Dialog
       open={props.open}
@@ -35,7 +44,12 @@ export function DialogFrame(props: {
       role={props.role}
       accessibilityLabel={props.title}
       animation="fade"
-      closeOnBackdropPress={props.closeOnBackdrop ?? true}
+      closeOnEscape={!props.dirty}
+      closeOnBackdropPress={!props.dirty && (props.closeOnBackdrop ?? true)}
+      onCancel={() => {
+        // 不 dirty 时原生已按 closeOn* 自己关(或不关),这里不插手
+        if (props.dirty) requestClose("cancel");
+      }}
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
@@ -50,13 +64,27 @@ export function DialogFrame(props: {
           icon="x"
           label={t("import.close")}
           testID={props.testID ? `${props.testID}-dismiss` : undefined}
-          onPress={props.onClose}
+          onPress={() => (props.dirty ? requestClose("dismiss") : props.onClose())}
           class="-mr-2"
         />
       </View>
       {props.children}
     </Dialog>
   );
+}
+
+/** 「放弃修改?」确认:选「放弃修改」返回 true,「继续编辑」/ Esc 返回 false。 */
+export async function confirmDiscard(): Promise<boolean> {
+  const { action } = await AlertDialog.show({
+    title: t("discard.title"),
+    description: t("discard.desc"),
+    actions: [
+      { id: "keep", label: t("discard.keep"), role: "cancel" },
+      { id: "discard", label: t("discard.confirm"), role: "destructive" },
+    ],
+    closeOnEscape: true,
+  });
+  return action === "discard";
 }
 
 /** 确认框:DialogFrame 的外观 + 底部「取消 / 确认」。内容放说明、只读预览、勾选确认等。

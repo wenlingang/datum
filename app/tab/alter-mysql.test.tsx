@@ -44,7 +44,8 @@ test("非 prod:改列类型只能 COPY,先弹确认框并给出保护写法;取�
 
 test("ALTER … DROP 照常确认,附上评估(删未建索引的列在 8.0.29+ 是 INSTANT)", async () => {
   const app = await start("ALTER TABLE alter_demo DROP COLUMN note");
-  await app.waitFor("text:Review Destructive Statements", { timeout: 15000 });
+  // ALTER … DROP 是 warning 级:标题是「执行前核对」
+  await app.waitFor("text:Review Before Running", { timeout: 15000 });
   await app.waitFor("id:risk-alter-risk", { timeout: 15000 });
   expect(app.texts()).toContain("Low risk");
   expect(app.texts()).toContain("INSTANT · no table rebuild · reads and writes keep working");

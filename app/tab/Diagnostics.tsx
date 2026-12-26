@@ -10,7 +10,7 @@ import { tDyn } from "../lib/i18n";
 import type { DbKind, DiagAction, DiagResult, DiagSection } from "../lib/types";
 import { conns, loadTables, reportError } from "../store/conns";
 import { toast } from "../store/toast";
-import { Btn, EnvBadge, Hint, Icon, EmptyState, ToggleBtn } from "../ui/kit";
+import { Btn, EnvBadge, Hint, Icon, EmptyState, Loading, ToggleBtn } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import { formatBytes } from "./RedisInsight";
 import { ErrorText } from "../ui/error";
@@ -487,13 +487,35 @@ export function Diagnostics(props: { connId: string }) {
                   <If
                     when={errors()[s().key]}
                     else={
-                      <Hint>
-                        {!conns.isConnected(id)
-                          ? t("diag.connecting")
-                          : s().manual && loading() !== s().key
-                            ? t("diag.manual_hint")
-                            : t("diag.loading")}
-                      </Hint>
+                      // 没连上:连接中转圈;连接失败写明原因 + 重试(不再一直显示「正在连接…」)
+                      <If
+                        when={!conns.isConnected(id) && !conns.isLoading(id) ? conns.loadError(id) : undefined}
+                        else={
+                          <If
+                            when={!conns.isConnected(id) || !s().manual || loading() === s().key}
+                            else={<Hint>{t("diag.manual_hint")}</Hint>}
+                          >
+                            <Loading
+                              testID="diag-loading"
+                              label={!conns.isConnected(id) ? t("diag.connecting") : t("diag.loading")}
+                            />
+                          </If>
+                        }
+                      >
+                        {(err) => (
+                          <View testID="diag-connect-error" class="items-start gap-2">
+                            <ErrorText class="self-stretch" text={t("diag.connect_failed", { error: err() })} />
+                            <Btn
+                              testID="diag-retry"
+                              small
+                              variant="outline"
+                              icon="refresh-cw"
+                              label={t("diag.retry")}
+                              onPress={() => void load(s().key)}
+                            />
+                          </View>
+                        )}
+                      </If>
                     }
                   >
                     {(e) => <ErrorText text={e()} />}

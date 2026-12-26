@@ -39,6 +39,26 @@ describe("connection form", () => {
     app.dispose();
   });
 
+  test("closing with unsaved edits asks before discarding; untouched form closes directly", async () => {
+    const app = await start();
+    await app.press("id:dev-new-conn");
+    await app.waitFor("id:conn-form");
+    await app.press("id:conn-form-dismiss");
+    await app.waitFor("id:conn-form", { state: "gone" });
+    expect(app.dialogs().length).toBe(0);
+    await app.press("id:dev-new-conn");
+    await app.type("id:conn-name", "draft");
+    // 没设 handler:按「继续编辑」(cancel),表单还在
+    await app.press("id:conn-form-dismiss");
+    await app.waitUntil(() => app.dialogs().length === 1, { timeout: 5000 });
+    expect(app.dialogs()[0]?.title).toBe("Discard changes?");
+    expect(app.shows("id:conn-form")).toBe(true);
+    app.onDialog(() => "Discard");
+    await app.press("id:conn-form-dismiss");
+    await app.waitFor("id:conn-form", { state: "gone" });
+    app.dispose();
+  });
+
   test("staging / prod PG and MySQL default to verifying the certificate unless SSL was picked", async () => {
     const app = await start();
     await app.press("id:dev-new-conn");

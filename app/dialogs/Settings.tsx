@@ -15,7 +15,7 @@ import {
   normalizeMaxRows,
   updatePrefs,
 } from "../store/prefs";
-import { checkUpdatesAndReport, requestInstall, skippedVersion, unskipVersion, updates } from "../store/update";
+import { checkUpdatesInline, requestInstall, skippedVersion, unskipVersion, updates } from "../store/update";
 import { journalSettings, saveJournalSettings } from "../store/journal";
 import { toast } from "../store/toast";
 import { Btn, color, Hint, Icon, IconButton, NavRow, SectionLabel, TextField, SearchField, type IconName } from "../ui/kit";
@@ -370,7 +370,17 @@ function ProviderDetail(props: { id: string; ctx: Ctx; onDeleted: (next: string 
     if (err) notice.set({ ok: false, text: err });
   };
 
-  function deleteProvider() {
+  async function deleteProvider() {
+    const { action } = await AlertDialog.show({
+      title: t("settings.delete_provider_title", { name: p().name }),
+      description: t("settings.delete_provider_desc", { count: p().models.filter((m) => m.enabled).length }),
+      actions: [
+        { id: "cancel", label: t("settings.delete_provider_cancel"), role: "cancel" },
+        { id: "delete", label: t("settings.delete_provider"), role: "destructive" },
+      ],
+      closeOnEscape: true,
+    });
+    if (action !== "delete") return;
     const id = p().id;
     const err = mutateAi((s) => ({ ...s, providers: s.providers.filter((x) => x.id !== id) }));
     props.onDeleted(aiSettings().providers[0]?.id ?? null);
@@ -443,7 +453,7 @@ function ProviderDetail(props: { id: string; ctx: Ctx; onDeleted: (next: string 
           label={t("settings.provider_enabled")}
           onChange={(v) => change((x) => ({ ...x, enabled: v }))}
         />
-        <IconButton icon="trash" tooltip={t("settings.delete_provider")} onPress={deleteProvider} />
+        <IconButton icon="trash" tooltip={t("settings.delete_provider")} onPress={() => void deleteProvider()} />
       </View>
 
       <NoticeLine ctx={props.ctx} />
@@ -835,6 +845,16 @@ function McpSection() {
   }
 
   async function resetToken() {
+    const { action } = await AlertDialog.show({
+      title: t("mcp.token_reset_title"),
+      description: t("mcp.token_reset_desc"),
+      actions: [
+        { id: "cancel", label: t("mcp.token_reset_cancel"), role: "cancel" },
+        { id: "reset", label: t("mcp.token_reset_confirm"), role: "destructive" },
+      ],
+      closeOnEscape: true,
+    });
+    if (action !== "reset") return;
     error.set(null);
     try {
       status.set(await mcp.resetToken());
@@ -1242,7 +1262,7 @@ function KeyRecorder(props: { onKey: (e: KeyEvent) => void; onCancel: () => void
 function AboutSection() {
   const s = () => updates.status();
   const check = (label: string) => (
-    <Btn testID="check-update" variant="outline" small label={label} onPress={() => void checkUpdatesAndReport()} />
+    <Btn testID="check-update" variant="outline" small label={label} onPress={() => void checkUpdatesInline()} />
   );
   return (
     <View class="gap-3">
@@ -1273,7 +1293,12 @@ function AboutSection() {
                   </Text>
                   <Btn testID="update-unskip" variant="outline" small label={t("settings.unskip")} onPress={() => unskipVersion()} />
                 </If>
-                <Btn variant="primary" small label={t("settings.update_now")} onPress={() => requestInstall()} />
+                <Btn
+                  variant="primary"
+                  small
+                  label={u().canInstall ? t("settings.update_now") : t("workspace.update_download_page")}
+                  onPress={() => requestInstall()}
+                />
                 <If when={u().version === skippedVersion()}>{check(t("settings.check_updates"))}</If>
               </>
             )}

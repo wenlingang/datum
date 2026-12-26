@@ -84,6 +84,22 @@ workspace:
     en: Close Tabs to the Right
     zh-CN: 关闭右侧全部
     zh-TW: 關閉右側全部
+  close_staged_title:
+    en: "Discard uncommitted changes?"
+    zh-CN: "丢弃未提交的修改?"
+    zh-TW: "捨棄未提交的修改?"
+  close_staged_desc:
+    en: "Staged edits in %{tabs} haven't been committed (%{key}). Closing discards them."
+    zh-CN: "%{tabs} 里暂存的修改还没提交(%{key}),关闭后会丢失"
+    zh-TW: "%{tabs} 裡暫存的修改還沒提交(%{key}),關閉後會遺失"
+  close_staged_confirm:
+    en: "Discard and Close"
+    zh-CN: "丢弃并关闭"
+    zh-TW: "捨棄並關閉"
+  close_staged_cancel:
+    en: "Cancel"
+    zh-CN: "取消"
+    zh-TW: "取消"
   rename:
     en: Rename
     zh-CN: 重命名
@@ -192,6 +208,22 @@ workspace:
     en: "Select a connection on the left first"
     zh-CN: "先在左侧选择一个连接"
     zh-TW: "請先在左側選擇一個連線"
+  create_conn_first:
+    en: "Create a connection first"
+    zh-CN: "先新建一个连接"
+    zh-TW: "請先新增一個連線"
+  empty_hint_no_conn:
+    en: "No connections yet. Create one to browse tables and write SQL"
+    zh-CN: "还没有连接。新建一个连接后就能浏览表、写 SQL"
+    zh-TW: "還沒有連線。新增一個連線後就能瀏覽資料表、寫 SQL"
+  empty_hint_pick_conn:
+    en: "Pick a connection on the left to browse its tables or write SQL"
+    zh-CN: "从左侧选择一个连接,浏览表或写 SQL"
+    zh-TW: "從左側選擇一個連線,瀏覽資料表或寫 SQL"
+  new_connection_ellipsis:
+    en: "New Connection…"
+    zh-CN: "新建连接…"
+    zh-TW: "新增連線…"
   chat_conn_gone:
     en: "The connection bound to this conversation no longer exists"
     zh-CN: "对话绑定的连接已不存在"
@@ -220,6 +252,14 @@ workspace:
     en: "Update failed · Retry"
     zh-CN: "更新失败 · 重试"
     zh-TW: "更新失敗 · 重試"
+  update_failed_pill_reason:
+    en: "Update failed: %{error} · Retry"
+    zh-CN: "更新失败:%{error} · 重试"
+    zh-TW: "更新失敗:%{error} · 重試"
+  update_failed_tip:
+    en: "Update failed: %{error}. Click to retry"
+    zh-CN: "更新失败:%{error}。点击重试"
+    zh-TW: "更新失敗:%{error}。點擊重試"
   update_title:
     en: "Datum %{version} is available"
     zh-CN: "Datum %{version} 可用"
@@ -289,6 +329,26 @@ sidebar:
     en: Retry
     zh-CN: 重试
     zh-TW: 重試
+  load_tables_failed:
+    en: "Loading tables failed: %{error}"
+    zh-CN: "加载表列表失败:%{error}"
+    zh-TW: "載入資料表清單失敗:%{error}"
+  load_keys_failed:
+    en: "Loading keys failed: %{error}"
+    zh-CN: "加载 key 列表失败:%{error}"
+    zh-TW: "載入 key 清單失敗:%{error}"
+  empty_tables:
+    en: No tables in this database
+    zh-CN: 这个库里没有表
+    zh-TW: 這個資料庫裡沒有資料表
+  empty_keys:
+    en: No keys in this database
+    zh-CN: 这个库里没有 key
+    zh-TW: 這個資料庫裡沒有 key
+  no_match:
+    en: "Nothing matches “%{q}”"
+    zh-CN: "没有匹配「%{q}」的结果"
+    zh-TW: "沒有符合「%{q}」的結果"
   db_switch_hint:
     en: "Switches to a connection for this database, creating one if needed"
     zh-CN: "切换到该库的连接,没有则自动新建"
@@ -339,8 +399,8 @@ sidebar:
     zh-TW: 刪除
   copy_key_name:
     en: Copy Key Name
-    zh-CN: 复制 key 名
-    zh-TW: 複製 key 名稱
+    zh-CN: 复制键名
+    zh-TW: 複製鍵名
   view_table_detail:
     en: View Table Details
     zh-CN: 查看表详情
@@ -398,6 +458,38 @@ detail:
     en: No indexes
     zh-CN: 无索引
     zh-TW: 無索引
+  col_name:
+    en: Name
+    zh-CN: 名称
+    zh-TW: 名稱
+  col_type:
+    en: Type
+    zh-CN: 类型
+    zh-TW: 類型
+  col_default:
+    en: Default
+    zh-CN: 默认值
+    zh-TW: 預設值
+  col_comment:
+    en: Comment
+    zh-CN: 注释
+    zh-TW: 註解
+  col_not_null:
+    en: Not Null
+    zh-CN: 非空
+    zh-TW: 非空
+  col_primary:
+    en: Primary
+    zh-CN: 主键
+    zh-TW: 主鍵
+  col_unique:
+    en: Unique
+    zh-CN: 唯一
+    zh-TW: 唯一
+  col_columns:
+    en: Columns
+    zh-CN: 字段
+    zh-TW: 欄位
   table_title:
     en: "Table · %{name}"
     zh-CN: "表 · %{name}"
@@ -411,6 +503,30 @@ ops:
     en: "Failed to write file: %{error}"
     zh-CN: "写入文件失败:%{error}"
     zh-TW: "寫入檔案失敗:%{error}"
+  copy_failed:
+    en: "Failed to copy: %{error}"
+    zh-CN: "复制失败:%{error}"
+    zh-TW: "複製失敗:%{error}"
+  export_failed:
+    en: "Export failed: %{error}"
+    zh-CN: "导出失败:%{error}"
+    zh-TW: "匯出失敗:%{error}"
+  drop_db_failed:
+    en: "Failed to drop database: %{error}"
+    zh-CN: "删除数据库失败:%{error}"
+    zh-TW: "刪除資料庫失敗:%{error}"
+  table_detail_failed:
+    en: "Failed to load table details: %{error}"
+    zh-CN: "加载表详情失败:%{error}"
+    zh-TW: "載入資料表詳情失敗:%{error}"
+  ddl_failed:
+    en: "Failed to load the CREATE statement: %{error}"
+    zh-CN: "获取建表语句失败:%{error}"
+    zh-TW: "取得建表語法失敗:%{error}"
+  delete_conn_failed:
+    en: "Failed to delete connection: %{error}"
+    zh-CN: "删除连接失败:%{error}"
+    zh-TW: "刪除連線失敗:%{error}"
   exported:
     en: "Exported %{format}"
     zh-CN: "已导出 %{format}"

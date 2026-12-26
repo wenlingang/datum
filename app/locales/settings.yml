@@ -277,6 +277,18 @@ settings:
     en: Delete Provider
     zh-CN: 删除服务商
     zh-TW: 刪除服務商
+  delete_provider_title:
+    en: Delete provider "%{name}"?
+    zh-CN: 删除服务商「%{name}」?
+    zh-TW: 刪除服務商「%{name}」?
+  delete_provider_desc:
+    en: "Its API key and %{count} selected model(s) will be removed. This can't be undone."
+    zh-CN: "它的 API Key 和已勾选的 %{count} 个模型会一起删除,无法撤销。"
+    zh-TW: "它的 API Key 和已勾選的 %{count} 個模型會一起刪除,無法復原。"
+  delete_provider_cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-TW: 取消
   connection_card:
     en: Connection
     zh-CN: 连接配置
@@ -746,6 +758,14 @@ conn_form:
 
 # 导入数据库(dialogs/import.rs)
 import:
+  prod_note:
+    en: "The target is a production connection. Confirming runs all %{count} statements in the script."
+    zh-CN: "目标是生产(prod)连接,确认后将执行脚本里全部 %{count} 条语句。"
+    zh-TW: "目標是正式環境(prod)連線,確認後將執行腳本裡全部 %{count} 條陳述式。"
+  prod_note_more:
+    en: "The target is a production connection. Confirming runs all %{count} statements in the script; %{hidden} more flagged statements aren't listed below."
+    zh-CN: "目标是生产(prod)连接,确认后将执行脚本里全部 %{count} 条语句;另有 %{hidden} 条命中的语句未在下面列出。"
+    zh-TW: "目標是正式環境(prod)連線,確認後將執行腳本裡全部 %{count} 條陳述式;另有 %{hidden} 條命中的陳述式未在下方列出。"
   notify_done:
     en: Import finished
     zh-CN: 导入完成
@@ -1008,6 +1028,34 @@ risk:
     en: Review Destructive Statements
     zh-CN: 破坏性语句审查
     zh-TW: 破壞性陳述式審查
+  title_review:
+    en: Review Before Running
+    zh-CN: 执行前核对
+    zh-TW: 執行前核對
+  list_danger:
+    en: "The following %{count} statements are destructive:"
+    zh-CN: "以下 %{count} 条语句具有破坏性:"
+    zh-TW: "以下 %{count} 條陳述式具有破壞性:"
+  list_review:
+    en: "Review the following %{count} statements before running:"
+    zh-CN: "请先核对以下 %{count} 条语句:"
+    zh-TW: "請先核對以下 %{count} 條陳述式:"
+  check_target:
+    en: Double-check the target connection and database before running.
+    zh-CN: 请核对目标连接与数据库后再执行。
+    zh-TW: 請確認目標連線與資料庫後再執行。
+  drop_db_title:
+    en: "Drop database “%{name}”?"
+    zh-CN: "删除数据库「%{name}」?"
+    zh-TW: "刪除資料庫「%{name}」?"
+  drop_db_desc:
+    en: "Runs on %{conn} (%{env}). Every table and all data in this database will be deleted."
+    zh-CN: "在 %{conn}(%{env})上执行,库里的所有表和数据都会被删除。"
+    zh-TW: "在 %{conn}(%{env})上執行,資料庫裡的所有資料表和資料都會被刪除。"
+  drop_db_confirm:
+    en: Drop Database
+    zh-CN: 删除数据库
+    zh-TW: 刪除資料庫
   target_db:
     en: "Running on database %{db}. The following %{count} statements are destructive:"
     zh-CN: "在数据库 %{db} 上执行,以下 %{count} 条语句具有破坏性:"

@@ -17,7 +17,7 @@ import { canFilterJson, filterByJson, isJsonDoc, stageEdit, type CellDialogState
 import { revealOpenCell } from "./mask";
 import { privacy } from "../store/privacy";
 import { isJsonType } from "./values";
-import { DialogFrame } from "../dialogs/controls";
+import { confirmDiscard, DialogFrame } from "../dialogs/controls";
 import { Btn, Icon } from "../ui/kit";
 
 /** 值能解析为 JSON 对象 / 数组时返回 2 空格缩进的格式化文本(键顺序、数字写法不变)。 */
@@ -31,7 +31,13 @@ export function jsonErrorText(e: JsonError): string {
   return t("json.error_at", { line: e.line, column: e.column, reason });
 }
 
-function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
+/** 编辑器交给外框的口子:有没有没暂存的修改、暂存一下(暂存不了返回 false) */
+interface CellEditorApi {
+  unsaved: () => boolean;
+  stage: () => boolean;
+}
+
+function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api: CellEditorApi) => () => void }) {
   const c = props.cell;
   /** 遮罩中的格子:只读显示遮罩值,点「显示原值」后重开成原值才能修改 */
   const masked = !!c.masked;
@@ -65,11 +71,14 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
   const blocked = () => jsonCol && jsonError() !== null;
 
   const stage = () => {
-    if (!editable || !dirty() || blocked()) return;
+    if (!editable || !dirty() || blocked()) return false;
     stageEdit(props.m, c.viewIx, c.colIx, draft());
     base.set(draft());
     staged.set(true);
+    return true;
   };
+  // 只读格子里格式化 JSON 也会改 draft,那不算修改
+  cleanup(props.register({ unsaved: () => editable && dirty(), stage }));
   const copy = async () => {
     await Clipboard.writeText(draft());
     copied.set(true);
@@ -92,8 +101,9 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
     : undefined;
 
   return (
-    <View class="h-[560px] w-full">
-      <View class="flex-row items-center gap-2 pb-2">
+    // 优先 560 高;窗口矮时(外框最高 94%)整体收缩,只压编辑区,标题行和底部按钮不动
+    <View class="h-[560px] min-h-0 w-full shrink">
+      <View class="shrink-0 flex-row items-center gap-2 pb-2">
         <Text class={`${FS.sm} font-mono font-semibold text-foreground`}>{c.column}</Text>
         <If when={c.dataType}>
           {(ty) => (
@@ -118,7 +128,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
         </If>
       </View>
       <If when={masked}>
-        <View testID="cell-masked" class="mb-2 flex-row items-center gap-2 rounded-(--radius) border border-border bg-panel px-3 py-2">
+        <View testID="cell-masked" class="mb-2 shrink-0 flex-row items-center gap-2 rounded-(--radius) border border-border bg-panel px-3 py-2">
           <Icon name="eye-off" size={14} color="muted-foreground" />
           <Text class={`${FS.sm} min-w-0 flex-1 text-muted-foreground`}>
             {privacy.demo() ? t("mask.cell_masked_demo") : c.editable ? t("mask.cell_masked_edit") : t("mask.cell_masked")}
@@ -171,7 +181,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
           />
         </View>
       </View>
-      <View class="flex-row items-center justify-between gap-3 pt-3">
+      <View class="shrink-0 flex-row items-center justify-between gap-3 pt-3">
         <View class="min-w-0 flex-1 flex-row items-center gap-3">
           <Text class={`${FS.xs} shrink-0 font-mono text-fg-faint`}>{t("cell.chars", { n: [...draft()].length })}</Text>
           <If when={json}>
@@ -233,7 +243,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
               disabled={blocked()}
               label={staged() && !dirty() ? t("cell.staged") : t("cell.stage")}
               tooltip={blocked() ? t("json.invalid_cannot_stage") : t("cell.stage_tooltip")}
-              onPress={stage}
+              onPress={() => void stage()}
             />
           </If>
         </View>
@@ -246,17 +256,35 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
 export function CellDialog(props: { m: TabModel }) {
   const m = props.m;
   const close = () => m.cell.set(null);
+  const editor = signal<CellEditorApi | null>(null);
+  const register = (api: CellEditorApi) => {
+    editor.set(api);
+    // 换格子时新编辑器先挂上,旧的后卸:只清自己
+    return () => {
+      if (editor() === api) editor.set(null);
+    };
+  };
+  // 有没暂存的修改时:Esc(或点遮罩)直接暂存再关;暂存不了(JSON 不合法)或点 × 先问是否放弃
+  const requestClose = (via: "cancel" | "dismiss") => {
+    if (via === "cancel" && editor()?.stage()) {
+      close();
+      return;
+    }
+    void confirmDiscard().then((ok) => ok && close());
+  };
   return (
     <DialogFrame
       open={m.cell() !== null}
       onClose={close}
+      dirty={editor()?.unsaved() ?? false}
+      onRequestClose={requestClose}
       testID="cell-dialog"
       title={m.cell()?.editable && !m.cell()?.masked ? t("cell.edit_title") : t("cell.view_title")}
       width={880}
     >
       {/* 按格子与遮罩状态重建:「显示原值」后编辑器(不受控)要换成原值 */}
       <Each of={m.cell() ? [m.cell()!] : []} key={(c) => `${c.viewIx}:${c.colIx}:${c.masked ? "m" : "v"}`}>
-        {(c) => <CellEditor m={m} cell={c()} />}
+        {(c) => <CellEditor m={m} cell={c()} register={register} />}
       </Each>
     </DialogFrame>
   );

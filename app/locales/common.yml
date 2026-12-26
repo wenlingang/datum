@@ -43,3 +43,20 @@ search_field:
     en: Clear
     zh-CN: 清除
     zh-TW: 清除
+discard:
+  title:
+    en: Discard changes?
+    zh-CN: 放弃修改?
+    zh-TW: 放棄修改?
+  desc:
+    en: Your unsaved changes will be lost.
+    zh-CN: 未保存的修改会丢失。
+    zh-TW: 未儲存的修改會遺失。
+  keep:
+    en: Keep Editing
+    zh-CN: 继续编辑
+    zh-TW: 繼續編輯
+  confirm:
+    en: Discard
+    zh-CN: 放弃修改
+    zh-TW: 放棄修改

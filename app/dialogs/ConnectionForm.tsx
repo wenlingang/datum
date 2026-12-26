@@ -48,21 +48,39 @@ export function ConnectionFormDialog(props: {
   // 打开时的快照:每次打开都会重建这个组件
   const editing = !!props.conn;
   const id = props.conn?.id ?? crypto.randomUUID();
+  // 表单改过:Esc / × / 点遮罩先问「放弃修改?」
+  const dirty = signal(false);
   return (
     <DialogFrame
       open={props.open}
       onClose={props.onClose}
+      dirty={dirty()}
       title={editing ? t("conn_form.edit_title") : t("conn_form.new_title")}
       width={600}
       testID="conn-form"
     >
-      <ConnectionForm conn={props.conn} database={props.database} id={id} editing={editing} onDone={props.onClose} />
+      <ConnectionForm
+        conn={props.conn}
+        database={props.database}
+        id={id}
+        editing={editing}
+        onDone={props.onClose}
+        onDirty={(v) => dirty.set(v)}
+      />
     </DialogFrame>
   );
 }
 
-function ConnectionForm(props: { conn?: Connection; database?: string; id: string; editing: boolean; onDone: () => void }) {
-  const draft = signal<ConnDraft>(draftFrom(props.conn, props.database));
+function ConnectionForm(props: {
+  conn?: Connection;
+  database?: string;
+  id: string;
+  editing: boolean;
+  onDone: () => void;
+  onDirty: (dirty: boolean) => void;
+}) {
+  const initial = draftFrom(props.conn, props.database);
+  const draft = signal<ConnDraft>(initial);
   const test = signal<TestStatus>({ kind: "idle" });
   const error = signal<string | null>(null);
   let attempt = 0;
@@ -73,7 +91,12 @@ function ConnectionForm(props: { conn?: Connection; database?: string; id: strin
   });
 
   const d = () => draft();
-  const set = (patch: Partial<ConnDraft>) => draft.update((v) => ({ ...v, ...patch }));
+  /** 改草稿都走这里:顺带告诉外框是否与打开时不同 */
+  const replace = (next: ConnDraft) => {
+    draft.set(next);
+    props.onDirty((Object.keys(initial) as (keyof ConnDraft)[]).some((k) => next[k] !== initial[k]));
+  };
+  const set = (patch: Partial<ConnDraft>) => replace({ ...d(), ...patch });
   // 编辑已有连接时不自动改 SSL;新建时用户手动选过也不再跟着环境 / 类型变
   let sslTouched = props.editing;
   const sqlite = () => d().kind === "sqlite";
@@ -262,7 +285,7 @@ function ConnectionForm(props: { conn?: Connection; database?: string; id: strin
               label={KIND_LABEL[d().kind]}
               accessibilityLabel={t("conn_form.type")}
               leading={<Icon name={`db-${d().kind}`} size={16} color="primary" />}
-              onChange={(k) => draft.set(withSslDefault(withKind(d(), k as ConnDraft["kind"]), sslTouched))}
+              onChange={(k) => replace(withSslDefault(withKind(d(), k as ConnDraft["kind"]), sslTouched))}
             />
           </Field>
           <Field label={t("conn_form.name")}>
@@ -303,7 +326,7 @@ function ConnectionForm(props: { conn?: Connection; database?: string; id: strin
               testID="conn-env"
               options={ENVS.map((e) => ({ value: e, label: envLabel(e), color: envToken(e) }))}
               value={d().env}
-              onChange={(env) => draft.set(withSslDefault({ ...d(), env, mcpAccess: mcpAccessFor(d().mcpAccess, env) }, sslTouched))}
+              onChange={(env) => replace(withSslDefault({ ...d(), env, mcpAccess: mcpAccessFor(d().mcpAccess, env) }, sslTouched))}
             />
           </Field>
         </If>

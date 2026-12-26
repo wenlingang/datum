@@ -147,9 +147,9 @@ toolbar:
     zh-CN: "运行"
     zh-TW: "執行"
   run_with_limit:
-    en: "Run (limit %{n})"
-    zh-CN: "运行 (limit %{n})"
-    zh-TW: "執行 (limit %{n})"
+    en: "Run · %{n} rows"
+    zh-CN: "运行 · %{n} 行"
+    zh-TW: "執行 · %{n} 列"
   stop:
     en: "Stop"
     zh-CN: "停止"
@@ -296,6 +296,18 @@ history:
     en: "History for the current database cleared"
     zh-CN: "当前数据库的历史已清空"
     zh-TW: "目前資料庫的歷史記錄已清除"
+  clear_title:
+    en: "Clear the query history of %{name}?"
+    zh-CN: "清空 %{name} 的查询历史?"
+    zh-TW: "清除 %{name} 的查詢歷史記錄?"
+  clear_desc:
+    en: "All %{count} recorded queries of this connection are removed. This can't be reversed."
+    zh-CN: "这个连接记下的 %{count} 条查询都会删掉,删掉后不能恢复。"
+    zh-TW: "這個連線記下的 %{count} 筆查詢都會刪除,刪除後無法還原。"
+  clear_cancel:
+    en: "Cancel"
+    zh-CN: "取消"
+    zh-TW: "取消"
   empty:
     en: "No history for this database yet. Successfully executed SQL will appear here"
     zh-CN: "当前数据库暂无历史记录,执行成功的 SQL 会出现在这里"
@@ -342,6 +354,22 @@ cell:
     zh-CN: "查看单元格"
     zh-TW: "檢視儲存格"
 tab:
+  staged_count:
+    en: "Staged changes: %{n}"
+    zh-CN: "%{n} 处修改"
+    zh-TW: "%{n} 處修改"
+  staged_discard:
+    en: "Discard"
+    zh-CN: "丢弃"
+    zh-TW: "捨棄"
+  staged_commit:
+    en: "Commit"
+    zh-CN: "提交"
+    zh-TW: "提交"
+  commit_failed:
+    en: "Commit failed: %{error}"
+    zh-CN: "提交失败:%{error}"
+    zh-TW: "提交失敗:%{error}"
   sqlite_rolled_back:
     en: "The script had opened a transaction that never committed; it was rolled back, and foreign_keys / legacy_alter_table were restored to their values before the run"
     zh-CN: "脚本开启的事务没有走到提交,已整体回滚;foreign_keys / legacy_alter_table 已恢复为执行前的值"
@@ -597,6 +625,10 @@ erd:
     en: "No foreign key relationships found in this database (neither constraints nor xxx_id naming)"
     zh-CN: "该库未发现外键关系(物理约束或 xxx_id 命名均无)"
     zh-TW: "此資料庫未發現外鍵關聯(無實體約束,也無 xxx_id 命名)"
+  empty_db:
+    en: "This database has no tables yet"
+    zh-CN: "这个库里还没有表"
+    zh-TW: "這個資料庫裡還沒有資料表"
   inferred:
     en: "Inferred Relationships"
     zh-CN: "推断关系"
@@ -838,6 +870,18 @@ rinsight:
     en: "Analysis failed: %{error}"
     zh-CN: "分析失败:%{error}"
     zh-TW: "分析失敗:%{error}"
+  poll_failed:
+    en: "Reading scan progress failed: %{error}. Progress is no longer updating; click Analyze Again to retry"
+    zh-CN: "读取扫描进度失败:%{error}。进度已停止更新,点「重新分析」重试"
+    zh-TW: "讀取掃描進度失敗:%{error}。進度已停止更新,點「重新分析」重試"
+  cancel_failed:
+    en: "Canceling the analysis failed: %{error}"
+    zh-CN: "取消分析失败:%{error}"
+    zh-TW: "取消分析失敗:%{error}"
+  scan_stalled:
+    en: "Progress stopped updating at %{scanned} / %{total} keys"
+    zh-CN: "进度停在 %{scanned} / %{total} 个 key"
+    zh-TW: "進度停在 %{scanned} / %{total} 個 key"
   no_memory_usage:
     en: "This server does not allow MEMORY USAGE; results count keys only"
     zh-CN: "该实例不允许 MEMORY USAGE,结果只按 key 数统计"
@@ -1032,6 +1076,14 @@ diag:
     en: "Connecting…"
     zh-CN: "正在连接…"
     zh-TW: "正在連線…"
+  connect_failed:
+    en: "Connecting failed: %{error}"
+    zh-CN: "连接失败:%{error}"
+    zh-TW: "連線失敗:%{error}"
+  retry:
+    en: "Retry"
+    zh-CN: "重试"
+    zh-TW: "重試"
   empty:
     en: "Nothing here right now"
     zh-CN: "当前没有记录"
@@ -1944,6 +1996,14 @@ ddiff:
     en: Pick the source and target tables, then Compare. Reads run in read-only sessions with a time limit
     zh-CN: 选好源表与目标表,再点「开始对比」。读取在只读会话里进行,并限时
     zh-TW: 選好來源與目標資料表,再點「開始比對」。讀取在唯讀工作階段裡進行,並限時
+  failed:
+    en: "Comparing failed: %{error}"
+    zh-CN: "对比失败:%{error}"
+    zh-TW: "比對失敗:%{error}"
+  retry:
+    en: "Retry"
+    zh-CN: "重试"
+    zh-TW: "重試"
   cols_only_source:
     en: "Only in source (not compared): %{cols}"
     zh-CN: "只在源表的列(不比较):%{cols}"
@@ -2069,6 +2129,14 @@ sdiff:
     en: Pick a target database, then Compare
     zh-CN: 选一个目标库,再点「开始对比」
     zh-TW: 選一個目標庫,再點「開始比對」
+  failed:
+    en: "Comparing failed: %{error}"
+    zh-CN: "对比失败:%{error}"
+    zh-TW: "比對失敗:%{error}"
+  retry:
+    en: "Retry"
+    zh-CN: "重试"
+    zh-TW: "重試"
   identical:
     en: "No differences: %{n} tables, their views and triggers match"
     zh-CN: "没有差异:%{n} 张表及视图、触发器结构一致"
@@ -2765,6 +2833,10 @@ rlive:
     en: "Receiving"
     zh-CN: "接收中"
     zh-TW: "接收中"
+  stop_failed:
+    en: "Stopping failed: %{error}"
+    zh-CN: "停止失败:%{error}"
+    zh-TW: "停止失敗:%{error}"
   monitoring:
     en: "Monitoring, stops in %{s} s"
     zh-CN: "监视中,%{s} 秒后停止"
@@ -3156,6 +3228,18 @@ advisor:
     en: Analyzing the statement and verifying candidates…
     zh-CN: 正在分析语句、验证候选…
     zh-TW: 正在分析語句、驗證候選…
+  connecting:
+    en: "Connecting…"
+    zh-CN: "正在连接…"
+    zh-TW: "正在連線…"
+  connect_failed:
+    en: "Connecting failed: %{error}"
+    zh-CN: "连接失败:%{error}"
+    zh-TW: "連線失敗:%{error}"
+  retry:
+    en: "Retry"
+    zh-CN: "重试"
+    zh-TW: "重試"
   ask_ai:
     en: Ask AI for More
     zh-CN: 让 AI 补充

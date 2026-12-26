@@ -19,6 +19,7 @@ import { runTabCommand } from "../tab";
 import type { IconName } from "../ui/icons";
 import { Icon, IconButton, TextField } from "../ui/kit";
 import { CtxMenu, DropMenu, MCheck, MItem, MSep } from "../ui/menu";
+import { conns } from "../store/conns";
 import { privacy } from "../store/privacy";
 import { FS } from "../ui/text";
 import { newQuery } from "./commands";
@@ -241,7 +242,20 @@ export function TabStrip() {
         </Each>
       </Scroll>
       <View class="shrink-0 flex-row items-center px-1.5">
-        <IconButton icon="plus" tooltip={t("workspace.new_query_tooltip")} onPress={newQuery} testID="new-query-tab" />
+        {/* 没有可用的连接时禁用,tooltip 说明原因 */}
+        <IconButton
+          icon="plus"
+          tooltip={
+            workspace.headConn()
+              ? t("workspace.new_query_tooltip")
+              : conns.list().length === 0
+                ? t("workspace.create_conn_first")
+                : t("workspace.select_conn_first")
+          }
+          disabled={!workspace.headConn()}
+          onPress={newQuery}
+          testID="new-query-tab"
+        />
       </View>
       <View class="flex-1" />
       <ResultTools />

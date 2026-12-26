@@ -76,6 +76,14 @@ function AlterForm(props: { connId: string; table: string }) {
   const violations = signal<AlterOutcome["violations"]>([]);
   const gate = signal<RiskGate | null>(null);
 
+  /** 载入完成时的方案;与当前方案不同或外键草稿填了内容 = 有未执行的修改 */
+  const baseline = signal<string | null>(null);
+  const dirty = () => {
+    const b = baseline();
+    if (b === null) return false;
+    return b !== JSON.stringify(plan()) || !!(fkCols().trim() || fkTable().trim() || fkRefCols().trim());
+  };
+
   const plan = (): AlterPlan => ({
     table: props.table,
     newName: newName().trim(),
@@ -107,6 +115,7 @@ function AlterForm(props: { connId: string; table: string }) {
         })),
       );
       fks.set(snap.fks.map((f) => ({ ...f, onDelete: f.onDelete.toUpperCase(), onUpdate: f.onUpdate.toUpperCase() })));
+      baseline.set(JSON.stringify(plan()));
       loading.set(false);
       schedulePreview();
     } catch (e) {
@@ -291,6 +300,7 @@ function AlterForm(props: { connId: string; table: string }) {
     <DialogFrame
       open
       onClose={closeAlterTable}
+      dirty={dirty()}
       title={t("alter.title", { name: props.table })}
       width={960}
       closeOnBackdrop={false}

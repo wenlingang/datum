@@ -277,10 +277,19 @@ function Board(props: { m: ErdModel }) {
 /** 加载中 / 失败 / 空库的居中提示。 */
 function Overlay(props: { m: ErdModel }) {
   const m = props.m;
+  // 空库:加载完成、没出错、一张表都没有(只剩点阵画布时说清楚是「库里没有表」)
+  const emptyDb = () => m.schema() !== null && !m.loading() && !m.error() && !m.focus() && !m.graph().nodes.length;
   return (
-    <If when={m.error() || (m.loading() && !m.graph().nodes.length)}>
+    <If when={m.error() || (m.loading() && !m.graph().nodes.length) || emptyDb()}>
       <View class="absolute inset-0 items-center justify-center gap-3 p-6">
-        <If when={m.error()} else={<Icon name="loader-circle" size={24} color="fg-faint" />}>
+        <If
+          when={m.error()}
+          else={
+            <If when={emptyDb()} else={<Icon name="loader-circle" size={24} color="fg-faint" />}>
+              <EmptyState testID="erd-empty" class="" icon="network" title={t("erd.empty_db")} />
+            </If>
+          }
+        >
           {(e) => (
             <EmptyState class="" icon="circle-alert" iconColor="destructive" title={t("erd.load_failed", { error: e() })}>
               <Btn small variant="outline" icon="refresh-cw" label={t("erd.retry")} onPress={() => void load(m)} class="mt-1" />

@@ -196,7 +196,8 @@ function TableList(props: { m: TransferModel }) {
   const visible = () => visibleTables(m);
   const allOn = () => visible().length > 0 && visible().every((x) => m.selected().includes(x));
   return (
-    <View class="w-[320px] shrink-0 border-r border-border">
+    // 宽窗口 320;窄窗口(最小 900)按比例让出位置给列映射,不低于 200
+    <View class="shrink-0 border-r border-border" style={{ width: "32%", maxWidth: 320, minWidth: 200 }}>
       <View class="shrink-0 gap-2 border-b border-border px-3 py-2">
         <SearchField testID="xfer-search" value={m.search()} onChange={(v) => m.search.set(v)} placeholder={t("xfer.search")} clearable />
         <View class="flex-row items-center gap-2">
@@ -318,16 +319,19 @@ function TableDetail(props: { m: TransferModel; p: TransferTablePlan }) {
           )}
         </Each>
       </View>
-      <View class="h-8 shrink-0 flex-row items-center gap-3 border-y border-border bg-panel px-4">
-        <Text class={`${FS.xs} font-bold text-muted-foreground w-[180px]`}>{t("xfer.col_name")}</Text>
-        <Text class={`${FS.xs} font-bold text-muted-foreground w-[180px]`}>{t("xfer.col_source_type")}</Text>
-        <View class="w-3" />
-        <Text class={`${FS.xs} font-bold text-muted-foreground w-[200px]`}>{t("xfer.col_target_type")}</Text>
-      </View>
-      <Scroll class="min-h-0 flex-1">
-        <Each of={p().columns} key={(c) => `${c.name}\u0000${c.targetType}`}>
-          {(c) => <ColumnRow m={m} table={p()} col={c()} />}
-        </Each>
+      {/* 列映射的列宽是固定的:放不下时(窄窗口)表头和行一起横向滚动 */}
+      <Scroll horizontal class="min-h-0 flex-1" contentStyle={{ flexGrow: 1, minWidth: 720 }} testID="xfer-columns">
+        <View class="h-8 shrink-0 flex-row items-center gap-3 border-y border-border bg-panel px-4">
+          <Text class={`${FS.xs} font-bold text-muted-foreground w-[180px]`}>{t("xfer.col_name")}</Text>
+          <Text class={`${FS.xs} font-bold text-muted-foreground w-[180px]`}>{t("xfer.col_source_type")}</Text>
+          <View class="w-3" />
+          <Text class={`${FS.xs} font-bold text-muted-foreground w-[200px]`}>{t("xfer.col_target_type")}</Text>
+        </View>
+        <Scroll class="min-h-0 flex-1">
+          <Each of={p().columns} key={(c) => `${c.name}\u0000${c.targetType}`}>
+            {(c) => <ColumnRow m={m} table={p()} col={c()} />}
+          </Each>
+        </Scroll>
       </Scroll>
     </View>
   );

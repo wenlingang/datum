@@ -42,7 +42,7 @@ import { journalIdsOf, journalSettled, newJournalId, recordWrite } from "../stor
 import { maxRows } from "../store/prefs";
 import { hideInDemo } from "../store/privacy";
 import { toast } from "../store/toast";
-import { focusTab, type WorkTab, workspace } from "../store/workspace";
+import { focusTab, setStagedGuard, type WorkTab, workspace } from "../store/workspace";
 import { openIndexAdvisor } from "./advisorModel";
 import { caretOf, primaryRange } from "./textpos";
 
@@ -159,6 +159,8 @@ export interface TabModel {
   /** Redis key 标签页:读到的值(按类型的编辑器用;集合类最多 1000 个元素) */
   readonly redisValue: Signal<RedisKeyValue | null>;
   readonly page: Signal<number>;
+  /** 表浏览:当前页之后还有没有行(多读一行判断) */
+  readonly hasMore: Signal<boolean>;
   /** 非空表示处于分页浏览(仅关系库表 tab) */
   readonly browseTable: Signal<string | null>;
   /** 暂存的编辑:`主键值\0列名` → 编辑 */
@@ -284,6 +286,7 @@ export function createModel(kind: "table" | "query", connId: string, dbKind: DbK
     redisDetail: signal<KeyDetail | null>(null),
     redisValue: signal<RedisKeyValue | null>(null),
     page: signal(0),
+    hasMore: signal(false),
     browseTable: signal<string | null>(kind === "table" && supportsSql(dbKind) ? table : null),
     dirty: signal<Record<string, CellEdit>>({}),
     deletes: signal<string[]>([]),
@@ -407,12 +410,44 @@ export function canPrev(m: TabModel) {
 }
 
 export function canNext(m: TabModel) {
-  return m.browseTable() !== null && (m.result()?.rows.length ?? 0) === PAGE_SIZE;
+  return m.browseTable() !== null && m.hasMore();
+}
+
+/** 表浏览实际执行的 SQL:末尾的 `LIMIT 每页行数` 多读一行,用来判断有没有下一页。认不出就原样返回(null)。 */
+function probePageSql(sql: string): string | null {
+  const re = new RegExp(`LIMIT ${PAGE_SIZE} OFFSET (\\d+)\\s*$`);
+  return re.test(sql) ? sql.replace(re, `LIMIT ${PAGE_SIZE + 1} OFFSET $1`) : null;
+}
+
+/** 表浏览一页读回来:去掉多读的那一行并记下有没有下一页;没能多读时按「满一页」估计。 */
+function takePage(m: TabModel, r: QueryResult, probed: boolean): QueryResult {
+  const more = probed ? r.rows.length > PAGE_SIZE : r.rows.length === PAGE_SIZE;
+  m.hasMore.set(more);
+  return r.rows.length > PAGE_SIZE ? { ...r, rows: r.rows.slice(0, PAGE_SIZE) } : r;
 }
 
 export function hasStaged(m: TabModel) {
   return Object.keys(m.dirty()).length > 0 || m.deletes().length > 0;
 }
+
+/** 暂存的改动数:改过的格子 + 删除的行。 */
+export function stagedCount(m: TabModel) {
+  return Object.keys(m.dirty()).length + m.deletes().length;
+}
+
+/** 丢弃全部暂存的编辑与删除。 */
+export function discardStaged(m: TabModel) {
+  batch(() => {
+    m.dirty.set({});
+    m.deletes.set([]);
+  });
+}
+
+// 关 tab 前:有暂存编辑先确认,不静默丢掉
+setStagedGuard((tab) => {
+  const m = modelOf(tab);
+  return !!m && hasStaged(m);
+});
 
 // ------------------------------------------------------------ 编辑器文本
 
@@ -526,6 +561,8 @@ async function spawnQuery(
   onOk: (r: QueryResult, elapsed: number) => void,
   /** 执行结束就调(结果过期被丢弃时也调):写操作留痕用 */
   onSettled?: (r: QueryResult | null, error: string | null, elapsed: number) => void,
+  /** 最多读回的行数,默认用户设的行数上限 */
+  limit = maxRows(),
 ) {
   const token = ++m.token;
   m.multi.set(null);
@@ -538,8 +575,8 @@ async function spawnQuery(
   const watch = watchLongQuery(m, token);
   try {
     const r = readOnly
-      ? await db.queryReadOnly(m.dbKind, m.connId, sql, maxRows())
-      : await db.query(m.dbKind, m.connId, sql, maxRows());
+      ? await db.queryReadOnly(m.dbKind, m.connId, sql, limit)
+      : await db.query(m.dbKind, m.connId, sql, limit);
     onSettled?.(r, null, Date.now() - started);
     clearTimeout(watch);
     if (token !== m.token) return;
@@ -617,6 +654,12 @@ export function stop(m: TabModel) {
 
 /** 运行编辑器里的 SQL(或 Redis 命令)。`override` 用于「插入并运行」「再次执行历史」。 */
 export function run(m: TabModel, override?: string, skipHistory = false, skipRisk = false) {
+  // 上一次还没结束:不再发第二条(慢的写语句被连点两次会执行两遍)
+  // 调用方为这次设的只读标记一并作废,免得留到下一次手动执行
+  if (m.running()) {
+    m.readOnlyNext = false;
+    return;
+  }
   const sql = override ?? sqlToRun(m);
   if (!sql.trim()) {
     m.err.set(m.dbKind === "redis" ? t("tab.empty_command") : t("tab.empty_sql"));
@@ -1008,12 +1051,20 @@ export function gotoPage(m: TabModel, page: number) {
   if (!table || !supportsSql(m.dbKind)) return;
   const sql = browsePageSql(m, table, page);
   m.browseSql = sql;
-  void spawnQuery(m, sql, (r, elapsed) => {
-    m.page.set(page);
-    m.resultIsQuery.set(true);
-    m.elapsedMs.set(elapsed);
-    setResult(m, r);
-  });
+  const probe = probePageSql(sql);
+  // 分页 SQL 自带 LIMIT:读回行数不受用户设的行数上限影响(上限比每页行数小时会把一页截短)
+  void spawnQuery(
+    m,
+    probe ?? sql,
+    (r, elapsed) => {
+      m.page.set(page);
+      m.resultIsQuery.set(true);
+      m.elapsedMs.set(elapsed);
+      setResult(m, takePage(m, r, probe !== null));
+    },
+    undefined,
+    PAGE_SIZE + 1,
+  );
 }
 
 /** 点击表头:浏览表时循环 倒序 → 升序 → 无 并重查第一页;其余结果做客户端排序(升 ↔ 降)。 */
@@ -1102,11 +1153,12 @@ export async function refreshRedisKey(m: TabModel, key: string) {
 async function refreshTable(m: TabModel, table: string) {
   const sql = browsePageSql(m, table, m.page());
   m.browseSql = sql;
+  const probe = probePageSql(sql);
   const token = ++m.token;
   m.running.set(true);
   const started = Date.now();
   try {
-    const r = await db.query(m.dbKind, m.connId, sql, maxRows());
+    const r = await db.query(m.dbKind, m.connId, probe ?? sql, PAGE_SIZE + 1);
     const detail = await db.tableDetail(m.dbKind, m.connId, table);
     if (token !== m.token) return;
     const elapsed = Date.now() - started;
@@ -1116,7 +1168,7 @@ async function refreshTable(m: TabModel, table: string) {
       m.detail.set(detail);
       m.resultIsQuery.set(true);
       m.elapsedMs.set(elapsed);
-      setResult(m, r);
+      setResult(m, takePage(m, r, probe !== null));
     });
   } catch (e) {
     if (token !== m.token) return;
@@ -1157,14 +1209,42 @@ export function toggleDelete(m: TabModel, viewIx: number) {
   m.deletes.update((l) => (l.includes(pk) ? l.filter((d) => d !== pk) : [...l, pk]));
 }
 
-/** ⌘S:一个事务里提交暂存的编辑与删除,成功后清空暂存并重查当前页。 */
-export async function commit(m: TabModel) {
+/** prod 连接上提交删行前的审查:把要删的行写成一条等价的 DELETE,走编辑器同一个审查框(含影响行数预估)。 */
+function gridDeleteGate(m: TabModel, table: string, pk: string, values: string[]): RiskGate {
+  const conn = conns.get(m.connId);
+  const sql = `DELETE FROM ${sqlText.ident(table, m.dbKind)} WHERE ${sqlText.ident(pk, m.dbKind)} IN (${values
+    .map((v) => sqlText.literal(v, m.dbKind))
+    .join(", ")})`;
+  const found = sqlText.analyze(sql, true);
+  const findings: RiskFinding[] = found.length > 0 ? found : [{ sql, level: "warning", kind: "DELETE", object: table }];
+  const database = conn ? (conn.kind === "sqlite" ? hideInDemo(conn.filePath ?? "") : conn.database) : "";
+  return {
+    findings,
+    targetLabel: conn?.name ?? "",
+    database: database ? database : null,
+    relational: true,
+    impacts: signal<ImpactState[]>(findings.map(() => ({ state: "loading" as const }))),
+    alters: signal<AlterState[]>(findings.map(() => ({ state: "none" as const }))),
+    onConfirm: () => void commit(m, true),
+  };
+}
+
+/** ⌘S:一个事务里提交暂存的编辑与删除,成功后清空暂存并重查当前页。
+ *  prod 连接上含删行时先弹审查框(和编辑器里写 DELETE 一样),确认后 `skipRisk` 再提交。 */
+export async function commit(m: TabModel, skipRisk = false) {
   const table = m.table;
-  if (!table) return;
+  // 上一次提交 / 读取还没结束:不重复提交
+  if (!table || m.running()) return;
   const edits = Object.values(m.dirty());
   const pk = pkCol(m);
   const deletes: RowDelete[] = pk ? m.deletes().map((v) => ({ table, pkCol: pk, pkValue: v })) : [];
   if (edits.length === 0 && deletes.length === 0) return;
+  if (!skipRisk && pk && deletes.length > 0 && conns.get(m.connId)?.env === "prod") {
+    const gate = gridDeleteGate(m, table, pk, m.deletes());
+    m.risk.set(gate);
+    void loadImpacts(m, gate);
+    return;
+  }
   const token = ++m.token;
   m.running.set(true);
   // 提交前把暂存的改动写成等价 SQL 抓快照:写操作记录里留痕,提交后可撤销
@@ -1191,9 +1271,10 @@ export async function commit(m: TabModel) {
   } catch (e) {
     recordWrite({ connId: m.connId, source: "grid", sql, ok: false, error: errorText(e), elapsedMs: Date.now() - started });
     if (token !== m.token) return;
+    // 暂存保留:结果区把报错放在网格上方,网格与暂存标记照常显示,改完再提交
     batch(() => {
       m.running.set(false);
-      m.err.set(errorText(e));
+      m.err.set(t("tab.commit_failed", { error: errorText(e) }));
       reportError(m.connId, e);
     });
   }

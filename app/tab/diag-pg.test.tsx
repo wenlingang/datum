@@ -55,6 +55,8 @@ test("未使用的索引:生成 DROP INDEX CONCURRENTLY,执行前先确认,执�
   await app.waitUntil(() => has(app, 'DROP INDEX CONCURRENTLY "public"."idx_unused_name";'), { timeout: 5000 });
   await app.press("id:run");
   await app.waitFor("id:risk-dialog", { timeout: 5000 });
+  // 影响范围预估完才能确认
+  await app.waitUntil(() => app.enabled("id:risk-confirm"), { timeout: 10000 });
   await app.press("id:risk-confirm");
   await app.waitUntil(() => has(app, "Executed successfully") || has(app, "Query failed"), { timeout: 10000 });
   expect(has(app, "Query failed")).toBe(false);
