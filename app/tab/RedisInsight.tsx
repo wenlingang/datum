@@ -333,8 +333,8 @@ function DeleteDialog(props: {
       open={k() !== null}
       onClose={props.onClose}
       title={t("rinsight.delete_title", { key: k()?.key ?? "" })}
-      icon="triangle-alert"
-      iconColor="warning"
+      icon="trash"
+      iconColor="destructive"
       width={520}
       cancelLabel={t("rinsight.cancel")}
       cancelTestID="ri-delete-cancel"

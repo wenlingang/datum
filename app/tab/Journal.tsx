@@ -493,7 +493,7 @@ function DetailPane(props: { d: JournalDetail; connId: string; onUndo: () => voi
         {(r) => <Hint>{t("undo.unavailable", { reason: r() })}</Hint>}
       </If>
       <If when={e().error}>
-        {(err) => <Text testID="journal-error" class={`${FS.xs} ${MONO} text-negative`}>{err()}</Text>}
+        {(err) => <ErrorText testID="journal-error" size="xs" mono text={err()} />}
       </If>
       <View class="overflow-hidden rounded-(--radius) border border-border">
         <Editor

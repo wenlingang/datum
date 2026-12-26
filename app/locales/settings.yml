@@ -47,9 +47,9 @@ menu:
     zh-CN: 显示/隐藏 AI
     zh-TW: 顯示/隱藏 AI
   ai_workbench:
-    en: AI Workbench (Full Screen)
-    zh-CN: AI 对话工作台(全屏)
-    zh-TW: AI 對話工作台(全螢幕)
+    en: AI Workbench (Fill Main Area)
+    zh-CN: AI 对话工作台(铺满主区域)
+    zh-TW: AI 對話工作台(佔滿主區域)
   erd:
     en: Relationship Diagram
     zh-CN: 关系图
@@ -160,6 +160,10 @@ settings:
     en: Data & Privacy
     zh-CN: 数据与隐私
     zh-TW: 資料與隱私
+  max_rows_invalid:
+    en: "Result limit must be a whole number from 1 to %{max}"
+    zh-CN: "结果限制须为 1 到 %{max} 之间的整数"
+    zh-TW: "結果限制須為 1 到 %{max} 之間的整數"
   allow_prod_data:
     en: Let AI read data from production connections
     zh-CN: 允许 AI 读取生产库的数据
@@ -205,6 +209,10 @@ settings:
     en: Custom
     zh-CN: 自定义
     zh-TW: 自訂
+  models_select_all:
+    en: "Select All"
+    zh-CN: "全选"
+    zh-TW: "全選"
   models_added:
     en: "Added %{count} models; check them to show them in the AI panel"
     zh-CN: "新增 %{count} 个模型,勾选后出现在 AI 面板"
@@ -290,9 +298,9 @@ settings:
     zh-CN: 取消
     zh-TW: 取消
   connection_card:
-    en: Connection
-    zh-CN: 连接配置
-    zh-TW: 連線設定
+    en: Model Provider
+    zh-CN: 模型服务
+    zh-TW: 模型服務
   name:
     en: Name
     zh-CN: 名称
@@ -485,8 +493,8 @@ conn_form:
     zh-TW: 透過 SSH 通道連線
   ssh_host:
     en: SSH Host
-    zh-CN: 跳板机地址
-    zh-TW: 跳板機位址
+    zh-CN: SSH 主机
+    zh-TW: SSH 主機
   ssh_user:
     en: SSH User
     zh-CN: SSH 用户名
@@ -533,8 +541,8 @@ conn_form:
     zh-TW: 私鑰沒有密碼短語就留空
   ssh_hint:
     en: "Host and port above are the database as seen from the SSH server (often 127.0.0.1 or an internal address). HostName, Port, User, IdentityFile and ProxyJump in ~/.ssh/config are honoured; intermediate jump hosts log in with ssh-agent or a private key, never a password. Secrets are stored like the database password: in the system keychain for staging / prod."
-    zh-CN: 上面的主机和端口填跳板机视角下的数据库地址(常见是 127.0.0.1 或内网地址)。会读 ~/.ssh/config 里的 HostName、Port、User、IdentityFile、ProxyJump;中间的跳板用 ssh-agent 或私钥登录,不发送密码。SSH 密码与数据库密码一样,staging / prod 存在系统钥匙串。
-    zh-TW: 上面的主機與連接埠填跳板機視角下的資料庫位址(常見是 127.0.0.1 或內網位址)。會讀 ~/.ssh/config 裡的 HostName、Port、User、IdentityFile、ProxyJump;中間的跳板用 ssh-agent 或私鑰登入,不傳送密碼。SSH 密碼與資料庫密碼一樣,staging / prod 存在系統鑰匙圈。
+    zh-CN: 上面的主机和端口填 SSH 主机视角下的数据库地址(常见是 127.0.0.1 或内网地址)。会读 ~/.ssh/config 里的 HostName、Port、User、IdentityFile、ProxyJump;中间跳板机用 ssh-agent 或私钥登录,不发送密码。SSH 密码与数据库密码一样,staging / prod 存在系统钥匙串。
+    zh-TW: 上面的主機與連接埠填 SSH 主機視角下的資料庫位址(常見是 127.0.0.1 或內網位址)。會讀 ~/.ssh/config 裡的 HostName、Port、User、IdentityFile、ProxyJump;中間跳板機用 ssh-agent 或私鑰登入,不傳送密碼。SSH 密碼與資料庫密碼一樣,staging / prod 存在系統鑰匙圈。
   mcp_access:
     en: MCP Access
     zh-CN: MCP 访问
@@ -561,8 +569,8 @@ conn_form:
     zh-TW: 查詢結果會傳給 AI 用戶端所用的模型服務商
   ssh_host_required:
     en: Enter the SSH host
-    zh-CN: 请填写跳板机地址
-    zh-TW: 請填寫跳板機位址
+    zh-CN: 请填写 SSH 主机
+    zh-TW: 請填寫 SSH 主機
   ssh_host_placeholder:
     en: "bastion.example.com, or a Host alias from ~/.ssh/config"
     zh-CN: "bastion.example.com,或 ~/.ssh/config 里的 Host 别名"
@@ -573,8 +581,8 @@ conn_form:
     zh-TW: "可不填:依 ~/.ssh/config 的 User,否則用本機登入名稱"
   ssh_proxy_jump:
     en: "Jump Hosts (ProxyJump)"
-    zh-CN: "先经过的跳板(ProxyJump)"
-    zh-TW: "先經過的跳板(ProxyJump)"
+    zh-CN: "中间跳板机(ProxyJump)"
+    zh-TW: "中間跳板機(ProxyJump)"
   ssh_proxy_jump_placeholder:
     en: "Optional: user@jump1:22, jump2 — empty uses ~/.ssh/config"
     zh-CN: "可不填:user@jump1:22, jump2(依次经过);留空按 ~/.ssh/config"
@@ -620,9 +628,9 @@ conn_form:
     zh-CN: 编辑连接
     zh-TW: 編輯連線
   name_placeholder:
-    en: e.g. prod-pg
-    zh-CN: 例如 prod-pg
-    zh-TW: 例如 prod-pg
+    en: "Optional · defaults to host/database"
+    zh-CN: 选填 · 留空用「主机/库」
+    zh-TW: 選填 · 留空用「主機/庫」
   password_keep:
     en: Leave blank to keep unchanged
     zh-CN: 留空表示不修改
@@ -647,6 +655,22 @@ conn_form:
     en: "Connection timed out · could not connect within %{secs} s"
     zh-CN: "连接超时 · %{secs} 秒内未能建立连接"
     zh-TW: "連線逾時 · %{secs} 秒內無法建立連線"
+  host_required:
+    en: Enter the host
+    zh-CN: 请填写主机
+    zh-TW: 請填寫主機
+  port_invalid:
+    en: Port must be a whole number from 1 to 65535
+    zh-CN: 端口须为 1–65535 的整数
+    zh-TW: 連接埠須為 1–65535 的整數
+  advanced:
+    en: Advanced
+    zh-CN: 高级
+    zh-TW: 進階
+  prod_env_hint:
+    en: Production — imports, edits and risky statements get the strictest review
+    zh-CN: 生产环境:导入、修改和高风险语句按最严格的规则审查
+    zh-TW: 正式環境:匯入、修改和高風險語句按最嚴格的規則審查
   name_required:
     en: Please enter a name
     zh-CN: 请填写名称
@@ -709,8 +733,8 @@ conn_form:
     zh-TW: 連接埠
   user:
     en: Username
-    zh-CN: 用户
-    zh-TW: 使用者
+    zh-CN: 用户名
+    zh-TW: 使用者名稱
   password:
     en: Password
     zh-CN: 密码
@@ -799,9 +823,9 @@ import:
     zh-CN: "导入失败:%{error}"
     zh-TW: "匯入失敗:%{error}"
   target:
-    en: Target Database
-    zh-CN: 目标数据库
-    zh-TW: 目標資料庫
+    en: Target Connection
+    zh-CN: 目标连接
+    zh-TW: 目標連線
   choose_db:
     en: Choose a database…
     zh-CN: 选择数据库…

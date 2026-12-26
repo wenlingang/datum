@@ -109,6 +109,7 @@ function Setup(props: { m: TransferModel }) {
           else={
             <Btn
               testID="xfer-start"
+              small
               variant="primary"
               icon="play"
               label={t("xfer.start")}
@@ -118,7 +119,7 @@ function Setup(props: { m: TransferModel }) {
             />
           }
         >
-          <Btn testID="xfer-cancel" icon="square" label={t("xfer.cancel")} onPress={() => cancel(m)} />
+          <Btn testID="xfer-cancel" small icon="square" label={t("xfer.cancel")} onPress={() => cancel(m)} />
         </If>
       </View>
       <View class="flex-row flex-wrap items-center gap-5">
@@ -141,7 +142,7 @@ function Setup(props: { m: TransferModel }) {
           onChange={(v) => setFlag(m, m.stopOnError, v)}
         />
       </View>
-      <If when={plan()?.blocked}>{(b) => <Text testID="xfer-blocked" class={`${FS.sm} text-negative`}>{b()}</Text>}</If>
+      <If when={plan()?.blocked}>{(b) => <ErrorText testID="xfer-blocked" text={b()} />}</If>
       <If when={m.planError()}>{(e) => <ErrorText text={e()} />}</If>
       <If when={m.error()}>{(e) => <ErrorText testID="xfer-error" text={e()} />}</If>
     </View>
@@ -309,7 +310,7 @@ function TableDetail(props: { m: TransferModel; p: TransferTablePlan }) {
             <Text class={`${FS.xs} text-muted-foreground`}>{t("xfer.rows_est", { n: fmt(p().estRows ?? 0) })}</Text>
           </If>
         </View>
-        <If when={p().error}>{(e) => <Text testID="xfer-table-error" class={`${FS.sm} text-negative`}>{e()}</Text>}</If>
+        <If when={p().error}>{(e) => <ErrorText testID="xfer-table-error" text={e()} />}</If>
         <Each of={p().warnings}>
           {(w) => (
             <View class="flex-row items-start gap-1.5">
@@ -355,12 +356,10 @@ function Summary(props: { m: TransferModel }) {
           </Text>
           <Each of={x().tables.filter((y) => y.error)}>
             {(y) => (
-              <Text class={`${FS.xs} text-negative`}>
-                {y().source}: {y().error}
-              </Text>
+              <ErrorText size="xs" text={`${y().source}: ${y().error}`} />
             )}
           </Each>
-          <Each of={x().fkErrors}>{(e) => <Text class={`${FS.xs} text-negative`}>{e()}</Text>}</Each>
+          <Each of={x().fkErrors}>{(e) => <ErrorText size="xs" text={e()} />}</Each>
         </View>
       )}
     </If>

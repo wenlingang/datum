@@ -140,7 +140,7 @@ test("导入 SQL 不重新连接(编辑器里的事务不会被换掉)", async (
   const app = await openA(f.modules);
   const base = f.s.connects;
   await app.press("label:Connection Actions");
-  await app.press("label:Import Database (SQL)");
+  await app.press("label:Import Database (SQL)…");
   await app.waitFor("id:import");
   await app.type("id:import-sql", "SELECT 1;");
   await app.press("id:import-run");

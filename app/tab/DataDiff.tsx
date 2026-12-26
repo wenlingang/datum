@@ -143,7 +143,7 @@ function Setup(props: { m: DataDiffModel }) {
                 else={
                   <If
                     when={i().uniqueKeys.length > 0}
-                    else={<Text testID="ddiff-no-key" class={`${FS.sm} text-negative`}>{t("ddiff.no_key")}</Text>}
+                    else={<ErrorText testID="ddiff-no-key" text={t("ddiff.no_key")} />}
                   >
                     <Dropdown
                       testID="ddiff-unique-key"

@@ -285,9 +285,9 @@ workspace:
     zh-CN: "跳过此版本"
     zh-TW: "略過此版本"
   update_full_notes:
-    en: "Full Notes ↗"
-    zh-CN: "完整说明 ↗"
-    zh-TW: "完整說明 ↗"
+    en: "Full Notes"
+    zh-CN: "完整说明"
+    zh-TW: "完整說明"
   update_cancel:
     en: "Cancel"
     zh-CN: "取消"
@@ -321,6 +321,10 @@ sidebar:
     en: Connection Actions
     zh-CN: 连接操作
     zh-TW: 連線操作
+  table_actions:
+    en: "Actions for %{table}"
+    zh-CN: "%{table} 的操作"
+    zh-TW: "%{table} 的操作"
   loading:
     en: "Loading…"
     zh-CN: "加载中…"
@@ -366,25 +370,25 @@ sidebar:
     zh-CN: 刷新表列表
     zh-TW: 重新整理資料表清單
   import_sql:
-    en: "Import Database (SQL)"
-    zh-CN: "导入数据库(SQL)"
-    zh-TW: "匯入資料庫(SQL)"
+    en: "Import Database (SQL)…"
+    zh-CN: "导入数据库(SQL)…"
+    zh-TW: "匯入資料庫(SQL)…"
   import_data:
-    en: "Import CSV / JSON"
-    zh-CN: "导入 CSV / JSON"
-    zh-TW: "匯入 CSV / JSON"
+    en: "Import CSV / JSON…"
+    zh-CN: "导入 CSV / JSON…"
+    zh-TW: "匯入 CSV / JSON…"
   export_database:
     en: Export Database
     zh-CN: 导出数据库
     zh-TW: 匯出資料庫
   schema_diff:
-    en: Compare Schema
-    zh-CN: 结构对比
-    zh-TW: 結構比對
+    en: Compare Schema…
+    zh-CN: 结构对比…
+    zh-TW: 結構比對…
   data_diff:
-    en: Compare Data
-    zh-CN: 数据对比
-    zh-TW: 資料比對
+    en: Compare Data…
+    zh-CN: 数据对比…
+    zh-TW: 資料比對…
   data_diff_table:
     en: Compare with Another Table
     zh-CN: 与其他表对比数据

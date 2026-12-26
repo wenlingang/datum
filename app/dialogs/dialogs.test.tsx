@@ -23,12 +23,20 @@ async function readJson(name: string): Promise<any> {
 }
 
 describe("connection form", () => {
-  test("validates name and SQLite file before saving", async () => {
+  test("validates host, port and SQLite file per field before saving", async () => {
     const app = await start();
     await app.press("id:dev-new-conn");
     await app.waitFor("text:New Connection");
+    await app.clear("id:conn-host");
+    await app.clear("id:conn-port");
+    await app.type("id:conn-port", "abc");
     await app.press("id:conn-save");
-    await app.waitFor("text:Please enter a name");
+    await app.waitFor("id:conn-host-error");
+    await app.waitFor("text:Port must be a whole number from 1 to 65535");
+    // 改了哪格就清掉哪格的旧提示
+    await app.type("id:conn-host", "db.local");
+    await app.waitFor("id:conn-host-error", { state: "gone" });
+    expect(app.shows("id:conn-port-error")).toBe(true);
     // 换成 SQLite,不选文件
     await app.press("label:Type");
     await app.press("text:SQLite");
@@ -75,7 +83,8 @@ describe("connection form", () => {
     // 回到本地:回到「优先」
     await app.press("text:LOCAL");
     await app.waitFor("text:/sslmode=prefer/");
-    // 手动选过之后不再跟着环境变
+    // 手动选过之后不再跟着环境变(SSL 在默认收起的「高级」里)
+    await app.press("id:conn-advanced");
     await app.press("label:SSL");
     await app.press("text:Require");
     await app.press("text:STAGING");
@@ -93,10 +102,12 @@ describe("connection form", () => {
     // MySQL:端口与用户换成惯用默认值
     await app.press("label:Type");
     await app.press("text:MySQL");
-    await app.waitFor("text:mysql://root:••••@127.0.0.1:3306/postgres?sslmode=prefer");
+    // MySQL 默认不带库名,预览也不再兜底成 postgres
+    await app.waitFor("text:mysql://root:••••@127.0.0.1:3306/?sslmode=prefer");
     // Redis + Require:走 rediss://,不带 sslmode
     await app.press("label:Type");
     await app.press("text:Redis");
+    await app.press("id:conn-advanced");
     await app.press("label:SSL");
     await app.press("text:Require");
     await app.waitFor("text:rediss://root:••••@127.0.0.1:6379/0");
@@ -137,6 +148,8 @@ describe("connection form", () => {
   test("SSH 隧道:字段随认证方式切换、校验、预览,保存后密钥不回传", async () => {
     const app = await start();
     await app.press("id:dev-new-conn");
+    expect(app.shows("id:conn-ssh")).toBe(false);
+    await app.press("id:conn-advanced");
     expect(app.shows("id:conn-ssh-fields")).toBe(false);
     await app.press("id:conn-ssh");
     await app.waitFor("id:conn-ssh-fields");
@@ -199,6 +212,7 @@ describe("connection form · MCP", () => {
   test("MCP 访问:默认关闭;免确认只在本地出现,换到非本地退回逐条确认;prod 提示数据外发", async () => {
     const app = await start();
     await app.press("id:dev-new-conn");
+    await app.press("id:conn-advanced");
     await app.waitFor("label:MCP Access");
     expect(app.shows("id:conn-mcp >> text:Off")).toBe(true);
     await app.press("label:MCP Access");
@@ -223,6 +237,7 @@ describe("connection form · MCP", () => {
     await app.press("text:SQLite");
     await app.type("id:conn-name", "mcp-sqlite");
     await app.type("id:conn-file", SQLITE);
+    await app.press("id:conn-advanced");
     await app.press("label:MCP Access");
     await app.press("text:Read-only");
     await app.press("id:conn-save");

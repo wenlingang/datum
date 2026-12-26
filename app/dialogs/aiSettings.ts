@@ -59,11 +59,16 @@ export function providerSubtitle(p: ProviderConfig, protocolLabel: string): stri
   return t("settings.provider_models_n", { protocol: protocolLabel, count: n });
 }
 
-/** 把拉取到的模型并进列表:已有的保留勾选状态,新的默认不勾选。返回新增数。 */
+/** 把拉取到的模型并进列表:已有的保留勾选状态,新的默认不勾选;合并后一个都没勾时,
+ *  默认启用第一个(拉到即可用,不用再挨个勾)。返回新增数。 */
 export function mergeModels(p: ProviderConfig, ids: string[]): { provider: ProviderConfig; added: number } {
   const have = new Set(p.models.map((m) => m.id));
   const fresh = ids.filter((id, i) => !have.has(id) && ids.indexOf(id) === i);
-  return { provider: { ...p, models: [...p.models, ...fresh.map((id) => ({ id, enabled: false }))] }, added: fresh.length };
+  let models = [...p.models, ...fresh.map((id) => ({ id, enabled: false }))];
+  if (models.length > 0 && !models.some((m) => m.enabled)) {
+    models = models.map((m, i) => (i === 0 ? { ...m, enabled: true } : m));
+  }
+  return { provider: { ...p, models }, added: fresh.length };
 }
 
 /** 当前知识库文档(内置默认或用户选的文件)。 */

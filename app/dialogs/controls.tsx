@@ -21,6 +21,8 @@ export function DialogFrame(props: {
   icon?: IconName;
   /** 图标颜色 token(默认 foreground) */
   iconColor?: string;
+  /** 标题右侧的附加内容(如环境徽章) */
+  titleTrailing?: JSX.Element;
   /** 点遮罩是否关闭(默认 true) */
   closeOnBackdrop?: boolean;
   /** 读屏角色:确认类用 alertdialog */
@@ -60,6 +62,7 @@ export function DialogFrame(props: {
       <View class="flex-row items-center gap-2">
         <If when={props.icon}>{(n) => <Icon name={n()} size={16} color={props.iconColor ?? "foreground"} />}</If>
         <Text class={`${FS.lg} min-w-0 flex-1 font-semibold text-popover-foreground line-clamp-2`}>{props.title}</Text>
+        {props.titleTrailing}
         <IconButton
           icon="x"
           label={t("import.close")}
@@ -165,7 +168,7 @@ export function Segmented<T extends string>(props: {
       <Each of={props.options} key={(o) => o.value}>
         {(o) => {
           const active = () => props.value === o().value;
-          const tone = () => (active() ? (o().color ?? "foreground") : "fg-faint");
+          const tone = () => (active() ? (o().color ?? "foreground") : "muted-foreground");
           return (
             <Toggle
               pressed={active()}
@@ -278,7 +281,7 @@ export function MaskedField(props: InputProps & { testID?: string }) {
       <TextField {...props} masked={!shown()} class="pr-8" />
       <IconButton
         icon={shown() ? "eye-off" : "eye"}
-        label={shown() ? "hide" : "show"}
+        label={shown() ? t("masked.hide") : t("masked.show")}
         onPress={() => shown.update((v) => !v)}
         size={14}
         class="absolute right-1"
@@ -287,8 +290,14 @@ export function MaskedField(props: InputProps & { testID?: string }) {
   );
 }
 
-/** 复选框(模型勾选)。 */
-export function CheckBox(props: { checked: boolean; onChange: (v: boolean) => void; label: string; testID?: string }) {
+/** 复选框(模型勾选)。`text` 为框后的文字标签,点文字也会切换(整行可点)。 */
+export function CheckBox(props: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+  text?: string;
+  testID?: string;
+}) {
   return (
     <Checkbox
       checked={props.checked}
@@ -296,10 +305,12 @@ export function CheckBox(props: { checked: boolean; onChange: (v: boolean) => vo
       accessibilityLabel={props.label}
       testID={props.testID}
       hitSlop={6}
-      class="group"
+      class={props.text ? "group flex-row items-center gap-2" : "group"}
       indicatorClass="h-4 w-4 items-center justify-center rounded-(--radius-sm) border border-input bg-background checked:border-primary checked:bg-primary"
       indicator={<Icon name="check" size={12} color="primary-foreground" class="opacity-0 group-checked:opacity-100" />}
-    />
+    >
+      {props.text ? <Text class={`${FS.sm} text-foreground`}>{props.text}</Text> : undefined}
+    </Checkbox>
   );
 }
 
@@ -344,7 +355,8 @@ export function ActionMenu(props: { trigger: JSX.Element; actions: MenuAction[];
   );
 }
 
-/** 带候选的输入框(可搜索的下拉输入):聚焦或点击时展开候选,打开时先列出全部,
+/** 带候选的输入框(可搜索的下拉输入):点右侧展开按钮或按 ↓ 时才展开候选(聚焦不展开,
+ *  免得 Tab 经过就去连实例),打开时先列出全部,
  *  开始输入后按输入过滤;↑/↓ 移动高亮,回车或点击选中,Esc 收起;仍可输入列表外的值。
  *  候选由调用方在 `onOpen` 里加载,`state` 告诉它加载中 / 失败 / 已就绪。 */
 export function SuggestField(props: {
@@ -383,19 +395,14 @@ export function SuggestField(props: {
     });
     props.onOpen?.();
   };
-  /** 选中 / Esc 收起后的一小段时间里,光标移动不算「点进输入框」 */
-  let quietUntil = 0;
-  const close = () => {
-    quietUntil = Date.now() + 250;
-    open.set(false);
-  };
+  const close = () => open.set(false);
   const choose = (v: string) => {
     props.onChange(v);
     close();
   };
   const onKey = (k: string) => {
     if (k === "escape") return close();
-    if (!open()) return show();
+    if (!open()) return k === "down" ? show() : undefined;
     const n = shown().length;
     if (n === 0) return;
     highlight.update((i) => (k === "down" ? (i + 1) % n : (i - 1 + n) % n));
@@ -409,10 +416,7 @@ export function SuggestField(props: {
         value={props.value}
         placeholder={props.placeholder}
         submitBehavior="submit"
-        onFocus={() => {
-          focused.set(true);
-          show();
-        }}
+        onFocus={() => focused.set(true)}
         onBlur={() => {
           focused.set(false);
           // 点候选时输入框先失焦:稍等,让点击先选中
@@ -420,16 +424,13 @@ export function SuggestField(props: {
             if (!focused()) open.set(false);
           }, 150);
         }}
-        // 已聚焦时再点输入框:光标移动 → 重新展开
-        onCaretMove={() => {
-          if (focused() && !open() && Date.now() > quietUntil) show();
-        }}
         onChange={({ value }) => {
           batch(() => {
             props.onChange(value);
             filter.set(value);
             highlight.set(0);
-            open.set(true);
+            // 已拉过候选才边输边过滤;没拉过不自动去连(要点展开或按 ↓)
+            if (props.state !== "idle") open.set(true);
           });
         }}
         onSubmit={() => {

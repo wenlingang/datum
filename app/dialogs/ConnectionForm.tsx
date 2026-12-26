@@ -8,11 +8,15 @@ import { type Connection, DB_KINDS, ENVS, KIND_LABEL, MCP_ACCESSES, type McpAcce
 import { activate, loadTables, saveConnection } from "../store/conns";
 import { privacy } from "../store/privacy";
 import { toast } from "../store/toast";
-import { Btn, DbIcon, envLabel, envToken, Hint, Icon, IconButton, TextField } from "../ui/kit";
+import { Btn, DbIcon, EnvBadge, envLabel, envToken, Hint, Icon, IconButton, TextField } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import {
+  autoName,
+  type ConnField,
   connectionAndPassword,
   draftFrom,
+  fieldErrors,
+  kindDefaults,
   mcpAccessFor,
   previewString,
   sslLabel,
@@ -22,7 +26,7 @@ import {
   type ConnDraft,
 } from "./connection";
 import { DialogFrame, Dropdown, Field, MaskedField, Segmented, SuggestField, SwitchField } from "./controls";
-import { ErrorBox } from "../ui/error";
+import { ErrorBox, ErrorText } from "../ui/error";
 
 const TEST_TIMEOUT_SECS = 10;
 
@@ -50,12 +54,14 @@ export function ConnectionFormDialog(props: {
   const id = props.conn?.id ?? crypto.randomUUID();
   // 表单改过:Esc / × / 点遮罩先问「放弃修改?」
   const dirty = signal(false);
+  const prod = signal(props.conn?.env === "prod");
   return (
     <DialogFrame
       open={props.open}
       onClose={props.onClose}
       dirty={dirty()}
       title={editing ? t("conn_form.edit_title") : t("conn_form.new_title")}
+      titleTrailing={prod() ? <EnvBadge env="prod" /> : undefined}
       width={600}
       testID="conn-form"
     >
@@ -66,6 +72,7 @@ export function ConnectionFormDialog(props: {
         editing={editing}
         onDone={props.onClose}
         onDirty={(v) => dirty.set(v)}
+        onProd={(v) => prod.set(v)}
       />
     </DialogFrame>
   );
@@ -78,11 +85,17 @@ function ConnectionForm(props: {
   editing: boolean;
   onDone: () => void;
   onDirty: (dirty: boolean) => void;
+  /** 环境是否为 prod(外框标题旁显示徽章) */
+  onProd: (prod: boolean) => void;
 }) {
   const initial = draftFrom(props.conn, props.database);
   const draft = signal<ConnDraft>(initial);
   const test = signal<TestStatus>({ kind: "idle" });
   const error = signal<string | null>(null);
+  /** 逐字段的校验提示(失焦或保存时算,字段一改就清掉) */
+  const errors = signal<Partial<Record<ConnField, string>>>({});
+  /** 「高级」(SSL / SSH / MCP)默认收起;编辑已开 SSH 隧道的连接时展开,免得看不到 */
+  const advanced = signal(initial.ssh);
   let attempt = 0;
   let fadeTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => {
@@ -93,9 +106,40 @@ function ConnectionForm(props: {
   const d = () => draft();
   /** 改草稿都走这里:顺带告诉外框是否与打开时不同 */
   const replace = (next: ConnDraft) => {
+    const prev = draft();
     draft.set(next);
     props.onDirty((Object.keys(initial) as (keyof ConnDraft)[]).some((k) => next[k] !== initial[k]));
+    props.onProd(next.env === "prod" && next.kind !== "sqlite");
+    // 改过的字段:旧的校验提示和保存失败都作废
+    const cur = errors();
+    const kept: Partial<Record<ConnField, string>> = {};
+    let changed = false;
+    for (const k of Object.keys(cur) as ConnField[]) {
+      if (next[k] !== prev[k] || next.kind !== prev.kind || next.ssh !== prev.ssh) changed = true;
+      else kept[k] = cur[k];
+    }
+    if (changed) errors.set(kept);
+    if (error()) error.set(null);
   };
+  /** 失焦时只校验这一格 */
+  const check = (field: ConnField) => {
+    const msg = fieldErrors(d())[field];
+    const next = { ...errors() };
+    if (msg) next[field] = msg;
+    else delete next[field];
+    errors.set(next);
+  };
+  /** 全表校验:有问题就标出来(问题在「高级」里时展开它),返回是否通过 */
+  const checkAll = (): boolean => {
+    const all = fieldErrors(d());
+    errors.set(all);
+    if (all.sshHost || all.sshPort) advanced.set(true);
+    return Object.keys(all).length === 0;
+  };
+  const fieldError = (field: ConnField) => (
+    <If when={errors()[field]}>{(m) => <ErrorText testID={`conn-${field}-error`} size="xs" text={m()} />}</If>
+  );
+  const defaults = () => kindDefaults(d().kind);
   const set = (patch: Partial<ConnDraft>) => replace({ ...d(), ...patch });
   // 编辑已有连接时不自动改 SSL;新建时用户手动选过也不再跟着环境 / 类型变
   let sslTouched = props.editing;
@@ -130,6 +174,7 @@ function ConnectionForm(props: {
 
   async function runTest() {
     if (test().kind === "testing") return;
+    if (!checkAll()) return;
     const mine = ++attempt;
     if (fadeTimer) clearTimeout(fadeTimer);
     let conn: Connection;
@@ -167,10 +212,13 @@ function ConnectionForm(props: {
   }
 
   function save() {
+    if (!checkAll()) return;
+    const cur = d();
+    const named = cur.name.trim() ? cur : { ...cur, name: autoName(cur) };
     let conn: Connection;
     let password: string | null;
     try {
-      ({ conn, password } = connectionAndPassword(d(), props.id, props.editing));
+      ({ conn, password } = connectionAndPassword(named, props.id, props.editing));
     } catch (e) {
       error.set(errorText(e));
       return;
@@ -184,7 +232,7 @@ function ConnectionForm(props: {
     try {
       saved = saveConnection(conn, password);
     } catch (e) {
-      toast.error(t("conn_form.save_failed", { error: errorText(e) }));
+      error.set(t("conn_form.save_failed", { error: errorText(e) }));
       return;
     }
     activate(saved.id);
@@ -306,8 +354,10 @@ function ConnectionForm(props: {
                 testID="conn-file"
                 class="flex-1"
                 value={d().filePath}
+                invalid={!!errors().filePath}
                 placeholder={t("conn_form.file_placeholder")}
                 onChange={({ value }) => set({ filePath: value })}
+                onBlur={() => check("filePath")}
               />
               <IconButton
                 icon="folder-open"
@@ -317,6 +367,7 @@ function ConnectionForm(props: {
                 class="h-8 w-8 border border-input"
               />
             </View>
+            {fieldError("filePath")}
           </Field>
         </If>
 
@@ -328,27 +379,41 @@ function ConnectionForm(props: {
               value={d().env}
               onChange={(env) => replace(withSslDefault({ ...d(), env, mcpAccess: mcpAccessFor(d().mcpAccess, env) }, sslTouched))}
             />
+            <If when={d().env === "prod"}>
+              <Hint class={FS.xs}>{t("conn_form.prod_env_hint")}</Hint>
+            </If>
           </Field>
         </If>
 
         <If when={!sqlite()}>
           <View class="flex-row gap-4">
             <Field label={t("conn_form.host")}>
-              <TextField testID="conn-host" value={d().host} placeholder="127.0.0.1" onChange={({ value }) => set({ host: value })} />
+              <TextField
+                testID="conn-host"
+                value={d().host}
+                invalid={!!errors().host}
+                placeholder="127.0.0.1"
+                onChange={({ value }) => set({ host: value })}
+                onBlur={() => check("host")}
+              />
+              {fieldError("host")}
             </Field>
             <Field label={t("conn_form.port")} class="shrink-0" style={{ width: 132 }}>
               <TextField
                 testID="conn-port"
                 value={d().port}
-                placeholder="5432"
+                invalid={!!errors().port}
+                placeholder={defaults().port}
                 keyboardType="number-pad"
                 onChange={({ value }) => set({ port: value })}
+                onBlur={() => check("port")}
               />
+              {fieldError("port")}
             </Field>
           </View>
           <View class="flex-row gap-4">
             <Field label={t("conn_form.user")}>
-              <TextField testID="conn-user" value={d().user} placeholder="postgres" onChange={({ value }) => set({ user: value })} />
+              <TextField testID="conn-user" value={d().user} placeholder={defaults().user} onChange={({ value }) => set({ user: value })} />
             </Field>
             <Field label={t("conn_form.password")}>
               <MaskedField
@@ -359,162 +424,184 @@ function ConnectionForm(props: {
               />
             </Field>
           </View>
-          <View class="flex-row gap-4">
-            <Field label={t("conn_form.database")}>
-              <SuggestField
-                testID="conn-database"
-                value={d().database}
-                placeholder="postgres"
-                onChange={(database) => set({ database })}
-                onOpen={() => void loadDatabases()}
-                items={dbList().items}
-                state={dbList().state}
-                error={dbList().error}
-                loadingText={t("conn_form.db_loading")}
-                emptyText={t("conn_form.db_none")}
-                toggleLabel={t("conn_form.db_pick")}
-              />
-            </Field>
-            <Field label={t("conn_form.ssl_mode")} class="shrink-0" style={{ width: 200 }}>
-              <Dropdown
-                testID="conn-ssl"
-                items={SSL_MODES.map((m) => ({ value: m, title: sslLabel(m) }))}
-                value={d().ssl}
-                label={sslLabel(d().ssl)}
-                accessibilityLabel={t("conn_form.ssl_mode")}
-                tooltip={d().kind === "redis" ? t("conn_form.ssl_redis_hint") : t("conn_form.ssl_hint")}
-                leading={<Icon name={d().ssl === "disable" ? "lock-open" : "lock"} size={15} color="foreground" />}
-                onChange={(m) => {
-                  sslTouched = true;
-                  set({ ssl: m as ConnDraft["ssl"] });
-                }}
-              />
-            </Field>
-          </View>
+          <Field label={t("conn_form.database")} class="">
+            <SuggestField
+              testID="conn-database"
+              value={d().database}
+              placeholder={defaults().database}
+              onChange={(database) => set({ database })}
+              onOpen={() => void loadDatabases()}
+              items={dbList().items}
+              state={dbList().state}
+              error={dbList().error}
+              loadingText={t("conn_form.db_loading")}
+              emptyText={t("conn_form.db_none")}
+              toggleLabel={t("conn_form.db_pick")}
+            />
+          </Field>
         </If>
 
+        <View class="flex-row">
+          <Btn
+            testID="conn-advanced"
+            variant="ghost"
+            small
+            icon={advanced() ? "chevron-down" : "chevron-right"}
+            label={t("conn_form.advanced")}
+            onPress={() => advanced.update((v) => !v)}
+            class="-ml-2"
+          />
+        </View>
 
-        <If when={!sqlite()}>
-          <View class="gap-3">
-            <SwitchField
-              testID="conn-ssh"
-              checked={d().ssh}
-              label={t("conn_form.ssh")}
-              onChange={(ssh) => set({ ssh })}
-            />
-            <If when={d().ssh}>
-              <View testID="conn-ssh-fields" class="gap-3 rounded-(--radius) border border-border bg-background px-3.5 py-3">
-                <View class="flex-row gap-4">
-                  <Field label={t("conn_form.ssh_host")}>
-                    <TextField
-                      testID="conn-ssh-host"
-                      value={d().sshHost}
-                      placeholder={t("conn_form.ssh_host_placeholder")}
-                      onChange={({ value }) => set({ sshHost: value })}
-                    />
-                  </Field>
-                  <Field label={t("conn_form.port")} class="shrink-0" style={{ width: 132 }}>
-                    <TextField
-                      testID="conn-ssh-port"
-                      value={d().sshPort}
-                      placeholder="22"
-                      keyboardType="number-pad"
-                      onChange={({ value }) => set({ sshPort: value })}
-                    />
-                  </Field>
-                </View>
-                <View class="flex-row gap-4">
-                  <Field label={t("conn_form.ssh_user")}>
-                    <TextField
-                      testID="conn-ssh-user"
-                      value={d().sshUser}
-                      placeholder={t("conn_form.ssh_user_placeholder")}
-                      onChange={({ value }) => set({ sshUser: value })}
-                    />
-                  </Field>
-                  <Field label={t("conn_form.ssh_auth")} class="shrink-0" style={{ width: 240 }}>
-                    <Segmented
-                      testID="conn-ssh-auth"
-                      options={SSH_AUTHS.map((a) => ({ value: a, label: sshAuthLabel(a) }))}
-                      value={d().sshAuth}
-                      onChange={(sshAuth) => set({ sshAuth })}
-                    />
-                  </Field>
-                </View>
-                <Field label={t("conn_form.ssh_proxy_jump")} class="">
-                  <TextField
-                    testID="conn-ssh-jump"
-                    value={d().sshProxyJump}
-                    placeholder={t("conn_form.ssh_proxy_jump_placeholder")}
-                    onChange={({ value }) => set({ sshProxyJump: value })}
-                  />
-                </Field>
-                <If when={d().sshAuth === "key"}>
-                  <Field label={t("conn_form.ssh_key_path")} class="">
-                    <View class="flex-row gap-2">
-                      <TextField
-                        testID="conn-ssh-key"
-                        class="flex-1"
-                        value={d().sshKeyPath}
-                        placeholder={t("conn_form.ssh_key_placeholder")}
-                        onChange={({ value }) => set({ sshKeyPath: value })}
-                      />
-                      <IconButton
-                        icon="folder-open"
-                        tooltip={t("conn_form.choose_file")}
-                        onPress={pickKey}
-                        color="foreground"
-                        class="h-8 w-8 border border-input"
-                      />
+        <If when={advanced()}>
+          <View testID="conn-advanced-fields" class="gap-4">
+            <If when={!sqlite()}>
+              <Field label={t("conn_form.ssl_mode")} class="shrink-0" style={{ width: 240 }}>
+                <Dropdown
+                  testID="conn-ssl"
+                  items={SSL_MODES.map((m) => ({ value: m, title: sslLabel(m) }))}
+                  value={d().ssl}
+                  label={sslLabel(d().ssl)}
+                  accessibilityLabel={t("conn_form.ssl_mode")}
+                  tooltip={d().kind === "redis" ? t("conn_form.ssl_redis_hint") : t("conn_form.ssl_hint")}
+                  leading={<Icon name={d().ssl === "disable" ? "lock-open" : "lock"} size={15} color="foreground" />}
+                  onChange={(m) => {
+                    sslTouched = true;
+                    set({ ssl: m as ConnDraft["ssl"] });
+                  }}
+                />
+              </Field>
+            </If>
+
+            <If when={!sqlite()}>
+              <View class="gap-3">
+                <SwitchField
+                  testID="conn-ssh"
+                  checked={d().ssh}
+                  label={t("conn_form.ssh")}
+                  onChange={(ssh) => set({ ssh })}
+                />
+                <If when={d().ssh}>
+                  <View testID="conn-ssh-fields" class="gap-3 rounded-(--radius) border border-border bg-background px-3.5 py-3">
+                    <View class="flex-row gap-4">
+                      <Field label={t("conn_form.ssh_host")}>
+                        <TextField
+                          testID="conn-ssh-host"
+                          value={d().sshHost}
+                          invalid={!!errors().sshHost}
+                          placeholder={t("conn_form.ssh_host_placeholder")}
+                          onChange={({ value }) => set({ sshHost: value })}
+                          onBlur={() => check("sshHost")}
+                        />
+                        {fieldError("sshHost")}
+                      </Field>
+                      <Field label={t("conn_form.port")} class="shrink-0" style={{ width: 132 }}>
+                        <TextField
+                          testID="conn-ssh-port"
+                          value={d().sshPort}
+                          invalid={!!errors().sshPort}
+                          placeholder="22"
+                          keyboardType="number-pad"
+                          onChange={({ value }) => set({ sshPort: value })}
+                          onBlur={() => check("sshPort")}
+                        />
+                        {fieldError("sshPort")}
+                      </Field>
                     </View>
-                  </Field>
+                    <View class="flex-row gap-4">
+                      <Field label={t("conn_form.ssh_user")}>
+                        <TextField
+                          testID="conn-ssh-user"
+                          value={d().sshUser}
+                          placeholder={t("conn_form.ssh_user_placeholder")}
+                          onChange={({ value }) => set({ sshUser: value })}
+                        />
+                      </Field>
+                      <Field label={t("conn_form.ssh_auth")} class="shrink-0" style={{ width: 240 }}>
+                        <Segmented
+                          testID="conn-ssh-auth"
+                          options={SSH_AUTHS.map((a) => ({ value: a, label: sshAuthLabel(a) }))}
+                          value={d().sshAuth}
+                          onChange={(sshAuth) => set({ sshAuth })}
+                        />
+                      </Field>
+                    </View>
+                    <Field label={t("conn_form.ssh_proxy_jump")} class="">
+                      <TextField
+                        testID="conn-ssh-jump"
+                        value={d().sshProxyJump}
+                        placeholder={t("conn_form.ssh_proxy_jump_placeholder")}
+                        onChange={({ value }) => set({ sshProxyJump: value })}
+                      />
+                    </Field>
+                    <If when={d().sshAuth === "key"}>
+                      <Field label={t("conn_form.ssh_key_path")} class="">
+                        <View class="flex-row gap-2">
+                          <TextField
+                            testID="conn-ssh-key"
+                            class="flex-1"
+                            value={d().sshKeyPath}
+                            placeholder={t("conn_form.ssh_key_placeholder")}
+                            onChange={({ value }) => set({ sshKeyPath: value })}
+                          />
+                          <IconButton
+                            icon="folder-open"
+                            tooltip={t("conn_form.choose_file")}
+                            onPress={pickKey}
+                            color="foreground"
+                            class="h-8 w-8 border border-input"
+                          />
+                        </View>
+                      </Field>
+                    </If>
+                    <If when={d().sshAuth !== "agent"}>
+                      <Field label={d().sshAuth === "key" ? t("conn_form.ssh_passphrase") : t("conn_form.ssh_password")} class="">
+                        <MaskedField
+                          testID="conn-ssh-secret"
+                          value={d().sshSecret}
+                          placeholder={
+                            props.editing
+                              ? t("conn_form.password_keep")
+                              : d().sshAuth === "key"
+                                ? t("conn_form.ssh_passphrase_none")
+                                : t("conn_form.password_none")
+                          }
+                          onChange={({ value }) => set({ sshSecret: value })}
+                        />
+                      </Field>
+                    </If>
+                    <Hint class={FS.xs}>{t("conn_form.ssh_hint")}</Hint>
+                  </View>
                 </If>
-                <If when={d().sshAuth !== "agent"}>
-                  <Field label={d().sshAuth === "key" ? t("conn_form.ssh_passphrase") : t("conn_form.ssh_password")} class="">
-                    <MaskedField
-                      testID="conn-ssh-secret"
-                      value={d().sshSecret}
-                      placeholder={
-                        props.editing
-                          ? t("conn_form.password_keep")
-                          : d().sshAuth === "key"
-                            ? t("conn_form.ssh_passphrase_none")
-                            : t("conn_form.password_none")
-                      }
-                      onChange={({ value }) => set({ sshSecret: value })}
-                    />
-                  </Field>
-                </If>
-                <Hint class={FS.xs}>{t("conn_form.ssh_hint")}</Hint>
               </View>
             </If>
-          </View>
-        </If>
 
-        {/* MCP 访问:第一期不提供 Redis;「可写(免确认)」只给本地库 */}
-        <If when={d().kind !== "redis"}>
-          <Field label={t("conn_form.mcp_access")} class="">
-            <View class="gap-1.5">
-              <Dropdown
-                testID="conn-mcp"
-                style={{ width: 240 }}
-                items={MCP_ACCESSES.filter((a) => a !== "autoWrite" || d().env === "local").map((a) => ({
-                  value: a,
-                  title: t(MCP_LABEL[a]),
-                }))}
-                value={d().mcpAccess}
-                label={t(MCP_LABEL[d().mcpAccess])}
-                accessibilityLabel={t("conn_form.mcp_access")}
-                onChange={(v) => set({ mcpAccess: mcpAccessFor(v as McpAccess, d().env) })}
-              />
-              <If when={d().env === "prod" && d().mcpAccess !== "off"}>
-                <View testID="conn-mcp-prod-warning" class="flex-row items-center gap-1.5">
-                  <Icon name="triangle-alert" size={12} color="warning" />
-                  <Text class={`${FS.xs} text-muted-foreground`}>{t("conn_form.mcp_prod_warning")}</Text>
+            {/* MCP 访问:第一期不提供 Redis;「可写(免确认)」只给本地库 */}
+            <If when={d().kind !== "redis"}>
+              <Field label={t("conn_form.mcp_access")} class="">
+                <View class="gap-1.5">
+                  <Dropdown
+                    testID="conn-mcp"
+                    style={{ width: 240 }}
+                    items={MCP_ACCESSES.filter((a) => a !== "autoWrite" || d().env === "local").map((a) => ({
+                      value: a,
+                      title: t(MCP_LABEL[a]),
+                    }))}
+                    value={d().mcpAccess}
+                    label={t(MCP_LABEL[d().mcpAccess])}
+                    accessibilityLabel={t("conn_form.mcp_access")}
+                    onChange={(v) => set({ mcpAccess: mcpAccessFor(v as McpAccess, d().env) })}
+                  />
+                  <If when={d().env === "prod" && d().mcpAccess !== "off"}>
+                    <View testID="conn-mcp-prod-warning" class="flex-row items-center gap-1.5">
+                      <Icon name="triangle-alert" size={12} color="warning" />
+                      <Text class={`${FS.xs} text-muted-foreground`}>{t("conn_form.mcp_prod_warning")}</Text>
+                    </View>
+                  </If>
                 </View>
-              </If>
-            </View>
-          </Field>
+              </Field>
+            </If>
+          </View>
         </If>
 
         <View class="flex-row items-center gap-2.5 rounded-(--radius) border border-border bg-background px-3.5 py-3">

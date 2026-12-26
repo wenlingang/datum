@@ -64,20 +64,23 @@ function ConnMenuItems(props: { conn: Connection }) {
   const c = props.conn;
   return (
     <>
+      {/* 分组:连接本身 / 导入导出 / 对比与迁移 / 删除 */}
       <MItem label={t("sidebar.edit")} onSelect={() => openConnectionForm(c)} />
       <MItem label={t("sidebar.refresh_tables")} onSelect={() => void loadTables(c.id)} />
       <MItem label={t("mask.menu")} onSelect={() => openPrivacy(c.id)} />
+      <MItem label={t("journal.menu")} onSelect={() => openJournal(c.id)} />
       <If when={supportsSql(c.kind)}>
+        <MSep />
         <MItem label={t("sidebar.import_sql")} onSelect={() => openImport(c.id)} />
         <If when={c.kind === "sqlite"}>
           <MItem label={t("sidebar.import_data")} onSelect={() => openImportData(c.id)} />
         </If>
         <MItem label={t("sidebar.export_database")} onSelect={() => void exportDatabase(c.id)} />
+        <MSep />
         <MItem label={t("sidebar.schema_diff")} onSelect={() => openSchemaDiff(c.id)} />
         <MItem label={t("sidebar.data_diff")} onSelect={() => openDataDiff(c.id)} />
         <MItem label={t("sidebar.transfer")} onSelect={() => openTransfer(c.id)} />
       </If>
-      <MItem label={t("journal.menu")} onSelect={() => openJournal(c.id)} />
       <MSep />
       <MItem label={t("sidebar.delete")} danger onSelect={() => void confirmDeleteConnection(c)} />
     </>
@@ -141,12 +144,9 @@ function Rail() {
             const lost = () => conns.state(c().id) === "lost";
             return (
               <CtxMenu trigger={
-                // 未选中:中性底 + 前景色标志;当前连接:整块主色、白色标志,左边缘一条品牌渐变竖条。
+                // 未选中:中性底 + 前景色标志;当前连接:整块主色、白色标志(选中只靠底色 + 前景色,不加竖条)。
                 // 未选中才挂 hover(nsh 里 hover 优先级高于无前缀的底色,否则会盖掉主色)
                 <View class="relative w-12 shrink-0 items-center">
-                  <If when={active()}>
-                    <View class="absolute left-0 top-1/2 -mt-2.5 h-5 w-[3px] rounded-r-full bg-linear-to-b from-primary to-ai" />
-                  </If>
                   <Button
                     onPress={() => selectConn(c().id)}
                     selected={active()}
@@ -316,7 +316,13 @@ function TablesPane(props: { conn: Connection; search: string; onSearch: (v: str
 
       {/* 库切换(SQLite 没有库的概念) */}
       <If when={conn().kind !== "sqlite"}>
-        <View class="shrink-0 gap-1.5 px-2 pb-1.5">
+        <View
+          class="shrink-0 gap-1.5 px-2 pb-1.5"
+          // 库列表展开时按 Esc 收起(焦点在切换按钮或列表项上都会冒泡到这里)
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && props.dbOpen) props.onDbOpen(false);
+          }}
+        >
           <Button
             onPress={() => void toggleDbList()}
             testID="db-switcher"
@@ -408,30 +414,38 @@ function TablesPane(props: { conn: Connection; search: string; onSearch: (v: str
             const active = () => activeTable() === name();
             return (
               <CtxMenu trigger={
-                <Button
-                  onPress={() => openTable(conn().id, name())}
-                  selected={active()}
-                  accessibilityLabel={name()}
-                  class="relative h-[30px] flex-row items-center gap-2 rounded-(--radius) pl-3 pr-2.5"
-                  classList={{ "bg-sidebar-accent": active(), "hover:bg-list-hover": !active() }}
-                >
-                  <If when={active()}>
-                    <View class="absolute bottom-[5px] left-0 top-[5px] w-[3px] rounded-r-[3px] bg-linear-to-b from-primary to-ai" />
-                  </If>
-                  <View style={{ opacity: active() ? 1 : 0.72 }}>
-                    <Icon name={OBJECT_ICON[conn().kind]} size={13} color={active() ? "data" : "primary"} />
-                  </View>
-                  <MiddleEllipsis
-                    text={name()}
-                    class={`${FS.sm} font-medium ${active() ? "text-foreground" : "text-fg-soft"}`}
-                  />
-                </Button>
+                <View class="flex-row items-center gap-0.5">
+                  <Button
+                    onPress={() => openTable(conn().id, name())}
+                    selected={active()}
+                    accessibilityLabel={name()}
+                    class="relative h-[30px] min-w-0 flex-1 flex-row items-center gap-2 rounded-(--radius) pl-3 pr-2.5"
+                    classList={{ "bg-sidebar-accent": active(), "hover:bg-list-hover": !active() }}
+                  >
+                    <Icon name={OBJECT_ICON[conn().kind]} size={13} color={active() ? "foreground" : "muted-foreground"} />
+                    <MiddleEllipsis
+                      text={name()}
+                      class={`${FS.sm} font-medium ${active() ? "text-foreground" : "text-fg-soft"}`}
+                    />
+                  </Button>
+                  {/* 键盘 / 读屏也能打开表菜单(与右键同一份) */}
+                  <DropMenu
+                    testID={`table-actions:${name()}`}
+                    trigger={<IconButton small icon="ellipsis" tooltip={t("sidebar.table_actions", { table: name() })} />}
+                  >
+                    <TableMenuItems connId={conn().id} kind={conn().kind} table={name()} />
+                  </DropMenu>
+                </View>
               }>
                 <TableMenuItems connId={conn().id} kind={conn().kind} table={name()} />
               </CtxMenu>
             );
           }}
         </List>
+        {/* 库列表展开时点下方表列表区域即收起 */}
+        <If when={props.dbOpen}>
+          <View testID="db-list-dismiss" class="absolute inset-0" onPress={() => props.onDbOpen(false)} />
+        </If>
       </View>
     </View>
   );

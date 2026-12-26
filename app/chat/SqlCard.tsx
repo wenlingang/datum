@@ -236,6 +236,7 @@ export function SqlCard(props: {
           testID={`sql-run-${props.cardKey}`}
           variant={destructive() ? "danger" : "primary"}
           icon="play"
+          loading={run().kind === "running"}
           label={
             run().kind === "running"
               ? t("sql_card.running")
@@ -271,8 +272,8 @@ export function SqlCard(props: {
         <If when={destructive() && run().kind === "idle"}>
           <View class="flex-1" />
           <View class="flex-row items-center gap-1">
-            <Icon name="triangle-alert" size={12} color="negative" />
-            <Text class={`${FS.xs} text-negative`}>{t("sql_card.destructive")}</Text>
+            <Icon name="triangle-alert" size={12} color="destructive" />
+            <Text class={`${FS.xs} text-destructive`}>{t("sql_card.destructive")}</Text>
           </View>
         </If>
       </View>

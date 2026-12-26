@@ -3,6 +3,7 @@
 // 行操作(取消 / 终止会话、KILL、VACUUM)与整库操作(SQLite VACUUM / ANALYZE)都先弹确认框。
 
 import { cleanup, Clipboard, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { Tab, Tabs } from "nsh/base";
 import { t } from "nsh/i18n";
 import { askAiReviewSql } from "../chat/index";
 import { db, errorText, sql as sqlNative } from "../lib/native";
@@ -202,13 +203,13 @@ function Table(props: { r: DiagResult; section: DiagSection; connId: string; kin
             {(row) => (
               <View class="flex-row items-start gap-3 border-b border-hairline px-3 py-1 hover:bg-list-hover">
                 <If when={hasActions()}>
-                  <View class={`${actionsWidth()} flex-row gap-1`}>
+                  <View class={`${actionsWidth()} flex-row gap-3`}>
                     <Each of={props.section.rowActions}>
                       {(a) => (
                         <Btn
                           testID={`diag-${a()}`}
                           small
-                          variant="ghost"
+                          variant={a() === "terminate" || a() === "kill" ? "danger-ghost" : "outline"}
                           icon={ACTION_ICON[a()]}
                           label={t(`diag.action.${a()}`)}
                           onPress={() =>
@@ -422,31 +423,33 @@ export function Diagnostics(props: { connId: string }) {
           />
         </View>
         <Scroll horizontal class="shrink-0">
-          <View class="flex-row gap-1 border-b border-border">
+          <Tabs
+            testID="diag-tabs"
+            class="flex-row items-center gap-1 py-1"
+            indicatorClass="inset-y-1 rounded-(--radius) bg-raised"
+          >
             <Each of={sections}>
-              {(s) => (
-                <View
-                  testID={`diag-tab-${s().key}`}
-                  class="relative -mb-px px-3 py-1.5"
-                  onPress={() => select(s().key)}
-                >
-                  {/* 选中下划线:与主标签栏一致的品牌渐变 */}
-                  <If when={active() === s().key}>
-                    <View class="pointer-events-none absolute bottom-0 left-0 right-0 h-0.5 bg-linear-to-r from-primary to-ai" />
-                  </If>
-                  <Text
-                    class={`${FS.sm} font-medium`}
-                    classList={{
-                      "text-foreground": active() === s().key,
-                      "text-muted-foreground": active() !== s().key,
-                    }}
+              {(s) => {
+                const on = () => active() === s().key;
+                return (
+                  <Tab
+                    testID={`diag-tab-${s().key}`}
+                    selected={on()}
+                    onPress={() => select(s().key)}
+                    class="h-7 flex-row items-center rounded-(--radius) px-3"
+                    classList={{ "hover:bg-list-hover": !on() }}
                   >
-                    {tDyn(`diag.section.${s().key}`)}
-                  </Text>
-                </View>
-              )}
+                    <Text
+                      class={`${FS.sm} font-medium`}
+                      classList={{ "text-foreground": on(), "text-muted-foreground": !on() }}
+                    >
+                      {tDyn(`diag.section.${s().key}`)}
+                    </Text>
+                  </Tab>
+                );
+              }}
             </Each>
-          </View>
+          </Tabs>
         </Scroll>
       </View>
 

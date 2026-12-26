@@ -2,7 +2,8 @@
 // 右边是让目标库与源库一致的迁移脚本(删除类语句已注释),可复制或在目标库的编辑器里打开再执行。
 
 import { Clipboard, Scroll, signal, Text, View } from "nsh";
-import { Editor, Toggle, ToggleGroup } from "nsh/base";
+import { Editor } from "nsh/base";
+import { Dropdown } from "../dialogs/controls";
 import { t } from "nsh/i18n";
 import { connLabel } from "../chat/actions";
 import { db, errorText } from "../lib/native";
@@ -85,25 +86,23 @@ export function SchemaDiff(props: { connId: string }) {
           <View class="flex-row flex-wrap items-center gap-1.5">
             <Text class={`${FS.xs} text-muted-foreground`}>{t("sdiff.target")}</Text>
             <If when={candidates().length > 0} else={<Hint class={FS.xs}>{t("sdiff.no_candidates")}</Hint>}>
-              <ToggleGroup class="flex-row flex-wrap items-center gap-1.5">
-                <Each of={candidates()} key={(c) => c.id}>
-                  {(c) => (
-                    <Toggle
-                      testID={`sdiff-target:${c().name}`}
-                      pressed={targetId() === c().id}
-                      onChange={() => {
-                        targetId.set(c().id);
-                        report.set(null);
-                      }}
-                      accessibilityLabel={connLabel(c())}
-                      class="h-7 flex-row items-center gap-1.5 rounded-(--radius) border border-border px-2.5 hover:bg-list-hover aria-pressed:border-primary aria-pressed:bg-selection"
-                    >
-                      <Text class={`${FS.sm} text-foreground`}>{connLabel(c())}</Text>
-                      <EnvBadge env={c().env} />
-                    </Toggle>
-                  )}
-                </Each>
-              </ToggleGroup>
+              <Dropdown
+                testID="sdiff-target"
+                small
+                items={candidates().map((c) => ({ value: c.id, title: connLabel(c), leading: () => <DbIcon kind={c.kind} size={13} /> }))}
+                value={targetId()}
+                label={target() ? connLabel(target()!) : ""}
+                placeholder={t("sdiff.pick_target")}
+                leading={target() ? <DbIcon kind={target()!.kind} size={13} /> : undefined}
+                accessibilityLabel={t("sdiff.target")}
+                disabled={busy()}
+                onChange={(v) => {
+                  targetId.set(v);
+                  report.set(null);
+                }}
+                style={{ width: 200 }}
+              />
+              <If when={target()}>{(c) => <EnvBadge env={c().env} />}</If>
             </If>
           </View>
           <View class="flex-1" />

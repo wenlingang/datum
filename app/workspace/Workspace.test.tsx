@@ -95,7 +95,7 @@ test("AI 对话工作台:对话铺满主区域、侧栏保留;再按一次或 �
   // 标签页区域与右侧面板收起,侧栏还在
   expect(app.shows("id:ai-panel")).toBe(false);
   expect(app.shows("id:table-search")).toBe(true);
-  expect(app.shows("text:Exit Full Screen")).toBe(true);
+  expect(app.shows("text:Back to Side Panel")).toBe(true);
   await app.press("id:ai-fullscreen");
   await app.waitFor("id:ai-workbench", { state: "gone" });
   // 退出后 AI 面板仍在右侧
@@ -112,10 +112,11 @@ test("结构对比:roastery 对比 shop,列出差异并生成迁移脚本", asyn
   await app.press("id:rail-c-roastery");
   await app.waitFor("label:products");
   await app.press("label:Connection Actions");
-  await app.press("label:Compare Schema");
+  await app.press("label:Compare Schema…");
   await app.waitFor("id:schema-diff");
   expect(app.enabled("id:sdiff-run")).toBe(false);
-  await app.press("id:sdiff-target:shop");
+  await app.press("id:sdiff-target");
+  await app.press("text:shop >> nth=-1");
   await app.press("id:sdiff-run");
   await app.waitFor("id:sdiff-summary", { timeout: 10_000 });
   // roastery 的表在 shop 里都没有;shop 独有的 items 只会生成注释掉的 DROP

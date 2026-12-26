@@ -31,7 +31,7 @@ import { openQueryOn } from "../tab";
 import { type AlterState, type ImpactState, modelOf, refresh, type RiskGate } from "../tab/model";
 import { RiskGateDialog } from "../tab/RiskDialog";
 import { ErrorText } from "../ui/error";
-import { Btn, color, Icon, IconButton, SectionLabel, TextField, tip, Loading } from "../ui/kit";
+import { Btn, Icon, IconButton, SectionLabel, TextField, tip, Loading } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import { closeTestData, showTestData, testDataTarget } from "./ops";
 
@@ -610,9 +610,16 @@ function TestDataForm(props: { connId: string; table: string }) {
 
               <If when={report()}>
                 {(r) => (
-                  <View class="rounded-(--radius-lg) px-3 py-2.5" style={{ backgroundColor: color(r().ok ? "selection" : "deleted") }}>
-                    <If when={r().ok} else={<ErrorText testID="testdata-report" text={r().text} />}>
-                      <Text testID="testdata-report" class={`${FS.sm} text-foreground`}>
+                  // 中性底色 + 状态图标(成功 circle-check / 失败 circle-alert),不借用选中色、删除行色
+                  <View class="flex-row items-start gap-2 rounded-(--radius-lg) border border-border bg-muted px-3 py-2.5">
+                    <Icon
+                      name={r().ok ? "circle-check" : "circle-alert"}
+                      size={14}
+                      color={r().ok ? "success" : "negative"}
+                      class="mt-0.5 shrink-0"
+                    />
+                    <If when={r().ok} else={<ErrorText testID="testdata-report" text={r().text} class="min-w-0 flex-1" />}>
+                      <Text testID="testdata-report" class={`${FS.sm} min-w-0 flex-1 text-foreground`}>
                         {r().text}
                       </Text>
                     </If>

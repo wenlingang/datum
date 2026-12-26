@@ -134,6 +134,7 @@ export function UpdatePill() {
                     testID="update-full-notes"
                     variant="ghost"
                     small
+                    icon="file-text"
                     label={t("workspace.update_full_notes")}
                     onPress={() => void openUrl(releasePage(u().version)).catch(() => {})}
                   />

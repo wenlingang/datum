@@ -155,9 +155,9 @@ chat:
     zh-CN: 打开设置
     zh-TW: 開啟設定
   bound_notice:
-    en: "This conversation is bound to %{label}, and SQL still runs on that connection. Clear the conversation to switch."
-    zh-CN: "对话绑定于 %{label},SQL 仍将在该连接执行;要切换请先清空对话。"
-    zh-TW: "對話已綁定至 %{label},SQL 仍會在該連線執行;若要切換請先清除對話。"
+    en: "This conversation is bound to %{label}, and SQL still runs on that connection. Start a New Chat to use another connection."
+    zh-CN: "对话绑定于 %{label},SQL 仍将在该连接执行;要换连接请点「新对话」。"
+    zh-TW: "對話已綁定至 %{label},SQL 仍會在該連線執行;若要換連線請點「新對話」。"
   empty_intro:
     en: "Generate SQL with natural language, for example:"
     zh-CN: "用自然语言生成 SQL,例如:"
@@ -306,17 +306,17 @@ chat:
     zh-CN: "回到最新消息"
     zh-TW: "回到最新訊息"
   workbench:
-    en: "Full Screen"
-    zh-CN: "全屏"
-    zh-TW: "全螢幕"
+    en: "Fill Main Area"
+    zh-CN: "铺满主区域"
+    zh-TW: "佔滿主區域"
   exit_workbench:
-    en: "Exit Full Screen"
-    zh-CN: "退出全屏"
-    zh-TW: "結束全螢幕"
+    en: "Back to Side Panel"
+    zh-CN: "收回侧栏"
+    zh-TW: "收回側欄"
   workbench_tooltip:
-    en: "AI workbench: chat fills the window — query, view results and change data in the conversation (⌘J)"
-    zh-CN: "AI 对话工作台:对话铺满窗口,在对话里查询、看结果、改数据(⌘J)"
-    zh-TW: "AI 對話工作台:對話佔滿視窗,在對話裡查詢、看結果、改資料(⌘J)"
+    en: "AI workbench: chat fills the main area — query, view results and change data in the conversation (⌘J)"
+    zh-CN: "AI 对话工作台:对话铺满主区域,在对话里查询、看结果、改数据(⌘J)"
+    zh-TW: "AI 對話工作台:對話佔滿主區域,在對話裡查詢、看結果、改資料(⌘J)"
   copy:
     en: Copy
     zh-CN: 复制

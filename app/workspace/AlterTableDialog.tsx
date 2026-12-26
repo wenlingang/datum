@@ -347,14 +347,14 @@ function AlterForm(props: { connId: string; table: string }) {
                         class="font-mono h-7 min-w-0 flex-1"
                       />
                       <If when={r().orig === null}>
-                        <Text class={`${FS["2xs"]} rounded-full border border-success px-1.5 font-bold text-success`}>
+                        <Text class={`${FS["2xs"]} rounded-full border border-border px-1.5 font-bold text-muted-foreground`}>
                           {t("alter.badge_new")}
                         </Text>
                       </If>
                       <If when={r().orig !== null && r().orig !== r().name.trim() ? r().orig : null}>
                         {(o) => (
                           <View tooltip={tip(() => t("alter.renamed_from", { name: o() }))} class="shrink-0">
-                            <Icon name="pencil" size={11} color="warning" />
+                            <Icon name="pencil" size={11} color="muted-foreground" />
                           </View>
                         )}
                       </If>
@@ -506,9 +506,9 @@ function AlterForm(props: { connId: string; table: string }) {
                 <Text
                   testID="alter-mode"
                   class={`${FS["2xs"]} rounded-full border px-1.5 font-bold`}
+                  // 徽章默认中性描边,只有「重建表」需要警示才用 warning
                   classList={{
-                    "border-border text-muted-foreground": script()?.mode === "noop",
-                    "border-success text-success": script()?.mode === "simple",
+                    "border-border text-muted-foreground": script()?.mode !== "rebuild",
                     "border-warning text-warning": script()?.mode === "rebuild",
                   }}
                 >

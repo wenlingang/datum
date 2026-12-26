@@ -502,6 +502,10 @@ tab:
     en: "Query failed"
     zh-CN: "查询出错"
     zh-TW: "查詢出錯"
+  exec_error:
+    en: "Execution failed"
+    zh-CN: "执行出错"
+    zh-TW: "執行出錯"
   query_ok_rows:
     en: "Query succeeded · %{n} rows returned"
     zh-CN: "查询成功 · 返回 %{n} 行"
@@ -573,9 +577,9 @@ grid:
     zh-CN: "复制 INSERT 语句"
     zh-TW: "複製 INSERT 陳述式"
   undo_delete:
-    en: "Undo Delete"
-    zh-CN: "撤销删除"
-    zh-TW: "復原刪除"
+    en: "Cancel Delete"
+    zh-CN: "取消删除"
+    zh-TW: "取消刪除"
   delete_row:
     en: "Delete Row"
     zh-CN: "删除行"
@@ -685,6 +689,10 @@ erd:
     en: "Fit to View"
     zh-CN: "适配视野"
     zh-TW: "符合視窗大小"
+  focus_table:
+    en: "Focus on %{table} and its related tables"
+    zh-CN: "聚焦 %{table} 及其关联表"
+    zh-TW: "聚焦 %{table} 及其關聯表"
   minimap_show:
     en: "Show Minimap"
     zh-CN: "显示小地图"
@@ -2113,6 +2121,10 @@ sdiff:
     en: Target
     zh-CN: 目标库
     zh-TW: 目標庫
+  pick_target:
+    en: Pick a connection
+    zh-CN: 选择连接
+    zh-TW: 選擇連線
   no_candidates:
     en: Add another connection of the same database type to compare with
     zh-CN: 先添加另一个同类型数据库的连接,才能对比
@@ -2306,6 +2318,10 @@ rkey:
     en: "Delete"
     zh-CN: "删除"
     zh-TW: "刪除"
+  delete_field:
+    en: "Delete Field"
+    zh-CN: "删除字段"
+    zh-TW: "刪除欄位"
   deleted:
     en: "Deleted"
     zh-CN: "已删除"

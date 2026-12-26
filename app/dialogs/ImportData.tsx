@@ -377,11 +377,11 @@ export function ImportDataView(props: { connId: string; running: Signal<boolean>
                 testID="import-data-header"
                 checked={hasHeader()}
                 label={t("import_data.has_header")}
+                text={t("import_data.has_header")}
                 onChange={(v) => {
                   if (!busy()) option(hasHeader)(v);
                 }}
               />
-              <Text class={`${FS.sm} text-foreground`}>{t("import_data.has_header")}</Text>
             </View>
           </View>
         </If>

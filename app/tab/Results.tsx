@@ -8,6 +8,7 @@ import { ReconnectHint } from "./ReconnectHint";
 import { maxRows } from "../store/prefs";
 import { shortcutLabel } from "../store/keymap";
 import { supportsSql } from "../lib/types";
+import { sql as sqlText } from "../lib/native";
 import { Btn, Dot, Hint, tip, EmptyState, Loading, Icon, SectionLabel } from "../ui/kit";
 import { FS } from "../ui/text";
 import { ResultGrid } from "./Grid";
@@ -37,6 +38,12 @@ function okSummary(m: TabModel): string {
   return `${t("tab.exec_ok")}${affected}`;
 }
 
+/** 最近一次执行的是写语句(非查询、非 Explain):失败时状态说「执行出错」而不是「查询出错」。 */
+function failedWrite(m: TabModel): boolean {
+  const last = m.lastRun();
+  return !!last && !last.explain && !sqlText.isQuery(last.sql);
+}
+
 /** 查询 tab 结果区上方的状态行。 */
 export function StatusLine(props: { m: TabModel }) {
   const m = props.m;
@@ -49,7 +56,7 @@ export function StatusLine(props: { m: TabModel }) {
       </If>
       <If when={state() === "error"}>
         <Dot color="destructive" />
-        <Text class={`${FS.xs} font-bold text-destructive`}>{t("tab.query_error")}</Text>
+        <Text class={`${FS.xs} font-bold text-destructive`}>{failedWrite(m) ? t("tab.exec_error") : t("tab.query_error")}</Text>
       </If>
       <If when={state() === "ok"}>
         <Dot color="success" />

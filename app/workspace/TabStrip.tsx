@@ -109,11 +109,6 @@ function TabItem(props: { tab: () => WorkTab }) {
       class="relative h-full shrink-0 flex-row items-center border-r border-border pr-1.5"
       classList={{ "bg-tab-active": active() }}
     >
-      {/* 选中的 tab:底部渐变下划线,与顶栏下缘的品牌渐变线同色系(主色 → AI 紫);
-          放在顶部会和顶栏那条线贴着平行,粗细颜色都不一样,显得乱 */}
-      <If when={active()}>
-        <View class="pointer-events-none absolute bottom-0 left-0 right-0 h-0.5 bg-linear-to-r from-primary to-ai" />
-      </If>
       {/* 菜单常驻,重命名只换标题区:避免选中「重命名」时卸载正在收起的菜单 */}
       <CtxMenu
         disabled={renaming()}
@@ -138,12 +133,12 @@ function TabItem(props: { tab: () => WorkTab }) {
             class="h-full flex-row items-center gap-1.5 pl-3"
           >
             <View testID={`tab-icon:${tab().title()}`}>
-              <Icon name={TAB_ICON[tab().kind]} size={14} color={active() ? "data" : "fg-faint"} />
+              <Icon name={TAB_ICON[tab().kind]} size={14} color={active() ? "foreground" : "muted-foreground"} />
             </View>
             <If
               when={renaming()}
               else={
-                // 字重不随选中变化(粗细一变宽度就变,tab 会挪位);选中靠颜色、底色和底部渐变下划线区分
+                // 字重不随选中变化(粗细一变宽度就变,tab 会挪位);选中只靠底色 + 前景色加深区分
                 <Text
                   class={`line-clamp-1 ${FS.sm} max-w-40 font-medium`}
                   classList={{ "text-foreground": active(), "text-muted-foreground": !active() }}

@@ -24,8 +24,8 @@ error_text:
 ssh:
   trust_title:
     en: Trust this SSH server?
-    zh-CN: 信任这台 SSH 跳板机?
-    zh-TW: 信任這台 SSH 跳板機?
+    zh-CN: 信任这台 SSH 主机?
+    zh-TW: 信任這台 SSH 主機?
   trust_body:
     en: "This is the first connection to %{host}. Its %{type} host key fingerprint is:\n\n%{fingerprint}\n\nCompare it with the fingerprint from the server's administrator (ssh-keygen -lf on the server's host key). Once trusted it is saved, and a changed key will be blocked."
     zh-CN: "这是首次连接 %{host},它的 %{type} 主机密钥指纹是:\n\n%{fingerprint}\n\n请与服务器管理员提供的指纹核对(在服务器上对主机密钥执行 ssh-keygen -lf)。信任后会记下来,之后指纹变了会被拦住。"
@@ -60,3 +60,12 @@ discard:
     en: Discard
     zh-CN: 放弃修改
     zh-TW: 放棄修改
+masked:
+  show:
+    en: Show
+    zh-CN: 显示
+    zh-TW: 顯示
+  hide:
+    en: Hide
+    zh-CN: 隐藏
+    zh-TW: 隱藏

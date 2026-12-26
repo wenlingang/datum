@@ -9,15 +9,12 @@ import { openSettings } from "../dialogs";
 import type { Connection } from "../lib/types";
 import { privacy, hideInDemo, toggleDemoMode } from "../store/privacy";
 import { toggleAi, toggleSidebar, workspace } from "../store/workspace";
-import { BrandLine, BrandWash, Dot, Icon, IconButton, tip, VSep } from "../ui/kit";
+import { BrandLine, BrandWash, Icon, IconButton, tip, VSep } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import { copyText } from "./ops";
-import { conns } from "../store/conns";
 
-/** 当前连接状态 → 顶栏圆点颜色(none = 选中了但从未连接)。 */
-const STATE_DOT = { connected: "success", connecting: "fg-faint", lost: "negative", none: "fg-faint" } as const;
-
-/** 面包屑里的库名:SQLite 显示文件名,Redis 显示 db 编号。 */
+/** 顶栏路径只放「库 / 表」;连接状态只在状态栏,连接名在侧栏头。
+ * 面包屑里的库名:SQLite 显示文件名,Redis 显示 db 编号。 */
 export function headDbLabel(c: Connection): string {
   if (c.kind === "sqlite") {
     const p = c.filePath ?? "";
@@ -37,17 +34,12 @@ function PathPill() {
       testID="conn-path"
       class="h-7 min-w-0 shrink flex-row items-center gap-2 overflow-hidden rounded-full border border-border bg-raised px-3"
     >
-      <Dot color={head() ? STATE_DOT[conns.state(head()!.id) ?? "none"] : "fg-faint"} />
       <If
         when={head()}
         else={<Text class={`line-clamp-1 ${FS.sm} text-muted-foreground`}>{t("workspace.not_connected")}</Text>}
       >
         {(c) => (
           <>
-            <Text class={`line-clamp-1 ${FS.sm} shrink-0 font-bold text-foreground`}>
-              {c().name}
-            </Text>
-            <Text class={`${FS.sm} text-fg-faint`}>/</Text>
             <Text class={`line-clamp-1 ${FS.xs} ${MONO} shrink text-muted-foreground`}>
               {headDbLabel(c())}
             </Text>
@@ -126,16 +118,7 @@ export function TopBar() {
             <Icon name="sparkles" size={15} color={workspace.aiOpen() ? "ai" : "foreground"} />
             <Text class={`${FS.sm} font-medium text-foreground`}>{t("workspace.ai_assistant")}</Text>
           </Toggle>
-          <View class="relative">
-            <IconButton
-              icon="settings"
-              tooltip={workspace.updateAvailable() ? t("workspace.settings_update") : t("workspace.settings")}
-              onPress={() => openSettings()}
-            />
-            <If when={workspace.updateAvailable()}>
-              <View class="pointer-events-none absolute right-1 top-1 size-1.5 rounded-full bg-negative" />
-            </If>
-          </View>
+          <IconButton icon="settings" tooltip={t("workspace.settings")} onPress={() => openSettings()} />
         </View>
       </View>
       <BrandLine />

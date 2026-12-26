@@ -337,7 +337,8 @@ export function ResultGrid(props: { m: TabModel }) {
           rowActive: "bg-list-hover",
           cell: "px-0",
           cellSelected: "bg-list-active",
-          cellActive: "bg-list-hover",
+          // 当前格(右键目标)用描边区分,不和悬停行共用 bg-list-hover
+          cellActive: "border border-primary",
           selectionFill: "bg-primary/10",
           selectionOutline: "border border-primary",
           empty: "items-center justify-center",
