@@ -4,7 +4,7 @@
 // 编辑时实时校验(json 列不合法时不能暂存),可一键格式化 / 压缩。格式化在原生侧做,
 // 键顺序与数字写法不变(JS 的 JSON.parse + stringify 会改写大数和 1.10)。
 
-import { cleanup, Clipboard, computed, Scroll, signal, Text, View } from "nsh";
+import { batch, cleanup, Clipboard, computed, Scroll, signal, Text, View } from "nsh";
 import { Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import { grid } from "../lib/native";
@@ -13,7 +13,16 @@ import { editorText } from "../ui/editor";
 import { FS } from "../ui/text";
 import { JsonTree } from "./JsonTree";
 import { ViewSwitch } from "./ui";
-import { canFilterJson, filterByJson, isJsonDoc, stageEdit, type CellDialogState, type TabModel } from "./model";
+import {
+  canFilterJson,
+  filterByJson,
+  isJsonDoc,
+  stageEdit,
+  unstageEdit,
+  viewRow,
+  type CellDialogState,
+  type TabModel,
+} from "./model";
 import { revealOpenCell } from "./mask";
 import { privacy } from "../store/privacy";
 import { isJsonType } from "./values";
@@ -49,21 +58,28 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api:
   const initial = tryFormatJson(c.value ?? "") ?? c.value ?? "";
   const draft = signal(initial);
   const base = signal(initial);
+  // NULL 单独记:编辑器里是空的,但暂存时写 NULL 而不是 '';输入任何内容即离开 NULL
+  const isNull = signal(c.value === null);
+  const baseNull = signal(isNull());
   const staged = signal(false);
+  /** 这格在模型里有暂存的修改(打开时就有,或在弹窗里暂存过):可「还原」 */
+  const hasStaged = signal(!!c.staged);
   const view = signal<"tree" | "text">(json && isJsonDoc(initial) ? "tree" : "text");
   // 编辑器不受控:用户输入只回报到 draft;格式化 JSON 等程序修改经 setValue 推回(见 ui/editor)
   const draftText = editorText(
     () => draft(),
     (v) => {
       draft.set(v);
+      // 「设为 NULL」推回的空文本不算输入
+      if (v !== "") isNull.set(false);
       staged.set(false);
     },
   );
   const copied = signal(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => timer && clearTimeout(timer));
-  const dirty = () => draft() !== base();
-  const check = computed(() => (json ? grid.jsonParse(draft()) : null));
+  const dirty = () => isNull() !== baseNull() || (!isNull() && draft() !== base());
+  const check = computed(() => (json && !isNull() ? grid.jsonParse(draft()) : null));
   const jsonError = () => {
     const r = check();
     return r && !r.ok ? r.error : null;
@@ -72,10 +88,32 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api:
 
   const stage = () => {
     if (!editable || !dirty() || blocked()) return false;
-    stageEdit(props.m, c.viewIx, c.colIx, draft());
+    stageEdit(props.m, c.viewIx, c.colIx, isNull() ? null : draft());
     base.set(draft());
+    baseNull.set(isNull());
     staged.set(true);
+    hasStaged.set(true);
     return true;
+  };
+  const setNull = () => {
+    draft.set("");
+    isNull.set(true);
+    staged.set(false);
+    view.set("text");
+  };
+  /** 丢弃这格的暂存修改(连同弹窗里没暂存的输入),编辑器回到库里的值 */
+  const revert = () => {
+    unstageEdit(props.m, c.viewIx, c.colIx);
+    const orig = viewRow(props.m, c.viewIx)?.[c.colIx] ?? null;
+    const text = tryFormatJson(orig ?? "") ?? orig ?? "";
+    batch(() => {
+      draft.set(text);
+      base.set(text);
+      isNull.set(orig === null);
+      baseNull.set(orig === null);
+      staged.set(false);
+      hasStaged.set(false);
+    });
   };
   // 只读格子里格式化 JSON 也会改 draft,那不算修改
   cleanup(props.register({ unsaved: () => editable && dirty(), stage }));
@@ -112,11 +150,11 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api:
             </Text>
           )}
         </If>
-        <If when={c.value === null}>
-          <Text class={`${FS.xs} text-fg-faint`}>(NULL)</Text>
+        <If when={isNull()}>
+          <Text testID="cell-null" class={`${FS.xs} font-semibold text-cell-null`}>NULL</Text>
         </If>
         <View class="flex-1" />
-        <If when={json}>
+        <If when={json && !isNull()}>
           <ViewSwitch
             value={view()}
             onChange={(v) => view.set(v)}
@@ -172,6 +210,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api:
             defaultValue={draftText.defaultValue}
             onChange={draftText.onChange}
             readOnly={!editable}
+            placeholder={isNull() ? (editable ? t("cell.null_placeholder") : "NULL") : null}
             language={json ? "json" : undefined}
             lineNumbers={false}
             folding={false}
@@ -184,7 +223,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api:
       <View class="shrink-0 flex-row items-center justify-between gap-3 pt-3">
         <View class="min-w-0 flex-1 flex-row items-center gap-3">
           <Text class={`${FS.xs} shrink-0 font-mono text-fg-faint`}>{t("cell.chars", { n: [...draft()].length })}</Text>
-          <If when={json}>
+          <If when={json && !isNull()}>
             <If
               when={jsonError()}
               else={
@@ -210,7 +249,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api:
           </If>
         </View>
         <View class="shrink-0 flex-row gap-2">
-          <If when={json && view() === "text"}>
+          <If when={json && view() === "text" && !isNull()}>
             <Btn
               small
               testID="cell-json-format"
@@ -236,6 +275,26 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api:
             onPress={() => void copy()}
           />
           <If when={editable}>
+            <If when={hasStaged()}>
+              <Btn
+                small
+                testID="cell-revert"
+                variant="ghost"
+                icon="rotate-ccw"
+                label={t("cell.revert")}
+                tooltip={t("cell.revert_tooltip")}
+                onPress={revert}
+              />
+            </If>
+            <Btn
+              small
+              testID="cell-set-null"
+              variant="outline"
+              label={t("cell.set_null")}
+              disabled={isNull() || !!c.notNull}
+              tooltip={c.notNull ? t("cell.not_null_tooltip") : t("cell.set_null_tooltip")}
+              onPress={setNull}
+            />
             <Btn
               small
               testID="cell-stage"

@@ -30,6 +30,8 @@ import {
 
 const fmt = (n: number) => n.toLocaleString();
 const MODES: TransferMode[] = ["create", "createOrAppend", "append", "recreate"];
+/** 表清单 + 列映射 + 脚本这一块的最小高度:矮窗口下保证列映射还有几行可见,不够时外层滚动 */
+const MAIN_MIN_H = 460;
 
 const STATUS_ICON: Record<TransferStatus, { icon: "circle-check" | "circle-x" | "loader-circle" | "clock" | "square" | "chevron-right"; color: string }> = {
   pending: { icon: "clock", color: "fg-faint" },
@@ -406,32 +408,36 @@ export function Transfer(props: { m: TransferModel }) {
   const detail = () => focusedPlan(m);
   return (
     <View testID="transfer" class="min-h-0 flex-1 bg-background">
+      {/* 顶部设置栏(含「开始」)固定;下面是滚动区:窗口够高时铺满视口(flexGrow),
+          矮窗口(900×600)下主区至少 MAIN_MIN_H 高、整体可滚,列映射行不会落到窗口外 */}
       <Setup m={m} />
-      <Summary m={m} />
-      <View class="min-h-0 flex-1 flex-row">
-        <TableList m={m} />
-        <View class="min-h-0 flex-1">
-          <If
-            when={detail()}
-            else={
-              <View class="flex-[3] items-center justify-center p-6">
-                <Hint>{m.selected().length === 0 ? t("xfer.empty") : m.planning() ? t("xfer.planning") : t("xfer.pick_table")}</Hint>
+      <Scroll class="min-h-0 flex-1" contentStyle={{ flexGrow: 1 }} testID="xfer-body">
+        <Summary m={m} />
+        <View class="flex-1 flex-row" style={{ minHeight: MAIN_MIN_H }}>
+          <TableList m={m} />
+          <View class="min-h-0 flex-1">
+            <If
+              when={detail()}
+              else={
+                <View class="flex-[3] items-center justify-center p-6">
+                  <Hint>{m.selected().length === 0 ? t("xfer.empty") : m.planning() ? t("xfer.planning") : t("xfer.pick_table")}</Hint>
+                </View>
+              }
+            >
+              {/* 换表或目标名变了就重建(输入框的草稿从新值开始) */}
+              <Each of={detail() ? [detail()!] : []} key={(x) => `${x.source}\u0000${x.target}`}>
+                {(p) => <TableDetail m={m} p={p()} />}
+              </Each>
+            </If>
+            <View class="min-h-0 flex-[2] border-t border-border">
+              <View class="h-9 shrink-0 flex-row items-center border-b border-border px-3">
+                <SectionLabel class="flex-1">{t("xfer.script")}</SectionLabel>
               </View>
-            }
-          >
-            {/* 换表或目标名变了就重建(输入框的草稿从新值开始) */}
-            <Each of={detail() ? [detail()!] : []} key={(x) => `${x.source}\u0000${x.target}`}>
-              {(p) => <TableDetail m={m} p={p()} />}
-            </Each>
-          </If>
-          <View class="min-h-0 flex-[2] border-t border-border">
-            <View class="h-9 shrink-0 flex-row items-center border-b border-border px-3">
-              <SectionLabel class="flex-1">{t("xfer.script")}</SectionLabel>
+              <Editor testID="xfer-sql" class="flex-1 bg-editor" value={m.plan()?.sql ?? ""} readOnly language="sql" fontSize={13} softWrap />
             </View>
-            <Editor testID="xfer-sql" class="flex-1 bg-editor" value={m.plan()?.sql ?? ""} readOnly language="sql" fontSize={13} softWrap />
           </View>
         </View>
-      </View>
+      </Scroll>
       <ConfirmStart m={m} />
     </View>
   );

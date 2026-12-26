@@ -158,6 +158,8 @@ export function Toolbar(props: { m: TabModel }) {
           label={t("toolbar.explain")}
           kbd={shortcutLabel("tab::Explain")}
           tooltip={t("toolbar.explain_tooltip")}
+          // 执行中禁用:先返回的 EXPLAIN 会把「执行中」清掉,运行按钮又能点
+          disabled={m.running()}
           onPress={() => explain(m)}
         />
       </If>

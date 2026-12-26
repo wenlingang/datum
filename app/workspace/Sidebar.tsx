@@ -64,22 +64,26 @@ function ConnMenuItems(props: { conn: Connection }) {
   const c = props.conn;
   return (
     <>
-      {/* 分组:连接本身 / 导入导出 / 对比与迁移 / 删除 */}
+      {/* 分组:连接本身 / 隐私与记录 / 导入导出 ▸ + 对比与迁移 ▸(二级菜单) / 删除 */}
       <MItem label={t("sidebar.edit")} onSelect={() => openConnectionForm(c)} />
       <MItem label={t("sidebar.refresh_tables")} onSelect={() => void loadTables(c.id)} />
+      <MSep />
       <MItem label={t("mask.menu")} onSelect={() => openPrivacy(c.id)} />
       <MItem label={t("journal.menu")} onSelect={() => openJournal(c.id)} />
       <If when={supportsSql(c.kind)}>
         <MSep />
-        <MItem label={t("sidebar.import_sql")} onSelect={() => openImport(c.id)} />
-        <If when={c.kind === "sqlite"}>
-          <MItem label={t("sidebar.import_data")} onSelect={() => openImportData(c.id)} />
-        </If>
-        <MItem label={t("sidebar.export_database")} onSelect={() => void exportDatabase(c.id)} />
-        <MSep />
-        <MItem label={t("sidebar.schema_diff")} onSelect={() => openSchemaDiff(c.id)} />
-        <MItem label={t("sidebar.data_diff")} onSelect={() => openDataDiff(c.id)} />
-        <MItem label={t("sidebar.transfer")} onSelect={() => openTransfer(c.id)} />
+        <MSub label={t("sidebar.import_export")} testID="conn-io-menu">
+          <MItem label={t("sidebar.import_sql")} onSelect={() => openImport(c.id)} />
+          <If when={c.kind === "sqlite"}>
+            <MItem label={t("sidebar.import_data")} onSelect={() => openImportData(c.id)} />
+          </If>
+          <MItem label={t("sidebar.export_database")} onSelect={() => void exportDatabase(c.id)} />
+        </MSub>
+        <MSub label={t("sidebar.compare_migrate")} testID="conn-compare-menu">
+          <MItem label={t("sidebar.schema_diff")} onSelect={() => openSchemaDiff(c.id)} />
+          <MItem label={t("sidebar.data_diff")} onSelect={() => openDataDiff(c.id)} />
+          <MItem label={t("sidebar.transfer")} onSelect={() => openTransfer(c.id)} />
+        </MSub>
       </If>
       <MSep />
       <MItem label={t("sidebar.delete")} danger onSelect={() => void confirmDeleteConnection(c)} />

@@ -124,6 +124,8 @@ function HistoryRail() {
               testID={`ai-history-item:${h().title}`}
               role="button"
               accessibilityLabel={h().title || t("chat.untitled")}
+              accessibilityDescription={whenText(h().updatedAt)}
+              accessibilityState={{ selected: h().key === convoKey(), disabled: generating() && h().key !== convoKey() }}
               onPress={() => openConversation(h().key)}
               tooltip={generating() && h().key !== convoKey() ? tip(t("chat.busy_generating")) : undefined}
               class="flex-row items-start gap-1 rounded-(--radius) py-1.5 pl-2.5 pr-1"
@@ -141,7 +143,13 @@ function HistoryRail() {
                 </Text>
                 <Text class={`${FS.xs} text-fg-faint`}>{whenText(h().updatedAt)}</Text>
               </View>
-              <IconButton small icon="trash" tooltip={t("chat.delete_convo")} onPress={() => void removeConversation(h().key)} />
+              <IconButton
+                small
+                icon="trash"
+                tooltip={t("chat.delete_convo")}
+                label={`${t("chat.delete_convo")} ${h().title || t("chat.untitled")}`}
+                onPress={() => void removeConversation(h().key)}
+              />
             </View>
           )}
         </List>
@@ -217,6 +225,8 @@ function Welcome(props: { canAsk: boolean; setup: string | null }) {
               testID={`ai-suggestion-${i()}`}
               role="button"
               accessibilityLabel={s().title}
+              accessibilityDescription={s().prompt}
+              accessibilityState={{ disabled: !props.canAsk }}
               onPress={() => props.canAsk && sendText(s().prompt)}
               class="min-w-[150px] flex-1 basis-[45%] gap-1.5 rounded-(--radius) border border-border bg-background p-3 hover:bg-list-hover"
               classList={{ "opacity-50": !props.canAsk }}

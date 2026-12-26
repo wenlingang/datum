@@ -268,6 +268,10 @@ snippets:
     zh-CN: "片段保存失败:%{error}"
     zh-TW: "片段儲存失敗:%{error}"
 history:
+  row_hint:
+    en: "Enter runs it again (or fills it into the editor for another connection); Space shows the full SQL"
+    zh-CN: "回车再次执行(其他连接的条目只填入编辑器);空格展开完整 SQL"
+    zh-TW: "Enter 再次執行(其他連線的項目只填入編輯器);空白鍵展開完整 SQL"
   undo:
     en: "Undo (%{rows} rows)"
     zh-CN: "撤销(%{rows} 行)"
@@ -349,6 +353,30 @@ cell:
     en: "Stage now, then commit all with ⌘S"
     zh-CN: "暂存后 ⌘S 一次提交"
     zh-TW: "暫存後按 ⌘S 一次提交"
+  set_null:
+    en: "Set NULL"
+    zh-CN: "设为 NULL"
+    zh-TW: "設為 NULL"
+  set_null_tooltip:
+    en: "Clear the value and save NULL (not an empty string); stage it to apply"
+    zh-CN: "清空并存为 NULL(不是空字符串),暂存后生效"
+    zh-TW: "清空並存為 NULL(不是空字串),暫存後生效"
+  not_null_tooltip:
+    en: "This column is NOT NULL"
+    zh-CN: "该列不允许 NULL"
+    zh-TW: "此欄不允許 NULL"
+  null_placeholder:
+    en: "NULL — type to enter a value"
+    zh-CN: "NULL(输入内容即改为该值)"
+    zh-TW: "NULL(輸入內容即改為該值)"
+  revert:
+    en: "Revert"
+    zh-CN: "还原"
+    zh-TW: "還原"
+  revert_tooltip:
+    en: "Discard this cell's staged change and go back to the database value"
+    zh-CN: "丢弃这格的暂存修改,回到库里的值"
+    zh-TW: "捨棄此格的暫存修改,回到資料庫中的值"
   edit_title:
     en: "Edit Cell"
     zh-CN: "编辑单元格"
@@ -454,6 +482,18 @@ tab:
     en: "Re-running current SQL…"
     zh-CN: "正在重新执行当前 SQL…"
     zh-TW: "正在重新執行目前的 SQL…"
+  refresh_busy:
+    en: "Still running — the current SQL was not re-run"
+    zh-CN: "仍在执行,当前 SQL 未重新执行"
+    zh-TW: "仍在執行,目前的 SQL 未重新執行"
+  page_total:
+    en: "· %{n} rows total"
+    zh-CN: "· 共 %{n} 行"
+    zh-TW: "· 共 %{n} 列"
+  page_total_estimate:
+    en: "· about %{n} rows"
+    zh-CN: "· 约 %{n} 行"
+    zh-TW: "· 約 %{n} 列"
   deleted_rows:
     en: "Deleted %{n} rows"
     zh-CN: "已删除 %{n} 行"
@@ -552,6 +592,18 @@ tab:
       zh-CN: "粘贴"
       zh-TW: "貼上"
 grid:
+  sort_hint:
+    en: "Sorts by this column; press again to change the order"
+    zh-CN: "按此列排序;再按一次切换顺序"
+    zh-TW: "依此欄排序;再按一次切換順序"
+  sorted_asc:
+    en: "Sorted ascending"
+    zh-CN: "升序"
+    zh-TW: "遞增排序"
+  sorted_desc:
+    en: "Sorted descending"
+    zh-CN: "降序"
+    zh-TW: "遞減排序"
   view_detail:
     en: "View Details"
     zh-CN: "查看详情"
@@ -730,6 +782,14 @@ erd:
     zh-CN: "无法创建画布"
     zh-TW: "無法建立畫布"
 rinsight:
+  view_key_hint:
+    en: "Opens the key to view and edit it"
+    zh-CN: "打开此 key 查看与编辑"
+    zh-TW: "開啟此 key 檢視與編輯"
+  toggle_prefix_hint:
+    en: "Shows or hides the sub-prefixes"
+    zh-CN: "展开或收起子前缀"
+    zh-TW: "展開或收合子前綴"
   other_children:
     en: "Others (too many distinct sub-prefixes)"
     zh-CN: "其余(子前缀太多,未细分)"
@@ -1060,6 +1120,10 @@ undo:
     zh-CN: "把这 %{rows} 行恢复成执行前的样子?之后对它们的改动会被覆盖。"
     zh-TW: "把這 %{rows} 列還原成執行前的樣子?之後對它們的變動會被覆蓋。"
 diag:
+  click_to_copy:
+    en: "Click to copy"
+    zh-CN: "点击复制"
+    zh-TW: "點擊複製"
   title:
     en: "Diagnostics"
     zh-CN: "数据库诊断"

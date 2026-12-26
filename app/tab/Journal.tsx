@@ -412,6 +412,9 @@ function Row(props: { e: JournalSummary; selected: boolean; onPress: () => void 
     <View
       testID={`journal-entry:${e().id}`}
       onPress={props.onPress}
+      role="button"
+      accessibilityLabel={oneLine(e().sql)}
+      accessibilityState={{ selected: props.selected }}
       class="gap-1 border-b border-border px-4 py-2"
       classList={{ "bg-list-active": props.selected, "hover:bg-list-hover": !props.selected }}
     >

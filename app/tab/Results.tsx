@@ -266,6 +266,7 @@ export function Results(props: { m: TabModel }) {
                   icon="play"
                   label={t("plan.analyze")}
                   tooltip={t("plan.analyze_tooltip")}
+                  disabled={m.running()}
                   onPress={() => explainAnalyze(m)}
                 />
               </If>

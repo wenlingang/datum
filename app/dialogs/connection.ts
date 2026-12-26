@@ -272,3 +272,74 @@ export function sslLabel(m: SslMode): string {
       return t("conn_form.ssl_verify_full");
   }
 }
+
+/** 主机名 / 库名里像生产环境的词:prod、production、prd 作为独立片段(以 `.` `-` `_` 分隔)。 */
+const PROD_TOKEN = /(^|[.\-_])(prod|production|prd)([.\-_]|$)/i;
+
+/** 环境没选 prod,但主机、库名或连接名看起来像生产库:表单在环境控件下提醒确认(不拦保存)。 */
+export function looksLikeProd(d: ConnDraft): boolean {
+  if (d.kind === "sqlite" || d.env === "prod") return false;
+  return [d.host, d.database, d.name].some((v) => PROD_TOKEN.test(v.trim()));
+}
+
+/** 测试连接失败的类别;`other` 只显示原始报错。 */
+export type TestFailure = "auth" | "network" | "timeout" | "other";
+
+/** 认证失败:PG 28P01 / 28000(密码错、pg_hba 不放行、角色不存在),MySQL 1045,Redis WRONGPASS / NOAUTH,SSH 认证失败。 */
+const AUTH_PATTERNS = [
+  /password authentication failed/i,
+  /\b28P01\b/,
+  // 28000 / 1045 只认带上下文的写法,免得把端口号之类误判成认证失败
+  /\(28000\)|SQLSTATE\W*28000\b/i,
+  /no pg_hba\.conf entry/i,
+  /role "[^"]*" does not exist/i,
+  /access denied for user/i,
+  /\b(error|code)\W*1045\b/i,
+  /\bWRONGPASS\b/,
+  /\bNOAUTH\b/,
+  /invalid (username-)?password/i,
+  /authentication (failed|required)/i,
+  /认证失败/,
+  /認證失敗/,
+];
+
+/** 超时:后端的握手 / SSH 超时(本地化文案)、驱动的 timed out,以及表单自己的 10 秒兜底。 */
+const TIMEOUT_PATTERNS = [/timed out/i, /\btimeout\b/i, /超时/, /逾時/];
+
+/** 网络不通:拒绝连接、路由不可达、DNS 解析失败、连不上 SSH 跳板机。 */
+const NETWORK_PATTERNS = [
+  /connection refused/i,
+  /no route to host/i,
+  /network is unreachable/i,
+  /host is unreachable/i,
+  /failed to lookup address/i,
+  /nodename nor servname/i,
+  /name or service not known/i,
+  /could not resolve/i,
+  /\bdns\b/i,
+  /could not connect to the SSH server/i,
+  /无法连接 SSH 跳板机/,
+  /無法連線 SSH 跳板機/,
+];
+
+/** 按报错原文归类测试连接的失败原因(认证 → 超时 → 网络,都不像就是 other)。 */
+export function classifyTestError(raw: string): TestFailure {
+  if (AUTH_PATTERNS.some((p) => p.test(raw))) return "auth";
+  if (TIMEOUT_PATTERNS.some((p) => p.test(raw))) return "timeout";
+  if (NETWORK_PATTERNS.some((p) => p.test(raw))) return "network";
+  return "other";
+}
+
+/** 失败类别的一行说明(加粗显示在原始报错上方);`other` 没有说明。 */
+export function testFailureTitle(kind: TestFailure): string | null {
+  switch (kind) {
+    case "auth":
+      return t("conn_form.test_failed_auth");
+    case "network":
+      return t("conn_form.test_failed_network");
+    case "timeout":
+      return t("conn_form.test_failed_timeout");
+    case "other":
+      return null;
+  }
+}

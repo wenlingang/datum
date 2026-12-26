@@ -509,7 +509,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: "1".into(),
             column: "name".into(),
-            new_value: "Bobby".into(),
+            new_value: Some("Bobby".into()),
         }];
         assert_eq!(p.with_txn("t", &edits, &[]).unwrap(), 1);
         let r = p.query("t", "SELECT name FROM users WHERE id=1").unwrap();
@@ -533,14 +533,14 @@ mod tests {
                 pk_col: "id".into(),
                 pk_value: "1".into(),
                 column: "name".into(),
-                new_value: "Changed".into(),
+                new_value: Some("Changed".into()),
             },
             CellEdit {
                 table: "users".into(),
                 pk_col: "id".into(),
                 pk_value: "1".into(),
                 column: "no_such_col".into(),
-                new_value: "x".into(),
+                new_value: Some("x".into()),
             },
         ];
         assert!(p.with_txn("t", &bad, &[]).is_err());

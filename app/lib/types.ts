@@ -175,7 +175,8 @@ export interface CellEdit {
   pkCol: string;
   pkValue: string;
   column: string;
-  newValue: string;
+  /** 新值;`null` 写成 SQL NULL */
+  newValue: string | null;
 }
 
 export interface RowDelete {

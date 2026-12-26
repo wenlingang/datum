@@ -671,6 +671,10 @@ conn_form:
     en: Production — imports, edits and risky statements get the strictest review
     zh-CN: 生产环境:导入、修改和高风险语句按最严格的规则审查
     zh-TW: 正式環境:匯入、修改和高風險語句按最嚴格的規則審查
+  prod_suspect_hint:
+    en: The host or database name looks like production. If it is, set the environment to PROD
+    zh-CN: 主机或库名看起来像生产环境,如果是,请把环境设为 PROD
+    zh-TW: 主機或資料庫名稱看起來像正式環境,如果是,請把環境設為 PROD
   name_required:
     en: Please enter a name
     zh-CN: 请填写名称
@@ -699,6 +703,18 @@ conn_form:
     en: Connection Failed
     zh-CN: 连接失败
     zh-TW: 連線失敗
+  test_failed_auth:
+    en: "Authentication failed: check the user and password"
+    zh-CN: 认证失败:请检查用户名和密码
+    zh-TW: 認證失敗:請檢查使用者名稱和密碼
+  test_failed_network:
+    en: "Network unreachable: check the host, port and network or VPN"
+    zh-CN: 网络不通:请检查主机、端口和网络或 VPN
+    zh-TW: 網路不通:請檢查主機、連接埠和網路或 VPN
+  test_failed_timeout:
+    en: "Timed out: the server did not respond in time"
+    zh-CN: 连接超时:服务器没有及时响应
+    zh-TW: 連線逾時:伺服器沒有及時回應
   test_success_note:
     en: "Connection OK · took %{ms} ms"
     zh-CN: "连接正常 · 用时 %{ms} ms"

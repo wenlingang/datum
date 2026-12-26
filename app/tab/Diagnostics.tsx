@@ -11,7 +11,7 @@ import { tDyn } from "../lib/i18n";
 import type { DbKind, DiagAction, DiagResult, DiagSection } from "../lib/types";
 import { conns, loadTables, reportError } from "../store/conns";
 import { toast } from "../store/toast";
-import { Btn, EnvBadge, Hint, Icon, EmptyState, Loading, ToggleBtn } from "../ui/kit";
+import { Btn, EnvBadge, Hint, Icon, EmptyState, Loading, tip, ToggleBtn } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import { formatBytes } from "./RedisInsight";
 import { ErrorText } from "../ui/error";
@@ -240,19 +240,27 @@ function Table(props: { r: DiagResult; section: DiagSection; connId: string; kin
                   </View>
                 </If>
                 <Each of={shown()}>
-                  {(c) => (
-                    <Text
-                      class={`${FS.xs} ${colWidth(c())} ${WIDE.has(c()) ? `${MONO} line-clamp-3` : PROSE.has(c()) ? "line-clamp-3" : "line-clamp-1"} text-foreground`}
-                      classList={{
-                        "text-right": isNumeric(c()),
-                        [MONO]: isNumeric(c()),
-                        "text-warning": warn(c(), row()[idx(c())] ?? null),
-                      }}
-                      onPress={(WIDE.has(c()) || PROSE.has(c())) && row()[idx(c())] ? () => void copy(row()[idx(c())] ?? "") : undefined}
-                    >
-                      {cellText(c(), row()[idx(c())] ?? null)}
-                    </Text>
-                  )}
+                  {(c) => {
+                    // SQL / 长文本格子点一下复制:悬停给出提示,键盘可 Tab 聚焦后回车 / 空格复制
+                    const copyable = () => (WIDE.has(c()) || PROSE.has(c())) && !!row()[idx(c())];
+                    return (
+                      <Text
+                        class={`${FS.xs} ${colWidth(c())} ${WIDE.has(c()) ? `${MONO} line-clamp-3` : PROSE.has(c()) ? "line-clamp-3" : "line-clamp-1"} text-foreground`}
+                        classList={{
+                          "text-right": isNumeric(c()),
+                          [MONO]: isNumeric(c()),
+                          "text-warning": warn(c(), row()[idx(c())] ?? null),
+                        }}
+                        onPress={copyable() ? () => void copy(row()[idx(c())] ?? "") : undefined}
+                        focusable={copyable() ? true : undefined}
+                        role={copyable() ? "button" : undefined}
+                        accessibilityHint={copyable() ? t("diag.click_to_copy") : undefined}
+                        tooltip={copyable() ? tip(t("diag.click_to_copy")) : undefined}
+                      >
+                        {cellText(c(), row()[idx(c())] ?? null)}
+                      </Text>
+                    );
+                  }}
                 </Each>
               </View>
             )}

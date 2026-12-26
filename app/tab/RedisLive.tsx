@@ -88,7 +88,14 @@ function Row(props: { mode: Mode; item: RedisLiveItem; onOpen: () => void }) {
     <View
       class="min-h-[26px] flex-row items-center gap-3 border-b border-border px-3 hover:bg-list-hover"
       onPress={props.onOpen}
+      role="button"
       accessibilityLabel={`${t("rlive.view")} ${it().seq}`}
+      // 名字之后读出这条的内容:频道 + 消息 / 完整命令
+      accessibilityDescription={
+        props.mode === "pubsub"
+          ? `${it().channel} ${it().binary ? t("rlive.binary") : it().text.slice(0, ROW_CHARS)}`
+          : it().text.slice(0, ROW_CHARS)
+      }
     >
       <Text class={`${FS.xs} ${MONO} w-[92px] text-muted-foreground`}>{clock(it().time)}</Text>
       <If

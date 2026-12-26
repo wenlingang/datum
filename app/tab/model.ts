@@ -131,8 +131,13 @@ export interface CellDialogState {
   colIx: number;
   column: string;
   dataType: string | null;
+  /** 当前值:有暂存修改时是暂存的新值(可能是 NULL) */
   value: string | null;
   editable: boolean;
+  /** 这格有暂存的修改(弹窗里可「还原」) */
+  staged?: boolean;
+  /** 列声明了 NOT NULL(「设为 NULL」不可用) */
+  notNull?: boolean;
   /** 遮罩中的格子:`value` 是遮罩后的值,只读,点「显示原值」后重开 */
   masked?: MaskKind | null;
 }
@@ -161,6 +166,8 @@ export interface TabModel {
   readonly page: Signal<number>;
   /** 表浏览:当前页之后还有没有行(多读一行判断) */
   readonly hasMore: Signal<boolean>;
+  /** 表浏览:整张表的估算行数(PG reltuples / MySQL TABLE_ROWS);没有或读失败为 null */
+  readonly rowEstimate: Signal<number | null>;
   /** 非空表示处于分页浏览(仅关系库表 tab) */
   readonly browseTable: Signal<string | null>;
   /** 暂存的编辑:`主键值\0列名` → 编辑 */
@@ -287,6 +294,7 @@ export function createModel(kind: "table" | "query", connId: string, dbKind: DbK
     redisValue: signal<RedisKeyValue | null>(null),
     page: signal(0),
     hasMore: signal(false),
+    rowEstimate: signal<number | null>(null),
     browseTable: signal<string | null>(kind === "table" && supportsSql(dbKind) ? table : null),
     dirty: signal<Record<string, CellEdit>>({}),
     deletes: signal<string[]>([]),
@@ -966,6 +974,8 @@ async function runRedis(m: TabModel, cmd: string, skipHistory: boolean) {
 /** EXPLAIN 当前/选中的 SQL(纯 EXPLAIN 不执行查询)。 */
 export function explain(m: TabModel, override?: string) {
   if (!supportsSql(m.dbKind) || m.kind !== "query") return;
+  // 执行中不再发:先返回的 EXPLAIN 会把「执行中」清掉,慢的写语句还没结束运行按钮就又能点了
+  if (m.running()) return;
   const sql = override ?? sqlToRun(m);
   if (!sql.trim()) {
     m.err.set(t("tab.empty_sql"));
@@ -990,7 +1000,7 @@ export function suggestIndexes(m: TabModel, override?: string) {
 /** 对当前执行计划的语句真正执行一次(EXPLAIN ANALYZE),拿到实际耗时与行数;只对只读语句开放。 */
 export function explainAnalyze(m: TabModel) {
   const last = m.lastRun();
-  if (!last?.explain || !sqlText.isReadOnly(last.sql)) return;
+  if (m.running() || !last?.explain || !sqlText.isReadOnly(last.sql)) return;
   void runExplain(m, last.sql, true);
 }
 
@@ -1092,6 +1102,11 @@ export function cycleSort(m: TabModel, col: string) {
 /** 刷新当前 tab:表 tab 重拉结构与当前页;查询 tab 只重跑查询类语句(写语句不隐式重放)。 */
 export function refresh(m: TabModel) {
   if (m.kind === "query") {
+    // 还在执行:run 会忽略这次,不能再提示「正在重新执行」
+    if (m.running()) {
+      toast.info(t("tab.refresh_busy"));
+      return;
+    }
     const sql = sqlToRun(m);
     if (!sql.trim()) toast.info(t("tab.refreshed_tables"));
     else if (supportsSql(m.dbKind) && !sqlText.isQuery(sql)) toast.info(t("tab.refresh_skip_write"));
@@ -1170,6 +1185,8 @@ async function refreshTable(m: TabModel, table: string) {
       m.elapsedMs.set(elapsed);
       setResult(m, takePage(m, r, probe !== null));
     });
+    // 总行数估算另起一次读,不挡这一页的显示
+    void loadRowEstimate(m, table);
   } catch (e) {
     if (token !== m.token) return;
     batch(() => {
@@ -1177,6 +1194,28 @@ async function refreshTable(m: TabModel, table: string) {
       m.err.set(errorText(e));
       reportError(m.connId, e);
     });
+  }
+}
+
+/** 表浏览的总行数估算(分页旁显示「约 N 行」):只读统计信息不数表——PG `pg_class.reltuples`、
+ *  MySQL `information_schema.TABLES.TABLE_ROWS`;SQLite 没有现成的估算(数一遍大表太慢),不显示。
+ *  读不到(没 ANALYZE 过、无权限、出错)就不显示,不报错。 */
+async function loadRowEstimate(m: TabModel, table: string) {
+  let sql: string;
+  if (m.dbKind === "pg") {
+    sql = `SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass(${sqlText.literal(sqlText.ident(table, "pg"), "pg")})`;
+  } else if (m.dbKind === "mysql") {
+    sql = `SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ${sqlText.literal(table, "mysql")}`;
+  } else {
+    m.rowEstimate.set(null);
+    return;
+  }
+  try {
+    const r = await db.query(m.dbKind, m.connId, sql, 1);
+    const n = Number(r.rows[0]?.[0] ?? Number.NaN);
+    m.rowEstimate.set(Number.isFinite(n) && n > 0 ? n : null);
+  } catch {
+    m.rowEstimate.set(null);
   }
 }
 
@@ -1189,8 +1228,8 @@ function pkOfView(m: TabModel, viewIx: number): string | null {
   return row ? (row[pi] ?? "") : null;
 }
 
-/** 暂存单元格修改(视图行 + 列)。 */
-export function stageEdit(m: TabModel, viewIx: number, colIx: number, newValue: string) {
+/** 暂存单元格修改(视图行 + 列);`null` 表示设为 NULL。 */
+export function stageEdit(m: TabModel, viewIx: number, colIx: number, newValue: string | null) {
   const pk = pkCol(m);
   const table = m.table;
   const result = m.result();
@@ -1202,6 +1241,27 @@ export function stageEdit(m: TabModel, viewIx: number, colIx: number, newValue: 
   m.dirty.update((d) => ({ ...d, [dirtyKey(pkValue, column)]: { table, pkCol: pk, pkValue, column, newValue } }));
 }
 
+/** 某格暂存的修改(视图行 + 列);没有返回 undefined。 */
+export function stagedEdit(m: TabModel, viewIx: number, colIx: number): CellEdit | undefined {
+  const pkValue = pkOfView(m, viewIx);
+  const column = m.result()?.columns[colIx];
+  if (pkValue === null || column === undefined) return undefined;
+  return m.dirty()[dirtyKey(pkValue, column)];
+}
+
+/** 丢弃某格暂存的修改(弹窗「还原」)。 */
+export function unstageEdit(m: TabModel, viewIx: number, colIx: number) {
+  const pkValue = pkOfView(m, viewIx);
+  const column = m.result()?.columns[colIx];
+  if (pkValue === null || column === undefined) return;
+  const key = dirtyKey(pkValue, column);
+  m.dirty.update((d) => {
+    if (!(key in d)) return d;
+    const { [key]: _, ...rest } = d;
+    return rest;
+  });
+}
+
 /** 右键「删除行 / 撤销删除」:暂存/取消暂存该行的删除。 */
 export function toggleDelete(m: TabModel, viewIx: number) {
   const pk = pkOfView(m, viewIx);
@@ -1210,7 +1270,7 @@ export function toggleDelete(m: TabModel, viewIx: number) {
 }
 
 /** prod 连接上提交删行前的审查:把要删的行写成一条等价的 DELETE,走编辑器同一个审查框(含影响行数预估)。 */
-function gridDeleteGate(m: TabModel, table: string, pk: string, values: string[]): RiskGate {
+function gridDeleteGate(m: TabModel, table: string, pk: string, values: string[], committed: Record<string, CellEdit>): RiskGate {
   const conn = conns.get(m.connId);
   const sql = `DELETE FROM ${sqlText.ident(table, m.dbKind)} WHERE ${sqlText.ident(pk, m.dbKind)} IN (${values
     .map((v) => sqlText.literal(v, m.dbKind))
@@ -1225,28 +1285,36 @@ function gridDeleteGate(m: TabModel, table: string, pk: string, values: string[]
     relational: true,
     impacts: signal<ImpactState[]>(findings.map(() => ({ state: "loading" as const }))),
     alters: signal<AlterState[]>(findings.map(() => ({ state: "none" as const }))),
-    onConfirm: () => void commit(m, true),
+    // 审查框开着时暂存又变了(又删了别的行 / 又改了格子):不能拿这次的确认放行,按新的暂存重新审查
+    onConfirm: () => void commit(m, m.dirty() === committed && m.deletes() === values),
   };
 }
 
 /** ⌘S:一个事务里提交暂存的编辑与删除,成功后清空暂存并重查当前页。
  *  prod 连接上含删行时先弹审查框(和编辑器里写 DELETE 一样),确认后 `skipRisk` 再提交。 */
+/** 正在提交的 tab:提交期间翻页 / 刷新会把 running 清掉,单靠 running 拦不住第二次 ⌘S。 */
+const committing = new WeakSet<TabModel>();
+
 export async function commit(m: TabModel, skipRisk = false) {
   const table = m.table;
   // 上一次提交 / 读取还没结束:不重复提交
-  if (!table || m.running()) return;
-  const edits = Object.values(m.dirty());
+  if (!table || m.running() || committing.has(m)) return;
+  // 这次提交的暂存快照:成功后按它清掉已提交的条目,审查框确认时也拿它判断暂存有没有变
+  const committed = m.dirty();
+  const sentDeletes = m.deletes();
+  const edits = Object.values(committed);
   const pk = pkCol(m);
-  const deletes: RowDelete[] = pk ? m.deletes().map((v) => ({ table, pkCol: pk, pkValue: v })) : [];
+  const deletes: RowDelete[] = pk ? sentDeletes.map((v) => ({ table, pkCol: pk, pkValue: v })) : [];
   if (edits.length === 0 && deletes.length === 0) return;
   if (!skipRisk && pk && deletes.length > 0 && conns.get(m.connId)?.env === "prod") {
-    const gate = gridDeleteGate(m, table, pk, m.deletes());
+    const gate = gridDeleteGate(m, table, pk, sentDeletes, committed);
     m.risk.set(gate);
     void loadImpacts(m, gate);
     return;
   }
   const token = ++m.token;
   m.running.set(true);
+  committing.add(m);
   // 提交前把暂存的改动写成等价 SQL 抓快照:写操作记录里留痕,提交后可撤销
   const prep = await db
     .gridUndoPrepare(m.dbKind, m.connId, edits, deletes)
@@ -1259,11 +1327,20 @@ export async function commit(m: TabModel, skipRisk = false) {
   try {
     const affected = await db.commitEdits(m.dbKind, m.connId, edits, deletes);
     recordWrite({ connId: m.connId, source: "grid", sql, ok: true, affected, elapsedMs: Date.now() - started, undo: prep.undo });
+    // 已提交的暂存不论这次结果是否过期(提交期间翻页、排序、刷新都会换 token)都要清掉,否则页面回来后
+    // 它们还挂着,再按一次 ⌘S 会把同一批改动再提交一遍。只清这次发出去的(同 key 且还是同一个对象),
+    // 提交开始后新暂存 / 改过的保留
+    batch(() => {
+      m.dirty.update((d) => {
+        const next = { ...d };
+        for (const k of Object.keys(committed)) if (next[k] === committed[k]) delete next[k];
+        return next;
+      });
+      m.deletes.update((l) => l.filter((v) => !sentDeletes.includes(v)));
+    });
     if (token !== m.token) return;
     batch(() => {
       m.running.set(false);
-      m.dirty.set({});
-      m.deletes.set([]);
       m.undo.set(prep.undo.statements.length > 0 ? prep.undo : null);
     });
     if (deletes.length > 0) toast.success(t("tab.deleted_rows", { n: deletes.length }));
@@ -1277,6 +1354,8 @@ export async function commit(m: TabModel, skipRisk = false) {
       m.err.set(t("tab.commit_failed", { error: errorText(e) }));
       reportError(m.connId, e);
     });
+  } finally {
+    committing.delete(m);
   }
 }
 
@@ -1288,13 +1367,17 @@ export function openCell(m: TabModel, viewIx: number, colIx: number) {
   const row = viewRow(m, viewIx);
   if (!result || !row) return;
   const column = result.columns[colIx] ?? "";
+  // 有暂存的修改时打开暂存值:再改一次是在暂存值上改,「还原」回到库里的值
+  const staged = stagedEdit(m, viewIx, colIx);
   m.cell.set({
     viewIx,
     colIx,
     column,
     dataType: columnTypes(m)[column] ?? null,
-    value: row[colIx] ?? null,
+    value: staged ? staged.newValue : (row[colIx] ?? null),
     editable: pkCol(m) !== null && m.table !== null,
+    staged: staged !== undefined,
+    notNull: m.detail()?.columns.find((x) => x.name === column)?.notNull ?? false,
   });
 }
 

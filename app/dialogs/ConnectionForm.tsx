@@ -12,14 +12,17 @@ import { Btn, DbIcon, EnvBadge, envLabel, envToken, Hint, Icon, IconButton, Text
 import { FS, MONO } from "../ui/text";
 import {
   autoName,
+  classifyTestError,
   type ConnField,
   connectionAndPassword,
   draftFrom,
   fieldErrors,
   kindDefaults,
+  looksLikeProd,
   mcpAccessFor,
   previewString,
   sslLabel,
+  testFailureTitle,
   validate,
   withKind,
   withSslDefault,
@@ -265,10 +268,10 @@ function ConnectionForm(props: {
         return t("conn_form.test_failed");
     }
   };
-  /** 测试失败的完整报错(在底部按钮上方整段显示,不截断) */
+  /** 测试失败的完整报错(在底部按钮上方整段显示,不截断);认得出的原因(认证 / 网络 / 超时)加粗放在第一行 */
   const testError = () => {
     const s = test();
-    return s.kind === "failed" ? s.error : null;
+    return s.kind === "failed" ? { text: s.error, title: testFailureTitle(classifyTestError(s.error)) ?? undefined } : null;
   };
   const testNote = () => {
     const s = test();
@@ -385,6 +388,13 @@ function ConnectionForm(props: {
             />
             <If when={d().env === "prod"}>
               <Hint class={FS.xs}>{t("conn_form.prod_env_hint")}</Hint>
+            </If>
+            {/* 主机 / 库名像生产库但环境不是 prod:只提醒,不拦保存 */}
+            <If when={looksLikeProd(d())}>
+              <View testID="conn-prod-suspect" class="flex-row items-center gap-1.5">
+                <Icon name="info" size={12} color="warning" />
+                <Text class={`${FS.xs} text-muted-foreground`}>{t("conn_form.prod_suspect_hint")}</Text>
+              </View>
             </If>
           </Field>
         </If>
@@ -621,7 +631,7 @@ function ConnectionForm(props: {
       </If>
 
       <If when={testError()}>
-        {(e) => <ErrorBox testID="conn-test-error" mono text={e()} />}
+        {(e) => <ErrorBox testID="conn-test-error" mono title={e().title} text={e().text} />}
       </If>
 
       <View class="flex-row items-center justify-between gap-3 pt-2">

@@ -697,7 +697,7 @@ pub fn grid_statements(kind: &DbKind, edits: &[CellEdit], deletes: &[RowDelete])
                 "UPDATE {} SET {} = {} WHERE {} = {}",
                 ident(&e.table, d),
                 ident(&e.column, d),
-                literal(&e.new_value, d),
+                e.new_value.as_deref().map_or_else(|| "NULL".to_string(), |v| literal(v, d)),
                 ident(&e.pk_col, d),
                 literal(&e.pk_value, d)
             )
@@ -1498,4 +1498,46 @@ pub async fn diag_act(
     args: &[String],
 ) -> AppResult<()> {
     crate::diag::act(state, kind, id, action, args).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(new_value: Option<&str>) -> CellEdit {
+        CellEdit {
+            table: "t".into(),
+            pk_col: "id".into(),
+            pk_value: "1".into(),
+            column: "c".into(),
+            new_value: new_value.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn grid_statements_write_null_unquoted() {
+        for kind in [DbKind::Pg, DbKind::Mysql, DbKind::Sqlite] {
+            let null = grid_statements(&kind, &[edit(None)], &[]);
+            assert_eq!(null.len(), 1);
+            assert!(null[0].contains(" = NULL WHERE "), "{kind:?}: {}", null[0]);
+            let empty = grid_statements(&kind, &[edit(Some(""))], &[]);
+            assert!(empty[0].contains(" = '' WHERE "), "{kind:?}: {}", empty[0]);
+            let text = grid_statements(&kind, &[edit(Some("NULL"))], &[]);
+            assert!(text[0].contains(" = 'NULL' WHERE "), "{kind:?}: {}", text[0]);
+        }
+    }
+
+    #[test]
+    fn cell_edit_null_round_trips_json() {
+        let e: CellEdit = serde_json::from_str(
+            r#"{"table":"t","pkCol":"id","pkValue":"1","column":"c","newValue":null}"#,
+        )
+        .unwrap();
+        assert_eq!(e.new_value, None);
+        let e: CellEdit = serde_json::from_str(
+            r#"{"table":"t","pkCol":"id","pkValue":"1","column":"c","newValue":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(e.new_value.as_deref(), Some("x"));
+    }
 }

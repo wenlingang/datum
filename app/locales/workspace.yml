@@ -302,9 +302,9 @@ workspace:
     zh-TW: "有 %{staged} 個分頁存在未儲存的編輯、%{running} 個查詢正在執行,更新會重新啟動應用程式並捨棄它們。"
 sidebar:
   alter_table:
-    en: "Alter Table"
-    zh-CN: "修改表结构"
-    zh-TW: "修改資料表結構"
+    en: "Alter Table…"
+    zh-CN: "修改表结构…"
+    zh-TW: "修改資料表結構…"
   search_tables:
     en: Search tables
     zh-CN: 搜索表
@@ -362,13 +362,21 @@ sidebar:
     zh-CN: "切换到该库的连接,没有则自动新建"
     zh-TW: "切換到該資料庫的連線,沒有則自動建立"
   edit:
-    en: Edit
-    zh-CN: 编辑
-    zh-TW: 編輯
+    en: "Edit…"
+    zh-CN: "编辑…"
+    zh-TW: "編輯…"
   refresh_tables:
     en: Refresh Tables
     zh-CN: 刷新表列表
     zh-TW: 重新整理資料表清單
+  import_export:
+    en: "Import / Export"
+    zh-CN: "导入 / 导出"
+    zh-TW: "匯入 / 匯出"
+  compare_migrate:
+    en: "Compare & Migrate"
+    zh-CN: "对比与迁移"
+    zh-TW: "比對與遷移"
   import_sql:
     en: "Import Database (SQL)…"
     zh-CN: "导入数据库(SQL)…"
@@ -378,9 +386,9 @@ sidebar:
     zh-CN: "导入 CSV / JSON…"
     zh-TW: "匯入 CSV / JSON…"
   export_database:
-    en: Export Database
-    zh-CN: 导出数据库
-    zh-TW: 匯出資料庫
+    en: "Export Database…"
+    zh-CN: "导出数据库…"
+    zh-TW: "匯出資料庫…"
   schema_diff:
     en: Compare Schema…
     zh-CN: 结构对比…
@@ -422,9 +430,9 @@ sidebar:
     zh-CN: 查看建表语句
     zh-TW: 檢視建表語法
   edit_connection:
-    en: Edit Connection
-    zh-CN: 编辑连接
-    zh-TW: 編輯連線
+    en: "Edit Connection…"
+    zh-CN: "编辑连接…"
+    zh-TW: "編輯連線…"
   drop_database:
     en: "Drop Database (DROP)"
     zh-CN: "删除数据库(DROP)"
@@ -762,9 +770,9 @@ alter:
     zh-TW: "%{table} 的 rowid %{rowid} → 在 %{parent} 中找不到對應列"
 mask:
   menu:
-    en: "Data & Privacy"
-    zh-CN: "数据与隐私"
-    zh-TW: "資料與隱私"
+    en: "Data & Privacy…"
+    zh-CN: "数据与隐私…"
+    zh-TW: "資料與隱私…"
   dialog_title:
     en: "Data & Privacy · %{name}"
     zh-CN: "数据与隐私 · %{name}"

@@ -148,6 +148,11 @@ function targetEnv(): Env | null {
 /** 目标是 prod:审查从严(与编辑器一致,带 WHERE 的写语句等也要确认),「编辑器运行」不绕过编辑器的审查。 */
 const targetIsProd = () => targetEnv() === "prod";
 
+/** prod 连接上编辑器的审查门会不会拦下这段 SQL(与 tab/model.ts `run()` 的 strict 检查一致)。 */
+function editorGates(kind: DbKind, sql: string): boolean {
+  return (kind === "mysql" ? sqlNative.analyzeMysql(sql, true) : sqlNative.analyze(sql, true)).length > 0;
+}
+
 export function SqlCard(props: {
   cardKey: string;
   /** AI 生成的原文(流式期间持续增长) */
@@ -180,8 +185,11 @@ export function SqlCard(props: {
   };
   const clickInsert = () => {
     const v = value();
-    // prod:不在卡片里确认后带 confirmed 绕过,交给编辑器的审查(影响范围预估、MySQL 改表评估)
-    if (sqlNative.isReadOnly(v) || targetIsProd()) runInEditor(v, false);
+    // 只读:免确认,编辑器在只读会话里执行(由数据库兜底拒绝写入)
+    // prod 上编辑器审查会拦的(影响范围预估、MySQL 改表评估):直接交给编辑器的审查,不在卡片里先确认一遍
+    if (sqlNative.isReadOnly(v) || (targetIsProd() && editorGates(props.kind, v))) runInEditor(v, false);
+    // 其余写语句(prod 上还包括审查不拦的 BEGIN / COMMIT / SET 等):卡片确认后带 confirmed,
+    // 不会带着只读标记进只读会话;prod 上编辑器仍照常审查
     else request(true);
   };
 
@@ -382,8 +390,8 @@ function CardResult(props: { run: ReturnType<typeof cardState>["run"] }) {
 async function confirmed(req: ConfirmRequest) {
   closeConfirm();
   if (req.insert) {
-    // prod 上不跳过编辑器的审查
-    runInEditor(req.sql, !targetIsProd());
+    // 已在卡片确认:按写语句正常执行(不进只读会话);prod 上 insertAndRun 仍不跳过编辑器的审查
+    runInEditor(req.sql, true);
     return;
   }
   updateCard(req.cardKey, { run: { kind: "running" } });

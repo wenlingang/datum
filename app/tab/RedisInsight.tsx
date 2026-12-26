@@ -158,7 +158,9 @@ function KeyTable(props: {
           <View
             class="flex-row items-center gap-3 px-3 py-0.5 hover:bg-list-hover"
             onPress={() => props.onView(k())}
+            role="button"
             accessibilityLabel={k().key}
+            accessibilityHint={t("rinsight.view_key_hint")}
           >
             <Text class={`${FS.sm} ${MONO} min-w-0 flex-1 text-foreground line-clamp-1`}>{k().key}</Text>
             <If when={cluster()}>
@@ -230,7 +232,14 @@ function PrefixTree(props: { r: RedisReport }) {
               <View class="flex-row items-start gap-1" style={{ paddingLeft: lp.depth * 16 }}>
                 <View class="w-[16px] pt-0.5">
                   <If when={kids()}>
-                    <View testID={`ri-prefix-toggle:${g().name}`} onPress={() => toggle(g().name)}>
+                    <View
+                      testID={`ri-prefix-toggle:${g().name}`}
+                      onPress={() => toggle(g().name)}
+                      role="button"
+                      accessibilityLabel={label(g())}
+                      accessibilityHint={t("rinsight.toggle_prefix_hint")}
+                      accessibilityState={{ expanded: open().has(g().name) }}
+                    >
                       <Icon name={open().has(g().name) ? "chevron-down" : "chevron-right"} size={13} />
                     </View>
                   </If>

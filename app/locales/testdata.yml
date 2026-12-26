@@ -17,9 +17,9 @@ testdata:
     zh-CN: "-- 生成测试数据:向 %{table} 插入 %{count} 行(种子 %{seed})"
     zh-TW: "-- 產生測試資料:向 %{table} 插入 %{count} 列(種子 %{seed})"
   menu:
-    en: "Generate Test Data"
-    zh-CN: "生成测试数据"
-    zh-TW: "產生測試資料"
+    en: "Generate Test Data…"
+    zh-CN: "生成测试数据…"
+    zh-TW: "產生測試資料…"
   title:
     en: "Generate Test Data — %{table}"
     zh-CN: "生成测试数据 — %{table}"

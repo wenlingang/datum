@@ -122,8 +122,11 @@ function columnName(m: TabModel, col: number): string {
 
 function GridCell(props: { m: TabModel; row: number; col: number }) {
   const m = props.m;
-  // 展示值:敏感列遮罩(点过「显示原值」的格子除外)
-  const value = () => displayValue(m, props.row, props.col);
+  // 展示值:有暂存修改时显示暂存的新值(暂存的 NULL 也按 NULL 显示);敏感列遮罩(点过「显示原值」的格子除外)
+  const value = () => {
+    const s = staged();
+    return s && !masked() ? s.newValue : displayValue(m, props.row, props.col);
+  };
   const masked = () => isMaskedCell(m, props.row, props.col);
   const type = () => columnTypes(m)[columnName(m, props.col)] ?? null;
   const style = () => grid.classifyCell(value(), type());
@@ -136,10 +139,11 @@ function GridCell(props: { m: TabModel; row: number; col: number }) {
     const p = pk();
     return p !== null && m.deletes().includes(p);
   };
-  const dirty = () => {
+  const staged = () => {
     const p = pk();
-    return !deleted() && p !== null && !!m.dirty()[dirtyKey(p, columnName(m, props.col))];
+    return deleted() || p === null ? undefined : m.dirty()[dirtyKey(p, columnName(m, props.col))];
   };
+  const dirty = () => staged() !== undefined;
   const isNull = () => value() === null;
   const text = () => {
     const v = value();
@@ -188,6 +192,11 @@ function HeaderCell(props: { m: TabModel; col: number }) {
     <View
       testID={`th:${name()}`}
       onPress={() => cycleSort(m, name())}
+      // 键盘:Tab 聚焦表头,回车 / 空格切换排序(onPress);读屏读列名、当前排序与操作提示
+      role="button"
+      accessibilityLabel={name()}
+      accessibilityValue={{ text: sorted() ? t(sorted()!.desc ? "grid.sorted_desc" : "grid.sorted_asc") : "" }}
+      accessibilityHint={t("grid.sort_hint")}
       onContextMenu={(e) => showHeaderMenu(m, props.col, e.pagePosition)}
       class="flex-1 self-stretch flex-row items-center gap-1.5 px-3"
     >

@@ -624,7 +624,7 @@ impl MyPool {
                 esc_ident(&e.column),
                 esc_ident(&e.pk_col),
             );
-            tx.exec_drop(&sql, (e.new_value.as_str(), e.pk_value.as_str())).await.map_err(ederr)?;
+            tx.exec_drop(&sql, (e.new_value.as_deref(), e.pk_value.as_str())).await.map_err(ederr)?;
             n += tx.affected_rows();
         }
         for d in deletes {
@@ -721,7 +721,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: "2".into(),
             column: "name".into(),
-            new_value: "Bobby".into(),
+            new_value: Some("Bobby".into()),
         }];
         assert_eq!(pool.commit_edits("t", &edits, &[]).await.unwrap(), 1);
         let r2 = pool
