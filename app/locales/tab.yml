@@ -426,6 +426,10 @@ tab:
     en: "Deleted %{n} rows"
     zh-CN: "已删除 %{n} 行"
     zh-TW: "已刪除 %{n} 列"
+  commit_delete_rows:
+    en: "Delete %{n} rows"
+    zh-CN: "删除 %{n} 行"
+    zh-TW: "刪除 %{n} 列"
   copied:
     en: "Copied"
     zh-CN: "已复制"

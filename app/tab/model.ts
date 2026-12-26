@@ -1163,8 +1163,9 @@ export function toggleDelete(m: TabModel, viewIx: number) {
   m.deletes.update((l) => (l.includes(pk) ? l.filter((d) => d !== pk) : [...l, pk]));
 }
 
-/** ⌘S:一个事务里提交暂存的编辑与删除,成功后清空暂存并重查当前页。 */
-export async function commit(m: TabModel) {
+/** ⌘S:一个事务里提交暂存的编辑与删除,成功后清空暂存并重查当前页。
+ *  prod 连接上含删除时先过风险审查框(和在编辑器里写同样的 DELETE 一样);`reviewed` 为已在审查框里确认。 */
+export async function commit(m: TabModel, reviewed = false) {
   const table = m.table;
   if (!table) return;
   const committed = m.dirty();
@@ -1186,6 +1187,37 @@ export async function commit(m: TabModel) {
       undo: { statements: [], rows: 0, reason: errorText(e) },
     }));
   const sql = prep.statements.length > 0 ? prep.statements.join(";\n") : t("journal.grid_commit_summary", { table, edits: edits.length, deletes: deletes.length });
+  const conn = conns.get(m.connId);
+  if (!reviewed && conn?.env === "prod" && deletes.length > 0) {
+    if (token !== m.token) return;
+    m.running.set(false);
+    const relational = supportsSql(m.dbKind);
+    const strictFindings =
+      prep.statements.length > 0
+        ? m.dbKind === "mysql"
+          ? sqlText.analyzeMysql(sql, true)
+          : sqlText.analyze(sql, true)
+        : [];
+    // 等价 SQL 生成失败时也要拦:用提交摘要当作一条不预估行数的命中
+    const findings: RiskFinding[] =
+      strictFindings.length > 0
+        ? strictFindings
+        : [{ sql, level: "danger", kind: t("tab.commit_delete_rows", { n: deletes.length }) }];
+    const database = conn.kind === "sqlite" ? hideInDemo(conn.filePath ?? "") : conn.database;
+    const gate: RiskGate = {
+      findings,
+      targetLabel: conn.name,
+      database: database ? database : null,
+      relational,
+      impacts: signal<ImpactState[]>(findings.map(() => ({ state: strictFindings.length > 0 ? ("loading" as const) : ("none" as const) }))),
+      alters: signal<AlterState[]>(findings.map(() => ({ state: "none" as const }))),
+      noImpact: strictFindings.length === 0,
+      onConfirm: () => void commit(m, true),
+    };
+    m.risk.set(gate);
+    if (strictFindings.length > 0) void loadImpacts(m, gate);
+    return;
+  }
   const started = Date.now();
   try {
     const affected = await db.commitEdits(m.dbKind, m.connId, edits, deletes);
