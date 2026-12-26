@@ -91,6 +91,20 @@ test("编辑暂存后 ⌘S 一次提交", async () => {
   await app.waitUntil(() => app.texts().includes("Edited Coffee 1"), { timeout: 15000 });
 });
 
+test("单元格改完直接按 Esc:改动自动暂存,⌘S 照样提交", async () => {
+  const app = await start();
+  await app.press("id:tab:products");
+  await app.waitUntil(() => app.texts().includes("Coffee 2"), { timeout: 15000 });
+  await app.rightClick("text:Coffee 2");
+  await app.chooseMenuItem("Edit");
+  await app.waitFor("id:cell-editor");
+  await app.type("id:cell-editor", "Esc ");
+  await app.keyboard.press("Escape");
+  await app.waitFor("text:Edit Cell", { state: "gone" });
+  await app.keyboard.press("mod+s");
+  await app.waitUntil(() => app.texts().includes("Esc Coffee 2"), { timeout: 15000 });
+});
+
 test("报错可交给 AI 修复;Explain 显示执行计划并可交给 AI 解读", async () => {
   const app = await start();
   await replaceSql(app, "SELECT nme FROM products");

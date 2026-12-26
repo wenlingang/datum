@@ -1212,7 +1212,8 @@ export async function commit(m: TabModel, reviewed = false) {
       impacts: signal<ImpactState[]>(findings.map(() => ({ state: strictFindings.length > 0 ? ("loading" as const) : ("none" as const) }))),
       alters: signal<AlterState[]>(findings.map(() => ({ state: "none" as const }))),
       noImpact: strictFindings.length === 0,
-      onConfirm: () => void commit(m, true),
+      // 审查框弹出前后暂存又变了(准备期间又删了别的行):按新的暂存重新审查,不能拿这次的确认放行
+      onConfirm: () => void commit(m, m.dirty() === committed && m.deletes() === sentDeletes),
     };
     m.risk.set(gate);
     if (strictFindings.length > 0) void loadImpacts(m, gate);
