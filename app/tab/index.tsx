@@ -313,7 +313,8 @@ export function insertAndRun(sql: string, connId: string, confirmed: boolean) {
     return;
   }
   let tab: WorkTab | undefined = workspace.tabs().find((x) => x.id === workspace.activeTab()?.id);
-  if (!tab || tab.kind !== "query" || tab.connId !== connId) {
+  // 当前 tab 正在执行时也新开一个:不覆盖正在跑的语句原文,也不会因 run() 的防重直接被忽略
+  if (!tab || tab.kind !== "query" || tab.connId !== connId || modelOf(tab)?.running()) {
     // 先聚焦目标连接,newQueryTab 才会建在它下面
     activate(connId);
     tab = newQueryTab();

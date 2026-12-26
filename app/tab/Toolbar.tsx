@@ -99,34 +99,19 @@ export function Toolbar(props: { m: TabModel }) {
     >
       {/* 运行 + 行数下拉合成一个分段按钮:共用主色底和外圆角,中间一条细分隔线(以前是两个各带圆角的按钮,中间有缝) */}
       <View class="h-6 shrink-0 flex-row items-stretch overflow-hidden rounded-(--radius) bg-primary">
-        {/* 执行中:能中止的连接上运行按钮变成「停止」;不能中止的置灰,避免同一条写语句再发一次 */}
-        <If
-          when={m.running() && supportsCancel(m.dbKind)}
-          else={
-            <Button
-              testID="run"
-              tooltip={tip(t("toolbar.run_tooltip"))}
-              disabled={m.running()}
-              onPress={() => run(m)}
-              class="flex-row items-center gap-1.5 px-2 hover:bg-primary-hover active:bg-primary-active disabled:opacity-60"
-            >
-              <Icon name={m.running() ? "loader-circle" : "play"} size={13} color="primary-foreground" />
-              <Text class={`${FS.xs} font-medium text-primary-foreground`}>
-                {relational() ? t("toolbar.run_with_limit", { n: maxRows() }) : t("toolbar.run")}
-              </Text>
-            </Button>
-          }
+        <Button
+          testID="run"
+          tooltip={tip(t("toolbar.run_tooltip"))}
+          // 执行中禁用:防止慢语句没返回时再点一次,写语句跑两遍(停止用旁边独立的按钮,避免连点误触停止)
+          disabled={m.running()}
+          onPress={() => run(m)}
+          class="flex-row items-center gap-1.5 px-2 hover:bg-primary-hover active:bg-primary-active disabled:opacity-60"
         >
-          <Button
-            testID="stop"
-            tooltip={tip(t("toolbar.stop_tooltip"))}
-            onPress={() => stop(m)}
-            class="flex-row items-center gap-1.5 px-2 hover:bg-primary-hover active:bg-primary-active"
-          >
-            <Icon name="square" size={13} color="primary-foreground" />
-            <Text class={`${FS.xs} font-medium text-primary-foreground`}>{t("toolbar.stop")}</Text>
-          </Button>
-        </If>
+          <Icon name={m.running() ? "loader-circle" : "play"} size={13} color="primary-foreground" />
+          <Text class={`${FS.xs} font-medium text-primary-foreground`}>
+            {relational() ? t("toolbar.run_with_limit", { n: maxRows() }) : t("toolbar.run")}
+          </Text>
+        </Button>
         <If when={relational()}>
           <View class="my-1 w-px bg-primary-foreground/25" />
           <LimitMenu
@@ -144,6 +129,17 @@ export function Toolbar(props: { m: TabModel }) {
           />
         </If>
       </View>
+      <If when={m.running() && supportsCancel(m.dbKind)}>
+        <Btn
+          small
+          variant="outline"
+          testID="stop"
+          icon="square"
+          label={t("toolbar.stop")}
+          tooltip={t("toolbar.stop_tooltip")}
+          onPress={() => stop(m)}
+        />
+      </If>
       <If when={relational()}>
         <Btn
           small

@@ -194,7 +194,8 @@ export function closeTab(id: string) {
   dropTab(id);
 }
 
-function dropTab(id: string) {
+/** 不确认直接关闭:旧 tab 指向的对象已不存在(改表名 / Redis 改名后关旧开新),暂存编辑提交必定失败,问了也没意义。 */
+export function dropTab(id: string) {
   const all = tabs();
   const closing = all.find((t) => t.id === id);
   if (!closing) return;

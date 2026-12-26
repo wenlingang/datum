@@ -12,7 +12,7 @@ import { conns, refreshTables } from "../store/conns";
 import { hideInDemo } from "../store/privacy";
 import { recordWrite } from "../store/journal";
 import { toast } from "../store/toast";
-import { closeTab, findTableTab } from "../store/workspace";
+import { dropTab, findTableTab } from "../store/workspace";
 import { openTable } from "../tab";
 import { type AlterState, type ImpactState, modelOf, reloadAfterSchemaChange, type RiskGate } from "../tab/model";
 import { RiskGateDialog } from "../tab/RiskDialog";
@@ -271,7 +271,7 @@ function AlterForm(props: { connId: string; table: string }) {
         const opened = findTableTab(connId, props.table);
         if (opened) {
           if (name !== props.table) {
-            closeTab(opened.id);
+            dropTab(opened.id);
             openTable(connId, name);
           } else {
             const m = modelOf(opened);
