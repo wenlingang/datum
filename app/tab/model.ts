@@ -1185,8 +1185,8 @@ async function refreshTable(m: TabModel, table: string) {
       m.elapsedMs.set(elapsed);
       setResult(m, takePage(m, r, probe !== null));
     });
-    // 总行数估算另起一次读,不挡这一页的显示
-    void loadRowEstimate(m, table);
+    // 总行数估算另起一次读,不挡这一页的显示;翻页时已有估算就不再查
+    if (m.page() === 0 || m.rowEstimate() === null) void loadRowEstimate(m, table, token);
   } catch (e) {
     if (token !== m.token) return;
     batch(() => {
@@ -1200,7 +1200,7 @@ async function refreshTable(m: TabModel, table: string) {
 /** 表浏览的总行数估算(分页旁显示「约 N 行」):只读统计信息不数表——PG `pg_class.reltuples`、
  *  MySQL `information_schema.TABLES.TABLE_ROWS`;SQLite 没有现成的估算(数一遍大表太慢),不显示。
  *  读不到(没 ANALYZE 过、无权限、出错)就不显示,不报错。 */
-async function loadRowEstimate(m: TabModel, table: string) {
+async function loadRowEstimate(m: TabModel, table: string, token: number) {
   let sql: string;
   if (m.dbKind === "pg") {
     sql = `SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass(${sqlText.literal(sqlText.ident(table, "pg"), "pg")})`;
@@ -1212,10 +1212,12 @@ async function loadRowEstimate(m: TabModel, table: string) {
   }
   try {
     const r = await db.query(m.dbKind, m.connId, sql, 1);
+    // 期间又刷新过:以后发的那次为准,旧结果丢掉
+    if (token !== m.token) return;
     const n = Number(r.rows[0]?.[0] ?? Number.NaN);
     m.rowEstimate.set(Number.isFinite(n) && n > 0 ? n : null);
   } catch {
-    m.rowEstimate.set(null);
+    if (token === m.token) m.rowEstimate.set(null);
   }
 }
 
