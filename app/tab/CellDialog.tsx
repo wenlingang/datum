@@ -31,12 +31,7 @@ export function jsonErrorText(e: JsonError): string {
   return t("json.error_at", { line: e.line, column: e.column, reason });
 }
 
-function CellEditor(props: {
-  m: TabModel;
-  cell: CellDialogState;
-  /** 交出「关闭前暂存」:Esc、× 和点遮罩关闭时调用 */
-  onFlush: (flush: () => void) => void;
-}) {
+function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
   const c = props.cell;
   /** 遮罩中的格子:只读显示遮罩值,点「显示原值」后重开成原值才能修改 */
   const masked = !!c.masked;
@@ -75,9 +70,6 @@ function CellEditor(props: {
     base.set(draft());
     staged.set(true);
   };
-  // Esc、× 和点遮罩关闭时自动暂存改动(只是暂存,仍要 ⌘S 才提交),不再直接丢掉;
-  // JSON 列内容不合法时暂存不了,照旧放弃,不把人关在弹窗里
-  props.onFlush(stage);
   const copy = async () => {
     await Clipboard.writeText(draft());
     copied.set(true);
@@ -253,12 +245,7 @@ function CellEditor(props: {
 /** 单元格弹窗宿主:模型的 `cell` 非空时显示。 */
 export function CellDialog(props: { m: TabModel }) {
   const m = props.m;
-  let flush: (() => void) | null = null;
-  const close = () => {
-    flush?.();
-    flush = null;
-    m.cell.set(null);
-  };
+  const close = () => m.cell.set(null);
   return (
     <DialogFrame
       open={m.cell() !== null}
@@ -269,7 +256,7 @@ export function CellDialog(props: { m: TabModel }) {
     >
       {/* 按格子与遮罩状态重建:「显示原值」后编辑器(不受控)要换成原值 */}
       <Each of={m.cell() ? [m.cell()!] : []} key={(c) => `${c.viewIx}:${c.colIx}:${c.masked ? "m" : "v"}`}>
-        {(c) => <CellEditor m={m} cell={c()} onFlush={(f) => (flush = f)} />}
+        {(c) => <CellEditor m={m} cell={c()} />}
       </Each>
     </DialogFrame>
   );
