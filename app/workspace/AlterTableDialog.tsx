@@ -12,7 +12,7 @@ import { conns, refreshTables } from "../store/conns";
 import { hideInDemo } from "../store/privacy";
 import { recordWrite } from "../store/journal";
 import { toast } from "../store/toast";
-import { closeTab, findTableTab } from "../store/workspace";
+import { dropTab, findTableTab } from "../store/workspace";
 import { openTable } from "../tab";
 import { type AlterState, type ImpactState, modelOf, reloadAfterSchemaChange, type RiskGate } from "../tab/model";
 import { RiskGateDialog } from "../tab/RiskDialog";
@@ -76,6 +76,14 @@ function AlterForm(props: { connId: string; table: string }) {
   const violations = signal<AlterOutcome["violations"]>([]);
   const gate = signal<RiskGate | null>(null);
 
+  /** 载入完成时的方案;与当前方案不同或外键草稿填了内容 = 有未执行的修改 */
+  const baseline = signal<string | null>(null);
+  const dirty = () => {
+    const b = baseline();
+    if (b === null) return false;
+    return b !== JSON.stringify(plan()) || !!(fkCols().trim() || fkTable().trim() || fkRefCols().trim());
+  };
+
   const plan = (): AlterPlan => ({
     table: props.table,
     newName: newName().trim(),
@@ -107,6 +115,7 @@ function AlterForm(props: { connId: string; table: string }) {
         })),
       );
       fks.set(snap.fks.map((f) => ({ ...f, onDelete: f.onDelete.toUpperCase(), onUpdate: f.onUpdate.toUpperCase() })));
+      baseline.set(JSON.stringify(plan()));
       loading.set(false);
       schedulePreview();
     } catch (e) {
@@ -262,7 +271,7 @@ function AlterForm(props: { connId: string; table: string }) {
         const opened = findTableTab(connId, props.table);
         if (opened) {
           if (name !== props.table) {
-            closeTab(opened.id);
+            dropTab(opened.id);
             openTable(connId, name);
           } else {
             const m = modelOf(opened);
@@ -291,6 +300,7 @@ function AlterForm(props: { connId: string; table: string }) {
     <DialogFrame
       open
       onClose={closeAlterTable}
+      dirty={dirty()}
       title={t("alter.title", { name: props.table })}
       width={960}
       closeOnBackdrop={false}
@@ -337,14 +347,14 @@ function AlterForm(props: { connId: string; table: string }) {
                         class="font-mono h-7 min-w-0 flex-1"
                       />
                       <If when={r().orig === null}>
-                        <Text class={`${FS["2xs"]} rounded-full border border-success px-1.5 font-bold text-success`}>
+                        <Text class={`${FS["2xs"]} rounded-full border border-border px-1.5 font-bold text-muted-foreground`}>
                           {t("alter.badge_new")}
                         </Text>
                       </If>
                       <If when={r().orig !== null && r().orig !== r().name.trim() ? r().orig : null}>
                         {(o) => (
                           <View tooltip={tip(() => t("alter.renamed_from", { name: o() }))} class="shrink-0">
-                            <Icon name="pencil" size={11} color="warning" />
+                            <Icon name="pencil" size={11} color="muted-foreground" />
                           </View>
                         )}
                       </If>
@@ -496,9 +506,9 @@ function AlterForm(props: { connId: string; table: string }) {
                 <Text
                   testID="alter-mode"
                   class={`${FS["2xs"]} rounded-full border px-1.5 font-bold`}
+                  // 徽章默认中性描边,只有「重建表」需要警示才用 warning
                   classList={{
-                    "border-border text-muted-foreground": script()?.mode === "noop",
-                    "border-success text-success": script()?.mode === "simple",
+                    "border-border text-muted-foreground": script()?.mode !== "rebuild",
                     "border-warning text-warning": script()?.mode === "rebuild",
                   }}
                 >

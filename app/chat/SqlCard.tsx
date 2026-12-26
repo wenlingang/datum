@@ -6,9 +6,10 @@ import { Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import { impactRowsText } from "../lib/i18n";
 import { errorText, sql as sqlNative } from "../lib/native";
-import type { DbKind, WriteImpact } from "../lib/types";
+import type { DbKind, Env, WriteImpact } from "../lib/types";
+import { conns } from "../store/conns";
 import { toast } from "../store/toast";
-import { Btn, DbIcon, Icon } from "../ui/kit";
+import { Btn, DbIcon, EnvBadge, Icon } from "../ui/kit";
 import { editorText } from "../ui/editor";
 import { FS } from "../ui/text";
 import { executeSql, runInEditor, target, undoCard } from "./actions";
@@ -138,6 +139,20 @@ function summaryOf(statements: number) {
     : t("sql_card.ai_generated");
 }
 
+/** 卡片执行目标(会话绑定的连接,否则当前连接)的环境;找不到为 null。 */
+function targetEnv(): Env | null {
+  const to = target();
+  return to ? (conns.get(to.connId)?.env ?? null) : null;
+}
+
+/** 目标是 prod:审查从严(与编辑器一致,带 WHERE 的写语句等也要确认),「编辑器运行」不绕过编辑器的审查。 */
+const targetIsProd = () => targetEnv() === "prod";
+
+/** prod 连接上编辑器的审查门会不会拦下这段 SQL(与 tab/model.ts `run()` 的 strict 检查一致)。 */
+function editorGates(kind: DbKind, sql: string): boolean {
+  return (kind === "mysql" ? sqlNative.analyzeMysql(sql, true) : sqlNative.analyze(sql, true)).length > 0;
+}
+
 export function SqlCard(props: {
   cardKey: string;
   /** AI 生成的原文(流式期间持续增长) */
@@ -150,6 +165,7 @@ export function SqlCard(props: {
   const state = () => cardState(props.cardKey);
   // 流式期间跟随增量;结束后用户的编辑不再被覆盖
   const value = () => (props.streaming ? props.sql : (state().value ?? props.sql));
+  const copied = signal(false);
   const dirty = () => value() !== props.sql;
   const statements = () => sqlNative.statements(value()).length;
   const destructive = () => sqlNative.analyze(value()).length > 0;
@@ -163,12 +179,17 @@ export function SqlCard(props: {
       insert,
       target: props.target,
       statements: sqlNative.statements(v).length,
-      destructive: sqlNative.analyze(v).length > 0,
+      // 按目标环境审查:prod 上与编辑器同样从严,命中即按危险操作确认
+      destructive: sqlNative.analyze(v, targetIsProd()).length > 0,
     });
   };
   const clickInsert = () => {
     const v = value();
-    if (sqlNative.isReadOnly(v)) runInEditor(v, false);
+    // 只读:免确认,编辑器在只读会话里执行(由数据库兜底拒绝写入)
+    // prod 上编辑器审查会拦的(影响范围预估、MySQL 改表评估):直接交给编辑器的审查,不在卡片里先确认一遍
+    if (sqlNative.isReadOnly(v) || (targetIsProd() && editorGates(props.kind, v))) runInEditor(v, false);
+    // 其余写语句(prod 上还包括审查不拦的 BEGIN / COMMIT / SET 等):卡片确认后带 confirmed,
+    // 不会带着只读标记进只读会话;prod 上编辑器仍照常审查
     else request(true);
   };
 
@@ -223,6 +244,7 @@ export function SqlCard(props: {
           testID={`sql-run-${props.cardKey}`}
           variant={destructive() ? "danger" : "primary"}
           icon="play"
+          loading={run().kind === "running"}
           label={
             run().kind === "running"
               ? t("sql_card.running")
@@ -246,18 +268,20 @@ export function SqlCard(props: {
         <Btn
           small
           variant="ghost"
-          icon="copy"
-          label={t("sql_card.copy")}
+          icon={copied() ? "check" : "copy"}
+          label={copied() ? t("sql_card.copied") : t("sql_card.copy")}
           onPress={() => {
+            // 按钮本身变成「已复制」,不再另弹 Toast
             chatDeps.copy(value());
-            toast.success(t("sql_card.copied"));
+            copied.set(true);
+            setTimeout(() => copied.set(false), 1500);
           }}
         />
         <If when={destructive() && run().kind === "idle"}>
           <View class="flex-1" />
           <View class="flex-row items-center gap-1">
-            <Icon name="triangle-alert" size={12} color="negative" />
-            <Text class={`${FS.xs} text-negative`}>{t("sql_card.destructive")}</Text>
+            <Icon name="triangle-alert" size={12} color="destructive" />
+            <Text class={`${FS.xs} text-destructive`}>{t("sql_card.destructive")}</Text>
           </View>
         </If>
       </View>
@@ -366,6 +390,7 @@ function CardResult(props: { run: ReturnType<typeof cardState>["run"] }) {
 async function confirmed(req: ConfirmRequest) {
   closeConfirm();
   if (req.insert) {
+    // 已在卡片确认:按写语句正常执行(不进只读会话);prod 上 insertAndRun 仍不跳过编辑器的审查
     runInEditor(req.sql, true);
     return;
   }
@@ -381,6 +406,9 @@ export function SqlConfirmDialog() {
       {(req) => {
         const what = () =>
           req().statements > 1 ? t("sql_card.n_statements", { count: req().statements }) : t("sql_card.statement");
+        const env = () => targetEnv();
+        // 「破坏性」警告只说真正的破坏性语句;prod 从严多出来的写语句由下面的 prod 提示说明
+        const destructive = () => sqlNative.analyze(req().sql).length > 0;
         return (
           <ConfirmFrame
             testID="sql-confirm"
@@ -394,16 +422,24 @@ export function SqlConfirmDialog() {
             confirmVariant={req().destructive ? "danger" : "primary"}
             onConfirm={() => void confirmed(req())}
           >
-            <Text class={`${FS.sm} text-popover-foreground`}>
-              {req().insert
-                ? t("sql_card.confirm_body_insert", { target: req().target, what: what() })
-                : t("sql_card.confirm_body", { target: req().target, what: what() })}
-            </Text>
+            <View class="flex-row items-start gap-2">
+              <Text class={`${FS.sm} min-w-0 flex-1 text-popover-foreground`}>
+                {req().insert
+                  ? t("sql_card.confirm_body_insert", { target: req().target, what: what() })
+                  : t("sql_card.confirm_body", { target: req().target, what: what() })}
+              </Text>
+              <If when={env()}>{(e) => <EnvBadge env={e()} />}</If>
+            </View>
+            <If when={env() === "prod"}>
+              <Text testID="sql-confirm-prod" class={`${FS.xs} text-muted-foreground`}>
+                {t("sql_card.prod_hint")}
+              </Text>
+            </If>
             <View class="overflow-hidden rounded-(--radius) border border-border bg-editor">
               <SqlEditor value={req().sql} readOnly maxRows={16} />
             </View>
             <ImpactPreview sql={req().sql} />
-            <If when={req().destructive}>
+            <If when={destructive()}>
               <View class="flex-row items-center gap-1.5">
                 <Icon name="triangle-alert" size={14} color="destructive" />
                 <Text class={`${FS.xs} flex-1 font-bold text-destructive`}>{t("sql_card.destructive_warning")}</Text>

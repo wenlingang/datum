@@ -143,7 +143,7 @@ function Setup(props: { m: DataDiffModel }) {
                 else={
                   <If
                     when={i().uniqueKeys.length > 0}
-                    else={<Text testID="ddiff-no-key" class={`${FS.sm} text-negative`}>{t("ddiff.no_key")}</Text>}
+                    else={<ErrorText testID="ddiff-no-key" text={t("ddiff.no_key")} />}
                   >
                     <Dropdown
                       testID="ddiff-unique-key"
@@ -400,14 +400,35 @@ export function DataDiff(props: { m: DataDiffModel }) {
   return (
     <View testID="data-diff" class="min-h-0 flex-1 bg-background">
       <Setup m={m} />
-      <If when={m.error()}>{(e) => <ErrorText class="px-5 pt-3" text={e()} />}</If>
+      {/* 有结果时的报错(如生成脚本失败)放在结果上方;没有结果时报错占中间,不再同时显示空态提示 */}
+      <If when={m.report() ? m.error() : null}>{(e) => <ErrorText class="px-5 pt-3" text={e()} />}</If>
       <If
         when={m.report()}
         else={
           <View class="flex-1 items-center justify-center gap-2 p-6">
             <If
               when={m.running()}
-              else={<Hint>{keyColumns(m).length > 0 || !m.inspection() ? t("ddiff.empty") : t("ddiff.no_key_hint")}</Hint>}
+              else={
+                <If
+                  when={m.error()}
+                  else={<Hint>{keyColumns(m).length > 0 || !m.inspection() ? t("ddiff.empty") : t("ddiff.no_key_hint")}</Hint>}
+                >
+                  {(e) => (
+                    <View testID="ddiff-error" class="w-full max-w-[560px] items-center gap-2">
+                      <ErrorText class="self-stretch" text={t("ddiff.failed", { error: e() })} />
+                      <Btn
+                        testID="ddiff-retry"
+                        small
+                        variant="outline"
+                        icon="refresh-cw"
+                        label={t("ddiff.retry")}
+                        disabled={!canRun(m)}
+                        onPress={() => void runCompare(m)}
+                      />
+                    </View>
+                  )}
+                </If>
+              }
             >
               <Icon name="loader-circle" size={18} color="data" />
               <Text testID="ddiff-progress" class={`${FS.sm} text-muted-foreground`}>

@@ -11,11 +11,12 @@ import {
   FONT_FAMILIES,
   FONT_SIZES,
   FONT_WEIGHTS,
+  MAX_ROWS_CEILING,
   MAX_ROWS_OPTIONS,
   normalizeMaxRows,
   updatePrefs,
 } from "../store/prefs";
-import { checkUpdatesAndReport, requestInstall, skippedVersion, unskipVersion, updates } from "../store/update";
+import { checkUpdatesInline, requestInstall, skippedVersion, unskipVersion, updates } from "../store/update";
 import { journalSettings, saveJournalSettings } from "../store/journal";
 import { toast } from "../store/toast";
 import { Btn, color, Hint, Icon, IconButton, NavRow, SectionLabel, TextField, SearchField, type IconName } from "../ui/kit";
@@ -370,7 +371,17 @@ function ProviderDetail(props: { id: string; ctx: Ctx; onDeleted: (next: string 
     if (err) notice.set({ ok: false, text: err });
   };
 
-  function deleteProvider() {
+  async function deleteProvider() {
+    const { action } = await AlertDialog.show({
+      title: t("settings.delete_provider_title", { name: p().name }),
+      description: t("settings.delete_provider_desc", { count: p().models.filter((m) => m.enabled).length }),
+      actions: [
+        { id: "cancel", label: t("settings.delete_provider_cancel"), role: "cancel" },
+        { id: "delete", label: t("settings.delete_provider"), role: "destructive" },
+      ],
+      closeOnEscape: true,
+    });
+    if (action !== "delete") return;
     const id = p().id;
     const err = mutateAi((s) => ({ ...s, providers: s.providers.filter((x) => x.id !== id) }));
     props.onDeleted(aiSettings().providers[0]?.id ?? null);
@@ -384,8 +395,11 @@ function ProviderDetail(props: { id: string; ctx: Ctx; onDeleted: (next: string 
     newModel.set("");
   }
 
+  // 上次拉取模型时用的 Key:失焦自动拉取只在 Key 变了时触发
+  let fetchedKey = p().apiKey.trim();
   async function fetchModels() {
     const provider = p();
+    fetchedKey = provider.apiKey.trim();
     fetching.set(true);
     notice.set(null);
     try {
@@ -443,7 +457,7 @@ function ProviderDetail(props: { id: string; ctx: Ctx; onDeleted: (next: string 
           label={t("settings.provider_enabled")}
           onChange={(v) => change((x) => ({ ...x, enabled: v }))}
         />
-        <IconButton icon="trash" tooltip={t("settings.delete_provider")} onPress={deleteProvider} />
+        <IconButton icon="trash" tooltip={t("settings.delete_provider")} onPress={() => void deleteProvider()} />
       </View>
 
       <NoticeLine ctx={props.ctx} />
@@ -487,6 +501,11 @@ function ProviderDetail(props: { id: string; ctx: Ctx; onDeleted: (next: string 
             value={p().apiKey}
             placeholder="sk-…"
             onChange={({ value }) => change((x) => ({ ...x, apiKey: value }))}
+            onBlur={() => {
+              // Key 填好(非空且与上次拉取时不同)失焦后自动拉模型
+              const key = p().apiKey.trim();
+              if (key && key !== fetchedKey && !fetching()) void fetchModels();
+            }}
           />
         </Row>
       </Card>
@@ -502,6 +521,15 @@ function ProviderDetail(props: { id: string; ctx: Ctx; onDeleted: (next: string 
               </Text>
             </View>
             <View class="flex-1" />
+            <If when={p().models.length > 0 && enabledCount() < p().models.length}>
+              <Btn
+                testID="models-select-all"
+                small
+                variant="ghost"
+                label={t("settings.models_select_all")}
+                onPress={() => change((x) => ({ ...x, models: x.models.map((e) => ({ ...e, enabled: true })) }))}
+              />
+            </If>
             <Btn
               testID="models-fetch"
               small
@@ -588,13 +616,8 @@ function ProviderDetail(props: { id: string; ctx: Ctx; onDeleted: (next: string 
                         </View>
                       )}
                     </If>
-                    {/* 操作按钮悬停才出现,测试中保持可见 */}
-                    <View
-                      class="flex-row items-center gap-1"
-                      classList={{
-                        "opacity-0 group-hover:opacity-100": probe()?.state !== "running",
-                      }}
-                    >
+                    {/* 操作按钮常显(键盘聚焦时也看得见) */}
+                    <View class="flex-row items-center gap-1">
                       <Btn
                         testID={`model-test-${m().id}`}
                         variant="ghost"
@@ -699,19 +722,15 @@ function PrivacySection(props: { ctx: Ctx }) {
   }
   return (
     <View class="gap-3">
-      <View class="flex-row items-center gap-2">
-        <CheckBox testID="allow-prod-data" checked={allowed()} onChange={set} label={t("settings.allow_prod_data")} />
-        <Text class={`${FS.sm} text-foreground`}>{t("settings.allow_prod_data")}</Text>
-      </View>
+      <SwitchField testID="allow-prod-data" checked={allowed()} onChange={set} label={t("settings.allow_prod_data")} />
       <Hint>{t("settings.allow_prod_data_hint")}</Hint>
-      <View class="flex-row items-center gap-2 pt-2">
-        <CheckBox
+      <View class="pt-2">
+        <SwitchField
           testID="csv-formula-guard"
           checked={currentPrefs().csvFormulaGuard === true}
           onChange={(v) => updatePrefs({ csvFormulaGuard: v })}
           label={t("settings.csv_formula_guard")}
         />
-        <Text class={`${FS.sm} text-foreground`}>{t("settings.csv_formula_guard")}</Text>
       </View>
       <Hint>{t("settings.csv_formula_guard_hint")}</Hint>
       {/* 演示模式:全局强制遮罩敏感数据、不能显示原值,隐藏连接细节(⌘⇧D / 顶栏按钮) */}
@@ -835,6 +854,16 @@ function McpSection() {
   }
 
   async function resetToken() {
+    const { action } = await AlertDialog.show({
+      title: t("mcp.token_reset_title"),
+      description: t("mcp.token_reset_desc"),
+      actions: [
+        { id: "cancel", label: t("mcp.token_reset_cancel"), role: "cancel" },
+        { id: "reset", label: t("mcp.token_reset_confirm"), role: "destructive" },
+      ],
+      closeOnEscape: true,
+    });
+    if (action !== "reset") return;
     error.set(null);
     try {
       status.set(await mcp.resetToken());
@@ -985,6 +1014,22 @@ const rowsLabel = (n: number) => t("toolbar.n_rows", { n: n.toLocaleString() });
 function AppearanceSection() {
   const prefs = () => currentPrefs();
   const customRows = signal("");
+  const customRowsInvalid = signal(false);
+  // 自定义结果限制:回车或失焦即保存;空值不动,非法值在输入框下方提示
+  function commitCustomRows(text: string) {
+    if (!text.trim()) {
+      customRowsInvalid.set(false);
+      return;
+    }
+    const n = normalizeMaxRows(text);
+    if (n == null) {
+      customRowsInvalid.set(true);
+      return;
+    }
+    customRowsInvalid.set(false);
+    updatePrefs({ maxRows: n });
+    customRows.set("");
+  }
   const dropdown = { small: true, style: { width: 260 } };
   return (
     <View class="gap-3.5">
@@ -1063,17 +1108,23 @@ function AppearanceSection() {
             value={customRows()}
             placeholder={t("toolbar.limit_custom")}
             submitBehavior="submit"
-            onChange={({ value }) => customRows.set(value)}
-            onSubmit={({ text }) => {
-              const n = normalizeMaxRows(text);
-              if (n != null) {
-                updatePrefs({ maxRows: n });
-                customRows.set("");
-              }
+            onChange={({ value }) => {
+              customRows.set(value);
+              if (customRowsInvalid()) customRowsInvalid.set(false);
             }}
+            onSubmit={({ text }) => commitCustomRows(text)}
+            onBlur={() => commitCustomRows(customRows())}
           />
         </View>
       </Row>
+      <If when={customRowsInvalid()}>
+        <ErrorText
+          testID="pref-max-rows-invalid"
+          size="xs"
+          text={t("settings.max_rows_invalid", { max: MAX_ROWS_CEILING.toLocaleString() })}
+          class="self-stretch"
+        />
+      </If>
       <View class="gap-2 rounded-(--radius-lg) bg-raised px-3 py-2.5">
         <SectionLabel>{t("settings.preview")}</SectionLabel>
         <Text class={`${FS.sm} text-foreground ${WEIGHT_CLASS[prefs().fontWeight] ?? "font-normal"}`}>
@@ -1242,7 +1293,7 @@ function KeyRecorder(props: { onKey: (e: KeyEvent) => void; onCancel: () => void
 function AboutSection() {
   const s = () => updates.status();
   const check = (label: string) => (
-    <Btn testID="check-update" variant="outline" small label={label} onPress={() => void checkUpdatesAndReport()} />
+    <Btn testID="check-update" variant="outline" small label={label} onPress={() => void checkUpdatesInline()} />
   );
   return (
     <View class="gap-3">
@@ -1273,7 +1324,12 @@ function AboutSection() {
                   </Text>
                   <Btn testID="update-unskip" variant="outline" small label={t("settings.unskip")} onPress={() => unskipVersion()} />
                 </If>
-                <Btn variant="primary" small label={t("settings.update_now")} onPress={() => requestInstall()} />
+                <Btn
+                  variant="primary"
+                  small
+                  label={u().canInstall ? t("settings.update_now") : t("workspace.update_download_page")}
+                  onPress={() => requestInstall()}
+                />
                 <If when={u().version === skippedVersion()}>{check(t("settings.check_updates"))}</If>
               </>
             )}

@@ -2,13 +2,14 @@
 // 单击展开完整 SQL,双击再次执行(同连接)或填入编辑器(跨连接)。对应 GPUI 版 tab/history.rs。
 
 import { List, signal, Text, View } from "nsh";
-import { Editor } from "nsh/base";
+import { AlertDialog, Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import type { HistoryEntry } from "../lib/types";
 import { conns } from "../store/conns";
 import { clearHistory, history, historyJournalUndo, historyUndo, loadJournalUndo } from "../store/history";
 import { toast } from "../store/toast";
 import { Btn, Icon, EmptyState } from "../ui/kit";
+import { focusKeys } from "../lib/a11y";
 import { FS } from "../ui/text";
 import { checkJournalUndo, journalUndoPrep } from "./journalUndo";
 import { run, setSql, type TabModel } from "./model";
@@ -67,6 +68,20 @@ export function HistoryPanel(props: { m: TabModel }) {
   const expanded = signal<string | null>(null);
   const entries = () => history().filter((e) => e.connId === m.connId);
   const height = () => Math.min(420, entries().length * 50 + (expanded() ? 150 : 0));
+  async function clearAll() {
+    const { action } = await AlertDialog.show({
+      title: t("history.clear_title", { name: conns.get(m.connId)?.name ?? "" }),
+      description: t("history.clear_desc", { count: entries().length }),
+      actions: [
+        { id: "cancel", label: t("history.clear_cancel"), role: "cancel" },
+        { id: "clear", label: t("history.clear"), role: "destructive" },
+      ],
+      closeOnEscape: true,
+    });
+    if (action !== "clear") return;
+    clearHistory(m.connId);
+    toast.success(t("history.cleared"));
+  }
   return (
     <View class="w-[480px]">
       <View class="flex-row items-center justify-between border-b border-border px-3 py-2">
@@ -83,10 +98,7 @@ export function HistoryPanel(props: { m: TabModel }) {
             variant="ghost"
             label={t("history.clear")}
             tooltip={t("history.clear_tooltip")}
-            onPress={() => {
-              clearHistory(m.connId);
-              toast.success(t("history.cleared"));
-            }}
+            onPress={() => void clearAll()}
           />
         </If>
       </View>
@@ -95,65 +107,75 @@ export function HistoryPanel(props: { m: TabModel }) {
         else={<EmptyState compact title={t("history.empty")} />}
       >
         <List each={entries()} keyExtractor={(e) => e.id} estimatedItemSize={50} style={{ height: height() }}>
-          {(e) => (
-            <View
-              testID={`hist:${e().id}`}
-              onPress={(p) => {
-                if (p.clickCount >= 2) pick(m, e());
-                else expanded.update((x) => (x === e().id ? null : e().id));
-              }}
-              class="border-b border-border px-3 py-2 hover:bg-list-hover"
-            >
-              <Text class={`${FS.xs} font-mono text-foreground line-clamp-1`}>{compress(e().sql)}</Text>
-              <View class="mt-0.5 flex-row items-center gap-1">
-                <Text class={`${FS.xs} text-muted-foreground`}>{e().connName}</Text>
-                <Text class={`${FS.xs} min-w-0 flex-1 text-fg-faint line-clamp-1`}>{meta(e())}</Text>
-                {/* 这次写操作还能撤销(本次运行期间):打开撤销确认框 */}
-                <If when={historyUndo(e().id)}>
-                  {(u) => (
-                    <Btn
-                      small
-                      variant="ghost"
-                      icon="undo-2"
-                      testID={`hist-undo:${e().id}`}
-                      label={t("history.undo", { rows: u().rows })}
-                      onPress={() => {
-                        m.historyOpen.set(false);
-                        m.undo.set(u());
-                        m.undoOpen.set(true);
-                      }}
+          {(e) => {
+            // 键盘:Tab 聚焦到行,回车 = 双击(执行 / 填入),空格 = 单击(展开完整 SQL)
+            const keys = focusKeys({ enter: () => pick(m, e()) });
+            return (
+              <View
+                testID={`hist:${e().id}`}
+                onPress={(p) => {
+                  if (p.clickCount >= 2) pick(m, e());
+                  else expanded.update((x) => (x === e().id ? null : e().id));
+                }}
+                onFocus={keys.onFocus}
+                onBlur={keys.onBlur}
+                role="button"
+                accessibilityLabel={compress(e().sql)}
+                accessibilityHint={t("history.row_hint")}
+                accessibilityState={{ expanded: expanded() === e().id }}
+                class="border-b border-border px-3 py-2 hover:bg-list-hover"
+              >
+                <Text class={`${FS.xs} font-mono text-foreground line-clamp-1`}>{compress(e().sql)}</Text>
+                <View class="mt-0.5 flex-row items-center gap-1">
+                  <Text class={`${FS.xs} text-muted-foreground`}>{e().connName}</Text>
+                  <Text class={`${FS.xs} min-w-0 flex-1 text-fg-faint line-clamp-1`}>{meta(e())}</Text>
+                  {/* 这次写操作还能撤销(本次运行期间):打开撤销确认框 */}
+                  <If when={historyUndo(e().id)}>
+                    {(u) => (
+                      <Btn
+                        small
+                        variant="ghost"
+                        icon="undo-2"
+                        testID={`hist-undo:${e().id}`}
+                        label={t("history.undo", { rows: u().rows })}
+                        onPress={() => {
+                          m.historyOpen.set(false);
+                          m.undo.set(u());
+                          m.undoOpen.set(true);
+                        }}
+                      />
+                    )}
+                  </If>
+                  <If when={historyJournalUndo(e())}>
+                    {(rows) => (
+                      <Btn
+                        small
+                        variant="ghost"
+                        icon="undo-2"
+                        testID={`hist-undo:${e().id}`}
+                        label={t("history.undo", { rows: rows() })}
+                        onPress={() => void undoFromJournal(m, e().journalId ?? "")}
+                      />
+                    )}
+                  </If>
+                </View>
+                <If when={expanded() === e().id}>
+                  <View class="mt-1.5 h-[140px] overflow-hidden rounded-(--radius) border border-border">
+                    <Editor
+                      class="flex-1 bg-editor"
+                      value={e().sql}
+                      readOnly
+                      lineNumbers={false}
+                      folding={false}
+                      softWrap
+                      language={e().kind === "redis" ? "text" : "sql"}
+                      fontSize={12}
                     />
-                  )}
-                </If>
-                <If when={historyJournalUndo(e())}>
-                  {(rows) => (
-                    <Btn
-                      small
-                      variant="ghost"
-                      icon="undo-2"
-                      testID={`hist-undo:${e().id}`}
-                      label={t("history.undo", { rows: rows() })}
-                      onPress={() => void undoFromJournal(m, e().journalId ?? "")}
-                    />
-                  )}
+                  </View>
                 </If>
               </View>
-              <If when={expanded() === e().id}>
-                <View class="mt-1.5 h-[140px] overflow-hidden rounded-(--radius) border border-border">
-                  <Editor
-                    class="flex-1 bg-editor"
-                    value={e().sql}
-                    readOnly
-                    lineNumbers={false}
-                    folding={false}
-                    softWrap
-                    language={e().kind === "redis" ? "text" : "sql"}
-                    fontSize={12}
-                  />
-                </View>
-              </If>
-            </View>
-          )}
+            );
+          }}
         </List>
       </If>
     </View>

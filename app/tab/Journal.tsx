@@ -14,6 +14,7 @@ import { journalRev } from "../store/journal";
 import { maskRowsOf } from "../store/privacy";
 import { toast } from "../store/toast";
 import { Btn, EnvBadge, Hint, Icon, SearchField, EmptyState, Loading, SectionLabel, type IconName } from "../ui/kit";
+import { ErrorText } from "../ui/error";
 import { DropMenu, MItem } from "../ui/menu";
 import { FS, MONO } from "../ui/text";
 import { openQueryOn } from "./index";
@@ -246,6 +247,12 @@ export function JournalView(props: { connId: string }) {
     { value: "error", label: t("journal.status_error") },
   ];
   const filtering = () => !!source() || status() !== "all" || !!text().trim() || range() !== "all";
+  const clearFilters = () => {
+    source.set("");
+    status.set("all");
+    text.set("");
+    range.set("all");
+  };
 
   return (
     <View testID="journal-view" class="min-h-0 flex-1 bg-background">
@@ -299,19 +306,31 @@ export function JournalView(props: { connId: string }) {
         </View>
       </View>
       <View class="min-h-0 flex-1 border-t border-border">
+        {/* 四种状态分开:加载中 / 出错(原因 + 重试,不再同时显示空态)/ 空 / 筛选无匹配(+ 清除筛选) */}
         <If when={error()}>
-          {(e) => <Text class={`${FS.sm} px-5 py-3 text-negative`}>{e()}</Text>}
+          {(e) => (
+            <View testID="journal-load-error" class="flex-row items-start gap-2 px-5 py-3">
+              <ErrorText class="min-w-0 flex-1" text={t("journal.load_failed", { error: e() })} />
+              <Btn small variant="outline" icon="refresh-cw" label={t("journal.retry")} onPress={() => void reload()} />
+            </View>
+          )}
         </If>
         <If
           when={entries().length > 0}
           else={
-            <If when={loaded()}>
-              <EmptyState
-                testID="journal-empty"
-                icon="scroll-text"
-                title={filtering() ? t("journal.empty_filtered") : t("journal.empty")}
-                hint={t("journal.empty_hint")}
-              />
+            <If when={loaded()} else={<Loading testID="journal-loading" label={t("journal.loading")} class="px-5 py-3" />}>
+              <If when={!error()}>
+                <If
+                  when={filtering()}
+                  else={
+                    <EmptyState testID="journal-empty" icon="scroll-text" title={t("journal.empty")} hint={t("journal.empty_hint")} />
+                  }
+                >
+                  <EmptyState testID="journal-empty" icon="funnel" title={t("journal.empty_filtered")}>
+                    <Btn testID="journal-clear-filters" small variant="outline" label={t("journal.clear_filters")} onPress={clearFilters} />
+                  </EmptyState>
+                </If>
+              </If>
             </If>
           }
         >
@@ -393,6 +412,9 @@ function Row(props: { e: JournalSummary; selected: boolean; onPress: () => void 
     <View
       testID={`journal-entry:${e().id}`}
       onPress={props.onPress}
+      role="button"
+      accessibilityLabel={oneLine(e().sql)}
+      accessibilityState={{ selected: props.selected }}
       class="gap-1 border-b border-border px-4 py-2"
       classList={{ "bg-list-active": props.selected, "hover:bg-list-hover": !props.selected }}
     >
@@ -474,7 +496,7 @@ function DetailPane(props: { d: JournalDetail; connId: string; onUndo: () => voi
         {(r) => <Hint>{t("undo.unavailable", { reason: r() })}</Hint>}
       </If>
       <If when={e().error}>
-        {(err) => <Text testID="journal-error" class={`${FS.xs} ${MONO} text-negative`}>{err()}</Text>}
+        {(err) => <ErrorText testID="journal-error" size="xs" mono text={err()} />}
       </If>
       <View class="overflow-hidden rounded-(--radius) border border-border">
         <Editor

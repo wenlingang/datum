@@ -91,6 +91,24 @@ test("编辑暂存后 ⌘S 一次提交", async () => {
   await app.waitUntil(() => app.texts().includes("Edited Coffee 1"), { timeout: 15000 });
 });
 
+test("单元格编辑:× 有改动先问放弃,Esc 自动暂存", async () => {
+  const app = await start();
+  await app.press("id:tab:products");
+  await app.waitUntil(() => app.texts().includes("Coffee 5"), { timeout: 15000 });
+  await app.rightClick("text:Coffee 5");
+  await app.chooseMenuItem("Edit");
+  await app.waitFor("id:cell-editor");
+  await app.type("id:cell-editor", "Esc ");
+  // 没设 handler:按「继续编辑」,弹窗还在
+  await app.press("id:cell-dialog-dismiss");
+  await app.waitUntil(() => app.dialogs().some((d) => d.title === "Discard changes?"), { timeout: 5000 });
+  expect(app.shows("text:Edit Cell")).toBe(true);
+  await app.keyboard.press("Escape");
+  await app.waitFor("text:Edit Cell", { state: "gone" });
+  await app.keyboard.press("mod+s");
+  await app.waitUntil(() => app.texts().includes("Esc Coffee 5"), { timeout: 15000 });
+});
+
 test("报错可交给 AI 修复;Explain 显示执行计划并可交给 AI 解读", async () => {
   const app = await start();
   await replaceSql(app, "SELECT nme FROM products");
@@ -196,9 +214,11 @@ test("prod 连接:带 WHERE 的写语句也先确认并预估影响范围", asyn
     app = await start();
     await replaceSql(app, sql);
     await app.press("id:run");
-    await app.waitFor("text:Review Destructive Statements");
+    await app.waitFor("text:Review Before Running");
     expect(app.texts()).toContain("UPDATE on production");
-    expect(hasText(app, "Running on database")).toBe(true);
+    // 第一行写明连接、环境与库
+    expect(app.shows("id:risk-target")).toBe(true);
+    expect(app.texts()).toContain("PROD");
     expect(app.texts().some((x) => x.includes("Review the following 1 statements"))).toBe(true);
     await app.waitFor("text:Will affect 5 rows", { timeout: 15000 });
     // 预览表头带出列名,行数不超过 10 时不显示「共 N 行」
@@ -212,7 +232,7 @@ test("prod 连接:带 WHERE 的写语句也先确认并预估影响范围", asyn
     await app.keyboard.press("mod+a");
     await app.type("id:sql-editor", "WITH x AS (SELECT 1) INSERT INTO products (category_id, name) SELECT 1, 'z' FROM x");
     await app.press("id:run");
-    await app.waitFor("text:Review Destructive Statements");
+    await app.waitFor("text:Review Before Running");
     await app.waitFor("text:/^Can't estimate the affected rows/", { timeout: 15000 });
     await app.press("id:risk-cancel");
     await app.waitFor("id:risk-dialog", { state: "gone" });
@@ -222,7 +242,7 @@ test("prod 连接:带 WHERE 的写语句也先确认并预估影响范围", asyn
     await app.keyboard.press("mod+a");
     await app.type("id:sql-editor", replace);
     await app.press("id:run");
-    await app.waitFor("text:Review Destructive Statements");
+    await app.waitFor("text:Review Before Running");
     expect(app.texts()).toContain("REPLACE on production");
     await app.press("id:risk-cancel");
     await app.waitFor("id:risk-dialog", { state: "gone" });

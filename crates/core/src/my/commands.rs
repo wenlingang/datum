@@ -49,8 +49,9 @@ pub async fn my_import_sql(
     state: &AppState,
     id: String,
     statements: Vec<String>,
+    ctl: Option<std::sync::Arc<crate::sql_import::Control>>,
 ) -> AppResult<usize> {
-    state.my_pool.import_sql(&id, &statements).await
+    state.my_pool.import_sql(&id, &statements, ctl.as_deref()).await
 }
 
 pub async fn my_table_detail(

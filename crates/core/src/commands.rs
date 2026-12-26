@@ -24,6 +24,8 @@ pub struct AppState {
     pub sqlite_pool: SqlitePool,
     /// SQLite 的 CSV / JSON 导入任务(按连接 id)
     pub sqlite_imports: crate::sqlite::import_data::Jobs,
+    /// 导入 SQL 的后台任务(按连接 id)
+    pub sql_imports: crate::sql_import::Jobs,
     /// 数据对比任务(按任务 id)
     pub data_diffs: crate::data_diff::Jobs,
     /// 造测试数据的后台插入任务(按连接 id)
@@ -47,6 +49,7 @@ impl AppState {
             my_pool: MyPool::default(),
             sqlite_pool: SqlitePool::default(),
             sqlite_imports: Default::default(),
+            sql_imports: Default::default(),
             data_diffs: Default::default(),
             testdata_jobs: Default::default(),
             transfers: Default::default(),

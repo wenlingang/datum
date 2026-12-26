@@ -110,22 +110,71 @@ export function mcpAccessFor(access: McpAccess, env: Env): McpAccess {
   return access === "autoWrite" && env !== "local" ? "confirmWrite" : access;
 }
 
-/** 切换类型:按类型填入惯用默认值(SQLite 只能是本地)。 */
-export function withKind(d: ConnDraft, kind: DbKind): ConnDraft {
-  if (kind === "sqlite") return { ...d, kind, env: "local" };
-  const [port, user, database] =
-    kind === "redis"
-      ? ["6379", d.user, "0"]
-      : kind === "mysql"
-        ? ["3306", "root", ""]
-        : ["5432", "postgres", "postgres"];
-  return { ...d, kind, port, user, database };
+/** 各类型的惯用默认值:切换类型时填入,也用作占位符和预览的兜底。 */
+export const KIND_DEFAULTS: Record<Exclude<DbKind, "sqlite">, { port: string; user: string; database: string }> = {
+  pg: { port: "5432", user: "postgres", database: "postgres" },
+  mysql: { port: "3306", user: "root", database: "" },
+  redis: { port: "6379", user: "", database: "0" },
+};
+
+/** 某类型的默认值(SQLite 没有网络参数,返回空串)。 */
+export function kindDefaults(kind: DbKind): { port: string; user: string; database: string } {
+  return kind === "sqlite" ? { port: "", user: "", database: "" } : KIND_DEFAULTS[kind];
 }
 
+/** 切换类型:按类型填入惯用默认值(SQLite 只能是本地)。Redis 保留已填的用户名。 */
+export function withKind(d: ConnDraft, kind: DbKind): ConnDraft {
+  if (kind === "sqlite") return { ...d, kind, env: "local" };
+  const def = KIND_DEFAULTS[kind];
+  return { ...d, kind, port: def.port, user: kind === "redis" ? d.user : def.user, database: def.database };
+}
+
+/** 端口文本 → 端口号;留空 = 0(按类型默认端口),非法也是 0 —— 保存前由 [`fieldErrors`] 拦下。 */
 const parsePort = (v: string): number => {
-  const port = Number.parseInt(v.trim(), 10);
-  return Number.isInteger(port) && port >= 0 && port <= 65535 ? port : 0;
+  const s = v.trim();
+  if (!/^\d+$/.test(s)) return 0;
+  const port = Number(s);
+  return port >= 1 && port <= 65535 ? port : 0;
 };
+
+/** 端口文本的校验:留空可以(用默认端口),否则必须是 1–65535 的整数。 */
+function portError(v: string): string | null {
+  const s = v.trim();
+  if (s === "") return null;
+  return parsePort(s) === 0 ? t("conn_form.port_invalid") : null;
+}
+
+/** 可单独校验的字段。 */
+export type ConnField = "host" | "port" | "filePath" | "sshHost" | "sshPort";
+
+/** 逐字段校验:返回有问题的字段及给用户看的一行提示;全部通过返回空对象。 */
+export function fieldErrors(d: ConnDraft): Partial<Record<ConnField, string>> {
+  const out: Partial<Record<ConnField, string>> = {};
+  if (d.kind === "sqlite") {
+    if (!d.filePath.trim()) out.filePath = t("conn_form.file_required");
+    return out;
+  }
+  if (!d.host.trim()) out.host = t("conn_form.host_required");
+  const port = portError(d.port);
+  if (port) out.port = port;
+  if (d.ssh) {
+    if (!d.sshHost.trim()) out.sshHost = t("conn_form.ssh_host_required");
+    const sshPort = portError(d.sshPort);
+    if (sshPort) out.sshPort = sshPort;
+  }
+  return out;
+}
+
+/** 名称留空时的自动名:SQLite 取文件名,其余取「主机/库」(没有库就只用主机)。 */
+export function autoName(d: ConnDraft): string {
+  if (d.kind === "sqlite") {
+    const path = d.filePath.trim();
+    return path.split(/[\\/]/).pop() || path;
+  }
+  const host = d.host.trim();
+  const db = d.database.trim();
+  return db ? `${host}/${db}` : host;
+}
 
 /** 草稿 → 连接。SSH 的 `secret` 留 null,由 [`connectionAndPassword`] 按是否沿用填写。 */
 export function buildConnection(d: ConnDraft, id: string): Connection {
@@ -195,10 +244,11 @@ export function previewString(d: ConnDraft, hide = false): string {
   // 演示模式(hide):主机、端口、用户名、文件路径换成占位
   const h = (s: string) => (hide && s ? "•••" : s);
   if (d.kind === "sqlite") return `sqlite://${d.filePath === "" ? t("conn_form.file_preview") : h(d.filePath)}`;
+  const def = kindDefaults(d.kind);
   const host = h(or(d.host, "127.0.0.1"));
-  const user = h(or(d.user, "postgres"));
-  const db = or(d.database, "postgres");
-  const auth = d.password === "" ? `${user}@` : `${user}:••••@`;
+  const user = h(or(d.user, def.user));
+  const db = or(d.database, def.database).trim();
+  const auth = d.password === "" ? (user ? `${user}@` : "") : `${user}:••••@`;
   const port = d.port.trim() === "" ? "" : `:${h(d.port.trim())}`;
   const redis = d.kind === "redis";
   const scheme = redis && (d.ssl === "require" || d.ssl === "verifyFull") ? "rediss" : KIND_SCHEME[d.kind];
@@ -220,5 +270,76 @@ export function sslLabel(m: SslMode): string {
       return t("conn_form.ssl_require");
     case "verifyFull":
       return t("conn_form.ssl_verify_full");
+  }
+}
+
+/** 主机名 / 库名里像生产环境的词:prod、production、prd 作为独立片段(以 `.` `-` `_` 分隔)。 */
+const PROD_TOKEN = /(^|[.\-_])(prod|production|prd)([.\-_]|$)/i;
+
+/** 环境没选 prod,但主机、库名或连接名看起来像生产库:表单在环境控件下提醒确认(不拦保存)。 */
+export function looksLikeProd(d: ConnDraft): boolean {
+  if (d.kind === "sqlite" || d.env === "prod") return false;
+  return [d.host, d.database, d.name].some((v) => PROD_TOKEN.test(v.trim()));
+}
+
+/** 测试连接失败的类别;`other` 只显示原始报错。 */
+export type TestFailure = "auth" | "network" | "timeout" | "other";
+
+/** 认证失败:PG 28P01 / 28000(密码错、pg_hba 不放行、角色不存在),MySQL 1045,Redis WRONGPASS / NOAUTH,SSH 认证失败。 */
+const AUTH_PATTERNS = [
+  /password authentication failed/i,
+  /\b28P01\b/,
+  // 28000 / 1045 只认带上下文的写法,免得把端口号之类误判成认证失败
+  /\(28000\)|SQLSTATE\W*28000\b/i,
+  /no pg_hba\.conf entry/i,
+  /role "[^"]*" does not exist/i,
+  /access denied for user/i,
+  /\b(error|code)\W*1045\b/i,
+  /\bWRONGPASS\b/,
+  /\bNOAUTH\b/,
+  /invalid (username-)?password/i,
+  /authentication (failed|required)/i,
+  /认证失败/,
+  /認證失敗/,
+];
+
+/** 超时:后端的握手 / SSH 超时(本地化文案)、驱动的 timed out,以及表单自己的 10 秒兜底。 */
+const TIMEOUT_PATTERNS = [/timed out/i, /\btimeout\b/i, /超时/, /逾時/];
+
+/** 网络不通:拒绝连接、路由不可达、DNS 解析失败、连不上 SSH 跳板机。 */
+const NETWORK_PATTERNS = [
+  /connection refused/i,
+  /no route to host/i,
+  /network is unreachable/i,
+  /host is unreachable/i,
+  /failed to lookup address/i,
+  /nodename nor servname/i,
+  /name or service not known/i,
+  /could not resolve/i,
+  /\bdns\b/i,
+  /could not connect to the SSH server/i,
+  /无法连接 SSH 跳板机/,
+  /無法連線 SSH 跳板機/,
+];
+
+/** 按报错原文归类测试连接的失败原因(认证 → 超时 → 网络,都不像就是 other)。 */
+export function classifyTestError(raw: string): TestFailure {
+  if (AUTH_PATTERNS.some((p) => p.test(raw))) return "auth";
+  if (TIMEOUT_PATTERNS.some((p) => p.test(raw))) return "timeout";
+  if (NETWORK_PATTERNS.some((p) => p.test(raw))) return "network";
+  return "other";
+}
+
+/** 失败类别的一行说明(加粗显示在原始报错上方);`other` 没有说明。 */
+export function testFailureTitle(kind: TestFailure): string | null {
+  switch (kind) {
+    case "auth":
+      return t("conn_form.test_failed_auth");
+    case "network":
+      return t("conn_form.test_failed_network");
+    case "timeout":
+      return t("conn_form.test_failed_timeout");
+    case "other":
+      return null;
   }
 }

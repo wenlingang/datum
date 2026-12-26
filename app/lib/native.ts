@@ -65,6 +65,7 @@ import type {
   ImportPlan,
   ImportPreview,
   ImportProgress,
+  SqlImportProgress,
   ImportSource,
   TdAiSuggestion,
   TdAnalysis,
@@ -176,6 +177,10 @@ export const db = {
   commitEdits: (kind: DbKind, id: string, edits: CellEdit[], deletes: RowDelete[]) =>
     Db.commitEdits(kind, id, edits, deletes),
   importSql: (kind: DbKind, id: string, statements: string[]) => Db.importSql(kind, id, statements),
+  /** 导入 SQL:后台开始(单事务);用 importSqlProgress 轮询,importSqlCancel 取消(整体回滚)。 */
+  importSqlStart: (kind: DbKind, id: string, statements: string[]) => Db.importSqlStart(kind, id, statements) as Promise<void>,
+  importSqlProgress: (id: string) => Db.importSqlProgress(id) as SqlImportProgress | null,
+  importSqlCancel: (id: string) => Db.importSqlCancel(id),
   /** SQLite:记下连接上 legacy_alter_table / foreign_keys 的当前值(多语句执行前)。 */
   sqliteSessionFlags: async (id: string) => (await Db.sqliteSessionFlags(id)) as SqliteSessionFlags,
   /** SQLite:多语句执行出错后回滚未结束的事务并恢复设置;返回是否回滚了事务。 */

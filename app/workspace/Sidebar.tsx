@@ -12,7 +12,8 @@ import { workspace } from "../store/workspace";
 import { openDataDiff, openDiagnostics, openJournal, openRedisInsight, openRedisLive, openRedisLua, openSchemaDiff, openTable, openTransfer } from "../tab";
 import { NewKeyDialog } from "../tab/RedisKeyEditor";
 import { MiddleEllipsis } from "../ui/ellipsis";
-import { color, EnvBadge, envLabel, envToken, Icon, IconButton, type IconName, SearchField, tip } from "../ui/kit";
+import { ErrorText } from "../ui/error";
+import { color, EmptyState, EnvBadge, envLabel, envToken, Icon, IconButton, type IconName, Loading, SearchField, tip } from "../ui/kit";
 import { CtxMenu, DropMenu, MItem, MSep, MSub } from "../ui/menu";
 import { FS, MONO } from "../ui/text";
 import { openErdForActive } from "./commands";
@@ -63,20 +64,27 @@ function ConnMenuItems(props: { conn: Connection }) {
   const c = props.conn;
   return (
     <>
+      {/* 分组:连接本身 / 隐私与记录 / 导入导出 ▸ + 对比与迁移 ▸(二级菜单) / 删除 */}
       <MItem label={t("sidebar.edit")} onSelect={() => openConnectionForm(c)} />
       <MItem label={t("sidebar.refresh_tables")} onSelect={() => void loadTables(c.id)} />
+      <MSep />
       <MItem label={t("mask.menu")} onSelect={() => openPrivacy(c.id)} />
-      <If when={supportsSql(c.kind)}>
-        <MItem label={t("sidebar.import_sql")} onSelect={() => openImport(c.id)} />
-        <If when={c.kind === "sqlite"}>
-          <MItem label={t("sidebar.import_data")} onSelect={() => openImportData(c.id)} />
-        </If>
-        <MItem label={t("sidebar.export_database")} onSelect={() => void exportDatabase(c.id)} />
-        <MItem label={t("sidebar.schema_diff")} onSelect={() => openSchemaDiff(c.id)} />
-        <MItem label={t("sidebar.data_diff")} onSelect={() => openDataDiff(c.id)} />
-        <MItem label={t("sidebar.transfer")} onSelect={() => openTransfer(c.id)} />
-      </If>
       <MItem label={t("journal.menu")} onSelect={() => openJournal(c.id)} />
+      <If when={supportsSql(c.kind)}>
+        <MSep />
+        <MSub label={t("sidebar.import_export")} testID="conn-io-menu">
+          <MItem label={t("sidebar.import_sql")} onSelect={() => openImport(c.id)} />
+          <If when={c.kind === "sqlite"}>
+            <MItem label={t("sidebar.import_data")} onSelect={() => openImportData(c.id)} />
+          </If>
+          <MItem label={t("sidebar.export_database")} onSelect={() => void exportDatabase(c.id)} />
+        </MSub>
+        <MSub label={t("sidebar.compare_migrate")} testID="conn-compare-menu">
+          <MItem label={t("sidebar.schema_diff")} onSelect={() => openSchemaDiff(c.id)} />
+          <MItem label={t("sidebar.data_diff")} onSelect={() => openDataDiff(c.id)} />
+          <MItem label={t("sidebar.transfer")} onSelect={() => openTransfer(c.id)} />
+        </MSub>
+      </If>
       <MSep />
       <MItem label={t("sidebar.delete")} danger onSelect={() => void confirmDeleteConnection(c)} />
     </>
@@ -128,7 +136,7 @@ function DbMenuItems(props: { kind: DbKind; db: string }) {
 }
 
 /** 连接竖轨:每个连接一个中性方块 + 放大的数据库标志(靠标志轮廓认类型,不按库上色),
- *  右下角环境色点;跟在后面的「+」新建连接。
+ *  右下角环境色点(环境色与状态色是两组色相);断开时标志调暗、右上角加 circle-alert 图标;跟在后面的「+」新建连接。
  *  连接多了只滚图标列表,「+」在滚动区外面,不会被滚走。 */
 function Rail() {
   return (
@@ -137,35 +145,41 @@ function Rail() {
         <Each of={conns.list()} key={(c) => c.id}>
           {(c) => {
             const active = () => conns.activeId() === c().id;
+            const lost = () => conns.state(c().id) === "lost";
             return (
               <CtxMenu trigger={
-                // 未选中:中性底 + 前景色标志;当前连接:整块主色、白色标志,左边缘一条品牌渐变竖条。
+                // 未选中:中性底 + 前景色标志;当前连接:整块主色、白色标志(选中只靠底色 + 前景色,不加竖条)。
                 // 未选中才挂 hover(nsh 里 hover 优先级高于无前缀的底色,否则会盖掉主色)
                 <View class="relative w-12 shrink-0 items-center">
-                  <If when={active()}>
-                    <View class="absolute left-0 top-1/2 -mt-2.5 h-5 w-[3px] rounded-r-full bg-linear-to-b from-primary to-ai" />
-                  </If>
                   <Button
                     onPress={() => selectConn(c().id)}
                     selected={active()}
                     testID={`rail-${c().id}`}
                     accessibilityLabel={c().name}
-                    tooltip={tip(() => `${c().name} · ${envLabel(c().env).toLowerCase()}`)}
+                    tooltip={tip(() =>
+                      lost()
+                        ? `${c().name} · ${envLabel(c().env).toLowerCase()} · ${t("workspace.status_lost")}`
+                        : `${c().name} · ${envLabel(c().env).toLowerCase()}`,
+                    )}
                     class="relative size-[34px] items-center justify-center rounded-[9px]"
                     classList={{ "bg-primary": active(), "bg-raised hover:bg-list-hover": !active() }}
                   >
-                    <Icon name={DB_ICON[c().kind]} size={18} color={active() ? "primary-foreground" : "foreground"} />
+                    {/* 用户会话断了:标志整体调暗 */}
+                    <View style={{ opacity: lost() ? 0.4 : 1 }}>
+                      <Icon name={DB_ICON[c().kind]} size={18} color={active() ? "primary-foreground" : "foreground"} />
+                    </View>
                     <View
                       class="pointer-events-none absolute -bottom-[3px] -right-[3px] size-[10px] rounded-full border-2 border-rail"
                       style={{ backgroundColor: color(envToken(c().env)) }}
                     />
-                    {/* 用户会话断了:右上角红点(右下角的环境色不变) */}
-                    <If when={conns.state(c().id) === "lost"}>
+                    {/* 断开:右上角 circle-alert 图标(靠形状区分,不是第二个色点;右下角的环境色不变) */}
+                    <If when={lost()}>
                       <View
                         testID={`rail-lost:${c().id}`}
-                        class="pointer-events-none absolute -top-[3px] -right-[3px] size-[10px] rounded-full border-2 border-rail"
-                        style={{ backgroundColor: color("negative") }}
-                      />
+                        class="pointer-events-none absolute -top-[4px] -right-[4px] rounded-full bg-rail p-px"
+                      >
+                        <Icon name="circle-alert" size={11} color="negative" />
+                      </View>
                     </If>
                   </Button>
                 </View>
@@ -190,6 +204,19 @@ function Rail() {
         />
       </View>
     </View>
+  );
+}
+
+/** 表列表里的「重试」小按钮。 */
+function RetryButton(props: { onPress: () => void }) {
+  return (
+    <Button
+      onPress={props.onPress}
+      testID="table-list-retry"
+      class="h-6 rounded-(--radius) px-2 hover:bg-list-hover active:bg-secondary-active"
+    >
+      <Text class={`${FS.xs} text-foreground`}>{t("sidebar.retry")}</Text>
+    </Button>
   );
 }
 
@@ -293,7 +320,13 @@ function TablesPane(props: { conn: Connection; search: string; onSearch: (v: str
 
       {/* 库切换(SQLite 没有库的概念) */}
       <If when={conn().kind !== "sqlite"}>
-        <View class="shrink-0 gap-1.5 px-2 pb-1.5">
+        <View
+          class="shrink-0 gap-1.5 px-2 pb-1.5"
+          // 库列表展开时按 Esc 收起(焦点在切换按钮或列表项上都会冒泡到这里)
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && props.dbOpen) props.onDbOpen(false);
+          }}
+        >
           <Button
             onPress={() => void toggleDbList()}
             testID="db-switcher"
@@ -325,24 +358,53 @@ function TablesPane(props: { conn: Connection; search: string; onSearch: (v: str
       </View>
 
       {/* 表列表 */}
-      <View class="min-h-0 flex-1" classList={{ "opacity-40": props.dbOpen }}>
+      <View class="relative min-h-0 flex-1" classList={{ "opacity-40": props.dbOpen }}>
+        {/* 四种状态分开:加载中 / 出错(原因 + 重试)/ 空 / 搜索无匹配(+ 清除) */}
         <If when={tables() === undefined}>
-          <If
-            when={conns.isLoading(conn().id)}
-            else={
-              <View class="flex-row items-center gap-2 px-5 py-2">
-                <Text class={`${FS.xs} text-fg-faint`}>{t("sidebar.not_loaded")}</Text>
-                <Button
-                  onPress={() => void loadTables(conn().id)}
-                  class="h-6 rounded-(--radius) px-2 hover:bg-list-hover active:bg-secondary-active"
-                >
-                  <Text class={`${FS.xs} text-foreground`}>{t("sidebar.retry")}</Text>
-                </Button>
-              </View>
-            }
-          >
-            <Text class={`${FS.xs} px-5 py-2 text-fg-faint`}>{t("sidebar.loading")}</Text>
+          <If when={conns.isLoading(conn().id)}>
+            <Loading testID="table-list-loading" label={t("sidebar.loading")} class="px-5 py-2" />
           </If>
+          <If when={!conns.isLoading(conn().id)}>
+            <If
+              when={conns.loadError(conn().id)}
+              else={
+                <View class="flex-row items-center gap-2 px-5 py-2">
+                  <Text class={`${FS.xs} text-fg-faint`}>{t("sidebar.not_loaded")}</Text>
+                  <RetryButton onPress={() => void loadTables(conn().id)} />
+                </View>
+              }
+            >
+              {(err) => (
+                <View testID="table-list-error" class="items-start gap-1 px-3 py-2">
+                  <ErrorText
+                    size="xs"
+                    class="self-stretch"
+                    text={t(conn().kind === "redis" ? "sidebar.load_keys_failed" : "sidebar.load_tables_failed", { error: err() })}
+                  />
+                  <RetryButton onPress={() => void loadTables(conn().id)} />
+                </View>
+              )}
+            </If>
+          </If>
+        </If>
+        <If when={tables()?.length === 0}>
+          <EmptyState
+            compact
+            testID="table-list-empty"
+            title={t(conn().kind === "redis" ? "sidebar.empty_keys" : "sidebar.empty_tables")}
+          />
+        </If>
+        <If when={(tables()?.length ?? 0) > 0 && filtered().length === 0}>
+          <View testID="table-list-no-match" class="items-center gap-1.5 px-4 py-6">
+            <Text class={`${FS.xs} text-center text-fg-faint`}>{t("sidebar.no_match", { q: props.search.trim() })}</Text>
+            <Button
+              onPress={() => props.onSearch("")}
+              testID="table-list-clear-search"
+              class="h-6 rounded-(--radius) px-2 hover:bg-list-hover active:bg-secondary-active"
+            >
+              <Text class={`${FS.xs} text-foreground`}>{t("search_field.clear")}</Text>
+            </Button>
+          </View>
         </If>
         <List
           each={filtered()}
@@ -356,30 +418,38 @@ function TablesPane(props: { conn: Connection; search: string; onSearch: (v: str
             const active = () => activeTable() === name();
             return (
               <CtxMenu trigger={
-                <Button
-                  onPress={() => openTable(conn().id, name())}
-                  selected={active()}
-                  accessibilityLabel={name()}
-                  class="relative h-[30px] flex-row items-center gap-2 rounded-(--radius) pl-3 pr-2.5"
-                  classList={{ "bg-sidebar-accent": active(), "hover:bg-list-hover": !active() }}
-                >
-                  <If when={active()}>
-                    <View class="absolute bottom-[5px] left-0 top-[5px] w-[3px] rounded-r-[3px] bg-linear-to-b from-primary to-ai" />
-                  </If>
-                  <View style={{ opacity: active() ? 1 : 0.72 }}>
-                    <Icon name={OBJECT_ICON[conn().kind]} size={13} color={active() ? "data" : "primary"} />
-                  </View>
-                  <MiddleEllipsis
-                    text={name()}
-                    class={`${FS.sm} font-medium ${active() ? "text-foreground" : "text-fg-soft"}`}
-                  />
-                </Button>
+                <View class="flex-row items-center gap-0.5">
+                  <Button
+                    onPress={() => openTable(conn().id, name())}
+                    selected={active()}
+                    accessibilityLabel={name()}
+                    class="relative h-[30px] min-w-0 flex-1 flex-row items-center gap-2 rounded-(--radius) pl-3 pr-2.5"
+                    classList={{ "bg-sidebar-accent": active(), "hover:bg-list-hover": !active() }}
+                  >
+                    <Icon name={OBJECT_ICON[conn().kind]} size={13} color={active() ? "foreground" : "muted-foreground"} />
+                    <MiddleEllipsis
+                      text={name()}
+                      class={`${FS.sm} font-medium ${active() ? "text-foreground" : "text-fg-soft"}`}
+                    />
+                  </Button>
+                  {/* 键盘 / 读屏也能打开表菜单(与右键同一份) */}
+                  <DropMenu
+                    testID={`table-actions:${name()}`}
+                    trigger={<IconButton small icon="ellipsis" tooltip={t("sidebar.table_actions", { table: name() })} />}
+                  >
+                    <TableMenuItems connId={conn().id} kind={conn().kind} table={name()} />
+                  </DropMenu>
+                </View>
               }>
                 <TableMenuItems connId={conn().id} kind={conn().kind} table={name()} />
               </CtxMenu>
             );
           }}
         </List>
+        {/* 库列表展开时点下方表列表区域即收起 */}
+        <If when={props.dbOpen}>
+          <View testID="db-list-dismiss" class="absolute inset-0" onPress={() => props.onDbOpen(false)} />
+        </If>
       </View>
     </View>
   );

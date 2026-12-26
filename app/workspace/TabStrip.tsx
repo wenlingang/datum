@@ -1,7 +1,7 @@
 // 标签条:新建查询 + 当前连接的 tab 列表(双击重命名、右键菜单)+ 结果的过滤 / 导出。
 // 对应 GPUI 版 workspace/chrome.rs 的 render_tab_strip。
 
-import { effect, type InputRef, Scroll, Text, View, type ViewRef } from "nsh";
+import { cleanup, effect, type InputRef, Scroll, Text, View, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
 import {
   canRename,
@@ -15,10 +15,12 @@ import {
   type WorkTab,
   workspace,
 } from "../store/workspace";
+import { focusKeys } from "../lib/a11y";
 import { runTabCommand } from "../tab";
 import type { IconName } from "../ui/icons";
 import { Icon, IconButton, TextField } from "../ui/kit";
 import { CtxMenu, DropMenu, MCheck, MItem, MSep } from "../ui/menu";
+import { conns } from "../store/conns";
 import { privacy } from "../store/privacy";
 import { FS } from "../ui/text";
 import { newQuery } from "./commands";
@@ -93,6 +95,21 @@ const TAB_ICON: Record<WorkTab["kind"], IconName> = {
   journal: "scroll-text",
 };
 
+/** 每个 tab 可点区域的 ref(按 tab id):方向键切换后把键盘焦点挪到新 tab 上。 */
+const tabRefs = new Map<string, ViewRef>();
+
+/** 焦点在某个 tab 上时按左右方向键(Home / End 到两端)切到相邻 tab,并把键盘焦点跟过去(WAI-ARIA tabs 的自动激活)。 */
+function stepTab(id: string, to: "prev" | "next" | "first" | "last") {
+  const tabs = workspace.visibleTabs();
+  const i = tabs.findIndex((x) => x.id === id);
+  if (i < 0 || tabs.length < 2) return;
+  const n = tabs.length;
+  const j = to === "prev" ? (i - 1 + n) % n : to === "next" ? (i + 1) % n : to === "first" ? 0 : n - 1;
+  const next = tabs[j];
+  focusTab(next);
+  tabRefs.get(next.id)?.focus();
+}
+
 function TabItem(props: { tab: () => WorkTab }) {
   const tab = () => props.tab();
   const active = () => workspace.activeTab()?.id === tab().id;
@@ -102,17 +119,19 @@ function TabItem(props: { tab: () => WorkTab }) {
   effect(() => {
     if (active()) box?.reveal({ horizontal: "nearest" });
   });
+  const id = props.tab().id;
+  cleanup(() => tabRefs.delete(id));
+  // 改名时输入框持有焦点,方向键留给输入框
+  const step = (to: "prev" | "next" | "first" | "last") => () => {
+    if (!renaming()) stepTab(id, to);
+  };
+  const keys = focusKeys({ left: step("prev"), right: step("next"), home: step("first"), end: step("last") });
   return (
     <View
       ref={box}
       class="relative h-full shrink-0 flex-row items-center border-r border-border pr-1.5"
       classList={{ "bg-tab-active": active() }}
     >
-      {/* 选中的 tab:底部渐变下划线,与顶栏下缘的品牌渐变线同色系(主色 → AI 紫);
-          放在顶部会和顶栏那条线贴着平行,粗细颜色都不一样,显得乱 */}
-      <If when={active()}>
-        <View class="pointer-events-none absolute bottom-0 left-0 right-0 h-0.5 bg-linear-to-r from-primary to-ai" />
-      </If>
       {/* 菜单常驻,重命名只换标题区:避免选中「重命名」时卸载正在收起的菜单 */}
       <CtxMenu
         disabled={renaming()}
@@ -122,6 +141,7 @@ function TabItem(props: { tab: () => WorkTab }) {
           // 后面的 tab 跟着挪位,等抬起时已不在指针下,点击落空,得再点一次。双击重命名(仅查询页)
           // 要点击次数,仍在 onPress 里判断(role 为 tab)
           <View
+            ref={(r: ViewRef) => tabRefs.set(id, r)}
             onTouchStart={() => {
               if (!renaming()) focusTab(tab());
             }}
@@ -130,6 +150,8 @@ function TabItem(props: { tab: () => WorkTab }) {
               if (e.clickCount >= 2 && canRename(tab())) startRename(tab().id);
               else focusTab(tab());
             }}
+            onFocus={keys.onFocus}
+            onBlur={keys.onBlur}
             role="tab"
             accessibilityLabel={tab().title()}
             accessibilityState={{ selected: active() }}
@@ -137,12 +159,12 @@ function TabItem(props: { tab: () => WorkTab }) {
             class="h-full flex-row items-center gap-1.5 pl-3"
           >
             <View testID={`tab-icon:${tab().title()}`}>
-              <Icon name={TAB_ICON[tab().kind]} size={14} color={active() ? "data" : "fg-faint"} />
+              <Icon name={TAB_ICON[tab().kind]} size={14} color={active() ? "foreground" : "muted-foreground"} />
             </View>
             <If
               when={renaming()}
               else={
-                // 字重不随选中变化(粗细一变宽度就变,tab 会挪位);选中靠颜色、底色和底部渐变下划线区分
+                // 字重不随选中变化(粗细一变宽度就变,tab 会挪位);选中只靠底色 + 前景色加深区分
                 <Text
                   class={`line-clamp-1 ${FS.sm} max-w-40 font-medium`}
                   classList={{ "text-foreground": active(), "text-muted-foreground": !active() }}
@@ -235,13 +257,26 @@ export function TabStrip() {
     <View class="h-10 shrink-0 flex-row items-stretch border-b border-border bg-tab-bar">
       {/* 滚动区按内容宽度、放不下时收窄并在里面滚动;「+」在它外面紧跟其后:
           tab 少时挨着最后一个 tab,多到要滚动时固定在右侧,不跟着滚走 */}
-      <Scroll horizontal class="min-w-0 shrink" contentClass="h-full flex-row" testID="tab-strip">
+      <Scroll horizontal class="min-w-0 shrink" contentClass="h-full flex-row" testID="tab-strip" role="tablist">
         <Each of={workspace.visibleTabs()} key={(tab) => tab.id}>
           {(tab) => <TabItem tab={tab} />}
         </Each>
       </Scroll>
       <View class="shrink-0 flex-row items-center px-1.5">
-        <IconButton icon="plus" tooltip={t("workspace.new_query_tooltip")} onPress={newQuery} testID="new-query-tab" />
+        {/* 没有可用的连接时禁用,tooltip 说明原因 */}
+        <IconButton
+          icon="plus"
+          tooltip={
+            workspace.headConn()
+              ? t("workspace.new_query_tooltip")
+              : conns.list().length === 0
+                ? t("workspace.create_conn_first")
+                : t("workspace.select_conn_first")
+          }
+          disabled={!workspace.headConn()}
+          onPress={newQuery}
+          testID="new-query-tab"
+        />
       </View>
       <View class="flex-1" />
       <ResultTools />

@@ -4,7 +4,7 @@
 // 编辑时实时校验(json 列不合法时不能暂存),可一键格式化 / 压缩。格式化在原生侧做,
 // 键顺序与数字写法不变(JS 的 JSON.parse + stringify 会改写大数和 1.10)。
 
-import { cleanup, Clipboard, computed, Scroll, signal, Text, View } from "nsh";
+import { batch, cleanup, Clipboard, computed, Scroll, signal, Text, View } from "nsh";
 import { Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import { grid } from "../lib/native";
@@ -13,11 +13,20 @@ import { editorText } from "../ui/editor";
 import { FS } from "../ui/text";
 import { JsonTree } from "./JsonTree";
 import { ViewSwitch } from "./ui";
-import { canFilterJson, filterByJson, isJsonDoc, stageEdit, type CellDialogState, type TabModel } from "./model";
+import {
+  canFilterJson,
+  filterByJson,
+  isJsonDoc,
+  stageEdit,
+  unstageEdit,
+  viewRow,
+  type CellDialogState,
+  type TabModel,
+} from "./model";
 import { revealOpenCell } from "./mask";
 import { privacy } from "../store/privacy";
 import { isJsonType } from "./values";
-import { DialogFrame } from "../dialogs/controls";
+import { confirmDiscard, DialogFrame } from "../dialogs/controls";
 import { Btn, Icon } from "../ui/kit";
 
 /** 值能解析为 JSON 对象 / 数组时返回 2 空格缩进的格式化文本(键顺序、数字写法不变)。 */
@@ -31,7 +40,13 @@ export function jsonErrorText(e: JsonError): string {
   return t("json.error_at", { line: e.line, column: e.column, reason });
 }
 
-function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
+/** 编辑器交给外框的口子:有没有没暂存的修改、暂存一下(暂存不了返回 false) */
+interface CellEditorApi {
+  unsaved: () => boolean;
+  stage: () => boolean;
+}
+
+function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api: CellEditorApi) => () => void }) {
   const c = props.cell;
   /** 遮罩中的格子:只读显示遮罩值,点「显示原值」后重开成原值才能修改 */
   const masked = !!c.masked;
@@ -43,21 +58,28 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
   const initial = tryFormatJson(c.value ?? "") ?? c.value ?? "";
   const draft = signal(initial);
   const base = signal(initial);
+  // NULL 单独记:编辑器里是空的,但暂存时写 NULL 而不是 '';输入任何内容即离开 NULL
+  const isNull = signal(c.value === null);
+  const baseNull = signal(isNull());
   const staged = signal(false);
+  /** 这格在模型里有暂存的修改(打开时就有,或在弹窗里暂存过):可「还原」 */
+  const hasStaged = signal(!!c.staged);
   const view = signal<"tree" | "text">(json && isJsonDoc(initial) ? "tree" : "text");
   // 编辑器不受控:用户输入只回报到 draft;格式化 JSON 等程序修改经 setValue 推回(见 ui/editor)
   const draftText = editorText(
     () => draft(),
     (v) => {
       draft.set(v);
+      // 「设为 NULL」推回的空文本不算输入
+      if (v !== "") isNull.set(false);
       staged.set(false);
     },
   );
   const copied = signal(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => timer && clearTimeout(timer));
-  const dirty = () => draft() !== base();
-  const check = computed(() => (json ? grid.jsonParse(draft()) : null));
+  const dirty = () => isNull() !== baseNull() || (!isNull() && draft() !== base());
+  const check = computed(() => (json && !isNull() ? grid.jsonParse(draft()) : null));
   const jsonError = () => {
     const r = check();
     return r && !r.ok ? r.error : null;
@@ -65,11 +87,36 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
   const blocked = () => jsonCol && jsonError() !== null;
 
   const stage = () => {
-    if (!editable || !dirty() || blocked()) return;
-    stageEdit(props.m, c.viewIx, c.colIx, draft());
+    if (!editable || !dirty() || blocked()) return false;
+    stageEdit(props.m, c.viewIx, c.colIx, isNull() ? null : draft());
     base.set(draft());
+    baseNull.set(isNull());
     staged.set(true);
+    hasStaged.set(true);
+    return true;
   };
+  const setNull = () => {
+    draft.set("");
+    isNull.set(true);
+    staged.set(false);
+    view.set("text");
+  };
+  /** 丢弃这格的暂存修改(连同弹窗里没暂存的输入),编辑器回到库里的值 */
+  const revert = () => {
+    unstageEdit(props.m, c.viewIx, c.colIx);
+    const orig = viewRow(props.m, c.viewIx)?.[c.colIx] ?? null;
+    const text = tryFormatJson(orig ?? "") ?? orig ?? "";
+    batch(() => {
+      draft.set(text);
+      base.set(text);
+      isNull.set(orig === null);
+      baseNull.set(orig === null);
+      staged.set(false);
+      hasStaged.set(false);
+    });
+  };
+  // 只读格子里格式化 JSON 也会改 draft,那不算修改
+  cleanup(props.register({ unsaved: () => editable && dirty(), stage }));
   const copy = async () => {
     await Clipboard.writeText(draft());
     copied.set(true);
@@ -92,8 +139,9 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
     : undefined;
 
   return (
-    <View class="h-[560px] w-full">
-      <View class="flex-row items-center gap-2 pb-2">
+    // 优先 560 高;窗口矮时(外框最高 94%)整体收缩,只压编辑区,标题行和底部按钮不动
+    <View class="h-[560px] min-h-0 w-full shrink">
+      <View class="shrink-0 flex-row items-center gap-2 pb-2">
         <Text class={`${FS.sm} font-mono font-semibold text-foreground`}>{c.column}</Text>
         <If when={c.dataType}>
           {(ty) => (
@@ -102,11 +150,11 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
             </Text>
           )}
         </If>
-        <If when={c.value === null}>
-          <Text class={`${FS.xs} text-fg-faint`}>(NULL)</Text>
+        <If when={isNull()}>
+          <Text testID="cell-null" class={`${FS.xs} font-semibold text-cell-null`}>NULL</Text>
         </If>
         <View class="flex-1" />
-        <If when={json}>
+        <If when={json && !isNull()}>
           <ViewSwitch
             value={view()}
             onChange={(v) => view.set(v)}
@@ -118,7 +166,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
         </If>
       </View>
       <If when={masked}>
-        <View testID="cell-masked" class="mb-2 flex-row items-center gap-2 rounded-(--radius) border border-border bg-panel px-3 py-2">
+        <View testID="cell-masked" class="mb-2 shrink-0 flex-row items-center gap-2 rounded-(--radius) border border-border bg-panel px-3 py-2">
           <Icon name="eye-off" size={14} color="muted-foreground" />
           <Text class={`${FS.sm} min-w-0 flex-1 text-muted-foreground`}>
             {privacy.demo() ? t("mask.cell_masked_demo") : c.editable ? t("mask.cell_masked_edit") : t("mask.cell_masked")}
@@ -162,6 +210,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
             defaultValue={draftText.defaultValue}
             onChange={draftText.onChange}
             readOnly={!editable}
+            placeholder={isNull() ? (editable ? t("cell.null_placeholder") : "NULL") : null}
             language={json ? "json" : undefined}
             lineNumbers={false}
             folding={false}
@@ -171,10 +220,10 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
           />
         </View>
       </View>
-      <View class="flex-row items-center justify-between gap-3 pt-3">
+      <View class="shrink-0 flex-row items-center justify-between gap-3 pt-3">
         <View class="min-w-0 flex-1 flex-row items-center gap-3">
           <Text class={`${FS.xs} shrink-0 font-mono text-fg-faint`}>{t("cell.chars", { n: [...draft()].length })}</Text>
-          <If when={json}>
+          <If when={json && !isNull()}>
             <If
               when={jsonError()}
               else={
@@ -200,7 +249,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
           </If>
         </View>
         <View class="shrink-0 flex-row gap-2">
-          <If when={json && view() === "text"}>
+          <If when={json && view() === "text" && !isNull()}>
             <Btn
               small
               testID="cell-json-format"
@@ -226,6 +275,26 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
             onPress={() => void copy()}
           />
           <If when={editable}>
+            <If when={hasStaged()}>
+              <Btn
+                small
+                testID="cell-revert"
+                variant="ghost"
+                icon="rotate-ccw"
+                label={t("cell.revert")}
+                tooltip={t("cell.revert_tooltip")}
+                onPress={revert}
+              />
+            </If>
+            <Btn
+              small
+              testID="cell-set-null"
+              variant="outline"
+              label={t("cell.set_null")}
+              disabled={isNull() || !!c.notNull}
+              tooltip={c.notNull ? t("cell.not_null_tooltip") : t("cell.set_null_tooltip")}
+              onPress={setNull}
+            />
             <Btn
               small
               testID="cell-stage"
@@ -233,7 +302,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
               disabled={blocked()}
               label={staged() && !dirty() ? t("cell.staged") : t("cell.stage")}
               tooltip={blocked() ? t("json.invalid_cannot_stage") : t("cell.stage_tooltip")}
-              onPress={stage}
+              onPress={() => void stage()}
             />
           </If>
         </View>
@@ -246,17 +315,35 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState }) {
 export function CellDialog(props: { m: TabModel }) {
   const m = props.m;
   const close = () => m.cell.set(null);
+  const editor = signal<CellEditorApi | null>(null);
+  const register = (api: CellEditorApi) => {
+    editor.set(api);
+    // 换格子时新编辑器先挂上,旧的后卸:只清自己
+    return () => {
+      if (editor() === api) editor.set(null);
+    };
+  };
+  // 有没暂存的修改时:Esc(或点遮罩)直接暂存再关;暂存不了(JSON 不合法)或点 × 先问是否放弃
+  const requestClose = (via: "cancel" | "dismiss") => {
+    if (via === "cancel" && editor()?.stage()) {
+      close();
+      return;
+    }
+    void confirmDiscard().then((ok) => ok && close());
+  };
   return (
     <DialogFrame
       open={m.cell() !== null}
       onClose={close}
+      dirty={editor()?.unsaved() ?? false}
+      onRequestClose={requestClose}
       testID="cell-dialog"
       title={m.cell()?.editable && !m.cell()?.masked ? t("cell.edit_title") : t("cell.view_title")}
       width={880}
     >
       {/* 按格子与遮罩状态重建:「显示原值」后编辑器(不受控)要换成原值 */}
       <Each of={m.cell() ? [m.cell()!] : []} key={(c) => `${c.viewIx}:${c.colIx}:${c.masked ? "m" : "v"}`}>
-        {(c) => <CellEditor m={m} cell={c()} />}
+        {(c) => <CellEditor m={m} cell={c()} register={register} />}
       </Each>
     </DialogFrame>
   );

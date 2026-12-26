@@ -30,6 +30,8 @@ import {
 
 const fmt = (n: number) => n.toLocaleString();
 const MODES: TransferMode[] = ["create", "createOrAppend", "append", "recreate"];
+/** 表清单 + 列映射 + 脚本这一块的最小高度:矮窗口下保证列映射还有几行可见,不够时外层滚动 */
+const MAIN_MIN_H = 460;
 
 const STATUS_ICON: Record<TransferStatus, { icon: "circle-check" | "circle-x" | "loader-circle" | "clock" | "square" | "chevron-right"; color: string }> = {
   pending: { icon: "clock", color: "fg-faint" },
@@ -109,6 +111,7 @@ function Setup(props: { m: TransferModel }) {
           else={
             <Btn
               testID="xfer-start"
+              small
               variant="primary"
               icon="play"
               label={t("xfer.start")}
@@ -118,7 +121,7 @@ function Setup(props: { m: TransferModel }) {
             />
           }
         >
-          <Btn testID="xfer-cancel" icon="square" label={t("xfer.cancel")} onPress={() => cancel(m)} />
+          <Btn testID="xfer-cancel" small icon="square" label={t("xfer.cancel")} onPress={() => cancel(m)} />
         </If>
       </View>
       <View class="flex-row flex-wrap items-center gap-5">
@@ -141,7 +144,7 @@ function Setup(props: { m: TransferModel }) {
           onChange={(v) => setFlag(m, m.stopOnError, v)}
         />
       </View>
-      <If when={plan()?.blocked}>{(b) => <Text testID="xfer-blocked" class={`${FS.sm} text-negative`}>{b()}</Text>}</If>
+      <If when={plan()?.blocked}>{(b) => <ErrorText testID="xfer-blocked" text={b()} />}</If>
       <If when={m.planError()}>{(e) => <ErrorText text={e()} />}</If>
       <If when={m.error()}>{(e) => <ErrorText testID="xfer-error" text={e()} />}</If>
     </View>
@@ -196,7 +199,8 @@ function TableList(props: { m: TransferModel }) {
   const visible = () => visibleTables(m);
   const allOn = () => visible().length > 0 && visible().every((x) => m.selected().includes(x));
   return (
-    <View class="w-[320px] shrink-0 border-r border-border">
+    // 宽窗口 320;窄窗口(最小 900)按比例让出位置给列映射,不低于 200
+    <View class="shrink-0 border-r border-border" style={{ width: "32%", maxWidth: 320, minWidth: 200 }}>
       <View class="shrink-0 gap-2 border-b border-border px-3 py-2">
         <SearchField testID="xfer-search" value={m.search()} onChange={(v) => m.search.set(v)} placeholder={t("xfer.search")} clearable />
         <View class="flex-row items-center gap-2">
@@ -308,7 +312,7 @@ function TableDetail(props: { m: TransferModel; p: TransferTablePlan }) {
             <Text class={`${FS.xs} text-muted-foreground`}>{t("xfer.rows_est", { n: fmt(p().estRows ?? 0) })}</Text>
           </If>
         </View>
-        <If when={p().error}>{(e) => <Text testID="xfer-table-error" class={`${FS.sm} text-negative`}>{e()}</Text>}</If>
+        <If when={p().error}>{(e) => <ErrorText testID="xfer-table-error" text={e()} />}</If>
         <Each of={p().warnings}>
           {(w) => (
             <View class="flex-row items-start gap-1.5">
@@ -318,16 +322,19 @@ function TableDetail(props: { m: TransferModel; p: TransferTablePlan }) {
           )}
         </Each>
       </View>
-      <View class="h-8 shrink-0 flex-row items-center gap-3 border-y border-border bg-panel px-4">
-        <Text class={`${FS.xs} font-bold text-muted-foreground w-[180px]`}>{t("xfer.col_name")}</Text>
-        <Text class={`${FS.xs} font-bold text-muted-foreground w-[180px]`}>{t("xfer.col_source_type")}</Text>
-        <View class="w-3" />
-        <Text class={`${FS.xs} font-bold text-muted-foreground w-[200px]`}>{t("xfer.col_target_type")}</Text>
-      </View>
-      <Scroll class="min-h-0 flex-1">
-        <Each of={p().columns} key={(c) => `${c.name}\u0000${c.targetType}`}>
-          {(c) => <ColumnRow m={m} table={p()} col={c()} />}
-        </Each>
+      {/* 列映射的列宽是固定的:放不下时(窄窗口)表头和行一起横向滚动 */}
+      <Scroll horizontal class="min-h-0 flex-1" contentStyle={{ flexGrow: 1, minWidth: 720 }} testID="xfer-columns">
+        <View class="h-8 shrink-0 flex-row items-center gap-3 border-y border-border bg-panel px-4">
+          <Text class={`${FS.xs} font-bold text-muted-foreground w-[180px]`}>{t("xfer.col_name")}</Text>
+          <Text class={`${FS.xs} font-bold text-muted-foreground w-[180px]`}>{t("xfer.col_source_type")}</Text>
+          <View class="w-3" />
+          <Text class={`${FS.xs} font-bold text-muted-foreground w-[200px]`}>{t("xfer.col_target_type")}</Text>
+        </View>
+        <Scroll class="min-h-0 flex-1">
+          <Each of={p().columns} key={(c) => `${c.name}\u0000${c.targetType}`}>
+            {(c) => <ColumnRow m={m} table={p()} col={c()} />}
+          </Each>
+        </Scroll>
       </Scroll>
     </View>
   );
@@ -351,12 +358,10 @@ function Summary(props: { m: TransferModel }) {
           </Text>
           <Each of={x().tables.filter((y) => y.error)}>
             {(y) => (
-              <Text class={`${FS.xs} text-negative`}>
-                {y().source}: {y().error}
-              </Text>
+              <ErrorText size="xs" text={`${y().source}: ${y().error}`} />
             )}
           </Each>
-          <Each of={x().fkErrors}>{(e) => <Text class={`${FS.xs} text-negative`}>{e()}</Text>}</Each>
+          <Each of={x().fkErrors}>{(e) => <ErrorText size="xs" text={e()} />}</Each>
         </View>
       )}
     </If>
@@ -403,32 +408,36 @@ export function Transfer(props: { m: TransferModel }) {
   const detail = () => focusedPlan(m);
   return (
     <View testID="transfer" class="min-h-0 flex-1 bg-background">
+      {/* 顶部设置栏(含「开始」)固定;下面是滚动区:窗口够高时铺满视口(flexGrow),
+          矮窗口(900×600)下主区至少 MAIN_MIN_H 高、整体可滚,列映射行不会落到窗口外 */}
       <Setup m={m} />
-      <Summary m={m} />
-      <View class="min-h-0 flex-1 flex-row">
-        <TableList m={m} />
-        <View class="min-h-0 flex-1">
-          <If
-            when={detail()}
-            else={
-              <View class="flex-[3] items-center justify-center p-6">
-                <Hint>{m.selected().length === 0 ? t("xfer.empty") : m.planning() ? t("xfer.planning") : t("xfer.pick_table")}</Hint>
+      <Scroll class="min-h-0 flex-1" contentStyle={{ flexGrow: 1 }} testID="xfer-body">
+        <Summary m={m} />
+        <View class="flex-1 flex-row" style={{ minHeight: MAIN_MIN_H }}>
+          <TableList m={m} />
+          <View class="min-h-0 flex-1">
+            <If
+              when={detail()}
+              else={
+                <View class="flex-[3] items-center justify-center p-6">
+                  <Hint>{m.selected().length === 0 ? t("xfer.empty") : m.planning() ? t("xfer.planning") : t("xfer.pick_table")}</Hint>
+                </View>
+              }
+            >
+              {/* 换表或目标名变了就重建(输入框的草稿从新值开始) */}
+              <Each of={detail() ? [detail()!] : []} key={(x) => `${x.source}\u0000${x.target}`}>
+                {(p) => <TableDetail m={m} p={p()} />}
+              </Each>
+            </If>
+            <View class="min-h-0 flex-[2] border-t border-border">
+              <View class="h-9 shrink-0 flex-row items-center border-b border-border px-3">
+                <SectionLabel class="flex-1">{t("xfer.script")}</SectionLabel>
               </View>
-            }
-          >
-            {/* 换表或目标名变了就重建(输入框的草稿从新值开始) */}
-            <Each of={detail() ? [detail()!] : []} key={(x) => `${x.source}\u0000${x.target}`}>
-              {(p) => <TableDetail m={m} p={p()} />}
-            </Each>
-          </If>
-          <View class="min-h-0 flex-[2] border-t border-border">
-            <View class="h-9 shrink-0 flex-row items-center border-b border-border px-3">
-              <SectionLabel class="flex-1">{t("xfer.script")}</SectionLabel>
+              <Editor testID="xfer-sql" class="flex-1 bg-editor" value={m.plan()?.sql ?? ""} readOnly language="sql" fontSize={13} softWrap />
             </View>
-            <Editor testID="xfer-sql" class="flex-1 bg-editor" value={m.plan()?.sql ?? ""} readOnly language="sql" fontSize={13} softWrap />
           </View>
         </View>
-      </View>
+      </Scroll>
       <ConfirmStart m={m} />
     </View>
   );

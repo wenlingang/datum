@@ -45,8 +45,9 @@ pub async fn sqlite_import_sql(
     state: &AppState,
     id: String,
     statements: Vec<String>,
+    ctl: Option<std::sync::Arc<crate::sql_import::Control>>,
 ) -> AppResult<usize> {
-    state.sqlite_pool.blocking(move |p| p.import_sql(&id, &statements)).await
+    state.sqlite_pool.blocking(move |p| p.import_sql(&id, &statements, ctl.as_deref())).await
 }
 
 pub async fn sqlite_table_detail(

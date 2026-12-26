@@ -7,13 +7,21 @@ import { Button, Popover, TextView } from "nsh/base";
 import { t } from "nsh/i18n";
 import { ConfirmFrame } from "../dialogs/controls";
 import { installConfirm, installUpdate, pendingWork, promptVersion, requestInstall, retryUpdate, skipVersion, updatePanel, updates } from "../store/update";
-import { Btn } from "../ui/kit";
+import { Btn, tip } from "../ui/kit";
 import { FS } from "../ui/text";
 
 const POPUP = "rounded-(--radius-lg) border border-border bg-popover shadow-lg";
 
 /** 更新说明的最大高度(约 5 行),超出部分底部渐隐。 */
 const NOTES_MAX_HEIGHT = 100;
+
+/** 失败原因在标签里最多显示的字数(全文在提示里),保证「重试」不被挤掉。 */
+const REASON_MAX = 40;
+
+const shortReason = (error: string) => {
+  const chars = Array.from(error.replace(/\s+/g, " ").trim());
+  return chars.length > REASON_MAX ? `${chars.slice(0, REASON_MAX).join("")}…` : chars.join("");
+};
 
 const releasePage = (version: string) => `https://github.com/wenlingang/datum/releases/tag/v${version}`;
 
@@ -31,10 +39,16 @@ export function UpdatePill() {
       return x.pct == null ? t("workspace.update_downloading_unknown", { version }) : t("workspace.update_downloading", { version, pct: x.pct });
     if (x.kind === "checking") return t("workspace.update_checking");
     if (x.kind === "installing") return t("workspace.update_installing");
-    if (x.kind === "failed") return t("workspace.update_failed_pill");
+    if (x.kind === "failed")
+      return x.error ? t("workspace.update_failed_pill_reason", { error: shortReason(x.error) }) : t("workspace.update_failed_pill");
     return t("workspace.update_pill", { version });
   };
   const failed = () => s().kind === "failed";
+  /** 失败时的完整原因(悬停提示) */
+  const failTip = () => {
+    const x = s();
+    return x.kind === "failed" && x.error ? tip(t("workspace.update_failed_tip", { error: x.error })) : undefined;
+  };
   // 标签就是 Popover 的 trigger,按下由 Popover 报告开关(按钮上再挂 onPress 会切换两次)。
   // 失败:按下 = 重新检查;可更新:开关面板;下载 / 安装中:不打开
   const onOpenChange = (open: boolean) => {
@@ -76,6 +90,7 @@ export function UpdatePill() {
           trigger={
             <Button
               testID="update-pill"
+              tooltip={failTip()}
               class={`mr-2 h-5 shrink-0 flex-row items-center gap-1.5 rounded-full px-2 ${failed() ? "bg-negative/15" : "bg-primary/15"} hover:opacity-90`}
             >
               <If when={!failed()}>
@@ -119,6 +134,7 @@ export function UpdatePill() {
                     testID="update-full-notes"
                     variant="ghost"
                     small
+                    icon="file-text"
                     label={t("workspace.update_full_notes")}
                     onPress={() => void openUrl(releasePage(u().version)).catch(() => {})}
                   />

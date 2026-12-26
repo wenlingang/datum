@@ -12,7 +12,10 @@ test("空工作区:提示选连接,竖轨列出连接", async () => {
   const app = await open("../App.tsx", desktop);
   await app.waitFor("text:Ready");
   expect(app.count("id:empty-workspace")).toBe(1);
-  expect(app.shows("id:empty-new-query")).toBe(true);
+  // 有连接但没选中:提示去左侧选连接,不给点了只会报错的「新建 SQL 查询」
+  expect(app.shows("id:empty-hint >> text:Pick a connection on the left to browse its tables or write SQL")).toBe(true);
+  expect(app.shows("id:empty-new-query")).toBe(false);
+  expect(app.shows("id:empty-new-conn")).toBe(false);
   expect(app.count("id:rail-c-roastery")).toBe(1);
 });
 
@@ -92,7 +95,7 @@ test("AI 对话工作台:对话铺满主区域、侧栏保留;再按一次或 �
   // 标签页区域与右侧面板收起,侧栏还在
   expect(app.shows("id:ai-panel")).toBe(false);
   expect(app.shows("id:table-search")).toBe(true);
-  expect(app.shows("text:Exit Full Screen")).toBe(true);
+  expect(app.shows("text:Back to Side Panel")).toBe(true);
   await app.press("id:ai-fullscreen");
   await app.waitFor("id:ai-workbench", { state: "gone" });
   // 退出后 AI 面板仍在右侧
@@ -109,10 +112,12 @@ test("结构对比:roastery 对比 shop,列出差异并生成迁移脚本", asyn
   await app.press("id:rail-c-roastery");
   await app.waitFor("label:products");
   await app.press("label:Connection Actions");
-  await app.press("label:Compare Schema");
+  await app.press("text:Compare & Migrate");
+  await app.press("label:Compare Schema…");
   await app.waitFor("id:schema-diff");
   expect(app.enabled("id:sdiff-run")).toBe(false);
-  await app.press("id:sdiff-target:shop");
+  await app.press("id:sdiff-target");
+  await app.press("text:shop >> nth=-1");
   await app.press("id:sdiff-run");
   await app.waitFor("id:sdiff-summary", { timeout: 10_000 });
   // roastery 的表在 shop 里都没有;shop 独有的 items 只会生成注释掉的 DROP
