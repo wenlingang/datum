@@ -6,12 +6,12 @@ import { cleanup, computed, signal, Text, View, type Signal } from "nsh";
 import { Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import { db, dialogsNative, errorText, sql, store } from "../lib/native";
-import { supportsSql } from "../lib/types";
+import { type RiskFinding, supportsSql } from "../lib/types";
 import { askNotifyPermission } from "../lib/notify";
 import { conns, refreshTables } from "../store/conns";
 import { notifyTaskDone } from "../store/taskDone";
 import { recordWrite } from "../store/journal";
-import { Btn, DbIcon, color, SectionLabel } from "../ui/kit";
+import { Btn, DbIcon, EnvBadge, Icon, color, SectionLabel } from "../ui/kit";
 import { editorText } from "../ui/editor";
 import { FS } from "../ui/text";
 import { DialogFrame, Dropdown, Segmented } from "./controls";
@@ -69,6 +69,8 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
   const text = signal("");
   const fileName = signal<string | null>(null);
   const report = signal<Report | null>(null);
+  /** 目标是 prod 且脚本会写数据:第一次点「开始导入」先列出要确认的内容,再点一次才执行 */
+  const prodGate = signal<{ writes: number; danger: RiskFinding[] } | null>(null);
   // 编辑器不受控:用户输入只回报到 text;选文件载入的内容经 setValue 推回(见 ui/editor)
   const sqlText = editorText(
     () => text(),
@@ -76,6 +78,7 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
       text.set(v);
       settle(v);
       report.set(null);
+      prodGate.set(null);
     },
   );
   let alive = true;
@@ -118,6 +121,7 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
       const content = store.readSqlFile(path);
       text.set(content);
       settle(content, true);
+      prodGate.set(null);
       fileName.set(path.split(/[\\/]/).pop() ?? path);
       report.set(null);
     } catch (e) {
@@ -130,10 +134,22 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
     // 用最新的文本(停顿还没到 300ms 时缓存可能是旧的)
     const stmts = settled() === text() ? statements() : split(text());
     if (!conn || stmts.length === 0 || running()) return;
-    props.running.set(true);
-    report.set(null);
     // 写操作留痕:整段脚本记一条(超长的由写日志截断并标记);只读脚本不记
     const write = !sql.isReadOnly(stmts.join(";\n"));
+    // prod:和编辑器一样从严审查,先在对话框里列出写语句条数和破坏性语句,用户再点一次才执行
+    if (conn.env === "prod" && write && prodGate() === null) {
+      const joined = stmts.join(";\n");
+      const findings = conn.kind === "mysql" ? sql.analyzeMysql(joined, true) : sql.analyze(joined, true);
+      prodGate.set({
+        writes: stmts.filter((s) => !sql.isReadOnly(s)).length,
+        danger: findings.filter((f) => f.level === "danger"),
+      });
+      report.set(null);
+      return;
+    }
+    prodGate.set(null);
+    props.running.set(true);
+    report.set(null);
     const started = Date.now();
     void askNotifyPermission();
     // 结束提示:对话框自己显示结果,只在窗口不在前台时发系统通知(只写连接名与条数)
@@ -169,7 +185,10 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
   return (
     <View class="gap-3.5">
       <View class="gap-1.5">
-        {label(t("import.target"))}
+        <View class="flex-row items-center gap-1.5">
+          {label(t("import.target"))}
+          <If when={current()}>{(c) => <EnvBadge env={c().env} />}</If>
+        </View>
         <Dropdown
           testID="import-target"
           items={choices().map((c) => ({ value: c.id, title: c.name, leading: () => <DbIcon kind={c.kind} size={14} /> }))}
@@ -182,6 +201,7 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
           onChange={(id) => {
             connId.set(id);
             report.set(null);
+            prodGate.set(null);
           }}
         />
       </View>
@@ -231,13 +251,38 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
           </View>
         )}
       </If>
+      <If when={prodGate()}>
+        {(g) => (
+          <View testID="import-prod-gate" class="gap-1.5 rounded-(--radius-lg) border border-destructive px-3 py-2.5">
+            <View class="flex-row items-center gap-1.5">
+              <Icon name="triangle-alert" size={14} color="destructive" />
+              <Text class={`${FS.sm} flex-1 font-bold text-foreground`}>
+                {t("import.prod_confirm", { conn: current()?.name ?? "", count: g().writes })}
+              </Text>
+            </View>
+            <If when={g().danger.length > 0}>
+              <Text class={`${FS.xs} text-foreground`}>{t("import.prod_danger", { count: g().danger.length })}</Text>
+              <Each of={g().danger.slice(0, 5)}>
+                {(f) => (
+                  <Text class={`${FS.xs} line-clamp-1 font-mono text-muted-foreground`}>
+                    {`${f().kind} · ${f().sql.replace(/\s+/g, " ")}`}
+                  </Text>
+                )}
+              </Each>
+              <If when={g().danger.length > 5}>
+                <Text class={`${FS.xs} text-muted-foreground`}>{t("import.prod_danger_more", { count: g().danger.length - 5 })}</Text>
+              </If>
+            </If>
+          </View>
+        )}
+      </If>
       <View class="flex-row justify-end gap-2.5">
         <Btn testID="import-close" variant="outline" label={t("import.close")} disabled={running()} onPress={props.onClose} />
         <Btn
           testID="import-run"
-          variant="primary"
+          variant={prodGate() ? "danger" : "primary"}
           loading={running()}
-          label={running() ? t("import.importing") : t("import.start")}
+          label={running() ? t("import.importing") : prodGate() ? t("import.prod_start") : t("import.start")}
           disabled={!current() || (settled() === text() ? count() === 0 : !text().trim())}
           onPress={() => void run()}
         />

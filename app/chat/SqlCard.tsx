@@ -6,9 +6,9 @@ import { Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import { impactRowsText } from "../lib/i18n";
 import { errorText, sql as sqlNative } from "../lib/native";
-import type { DbKind, WriteImpact } from "../lib/types";
+import type { DbKind, Env, WriteImpact } from "../lib/types";
 import { toast } from "../store/toast";
-import { Btn, DbIcon, Icon } from "../ui/kit";
+import { Btn, DbIcon, EnvBadge, Icon } from "../ui/kit";
 import { editorText } from "../ui/editor";
 import { FS } from "../ui/text";
 import { executeSql, runInEditor, target, undoCard } from "./actions";
@@ -152,7 +152,12 @@ export function SqlCard(props: {
   const value = () => (props.streaming ? props.sql : (state().value ?? props.sql));
   const dirty = () => value() !== props.sql;
   const statements = () => sqlNative.statements(value()).length;
-  const destructive = () => sqlNative.analyze(value()).length > 0;
+  const env = (): Env | undefined => {
+    const to = target();
+    return to ? chatDeps.envOf(to.connId) : undefined;
+  };
+  // prod 连接和编辑器一样从严:带 WHERE 的 UPDATE / DELETE 等写语句也算需要警示
+  const destructive = () => sqlNative.analyze(value(), env() === "prod").length > 0;
   const run = () => state().run;
 
   const request = (insert: boolean) => {
@@ -162,13 +167,17 @@ export function SqlCard(props: {
       sql: v,
       insert,
       target: props.target,
+      env: env(),
       statements: sqlNative.statements(v).length,
-      destructive: sqlNative.analyze(v).length > 0,
+      destructive: sqlNative.analyze(v, env() === "prod").length > 0,
     });
   };
   const clickInsert = () => {
     const v = value();
-    if (sqlNative.isReadOnly(v)) runInEditor(v, false);
+    // prod 上审查会拦下的语句:不在卡片上确认,直接交给编辑器的审查框(影响行数预估、MySQL 改表评估),只确认一次。
+    // 审查不拦的非只读语句(如单独的 BEGIN / COMMIT)仍走卡片确认,确认后不在只读会话里执行
+    const prodReview = env() === "prod" && sqlNative.analyze(v, true).length > 0;
+    if (sqlNative.isReadOnly(v) || prodReview) runInEditor(v, false);
     else request(true);
   };
 
@@ -394,11 +403,14 @@ export function SqlConfirmDialog() {
             confirmVariant={req().destructive ? "danger" : "primary"}
             onConfirm={() => void confirmed(req())}
           >
-            <Text class={`${FS.sm} text-popover-foreground`}>
-              {req().insert
-                ? t("sql_card.confirm_body_insert", { target: req().target, what: what() })
-                : t("sql_card.confirm_body", { target: req().target, what: what() })}
-            </Text>
+            <View class="flex-row items-center gap-1.5">
+              <Text class={`${FS.sm} flex-1 text-popover-foreground`}>
+                {req().insert
+                  ? t("sql_card.confirm_body_insert", { target: req().target, what: what() })
+                  : t("sql_card.confirm_body", { target: req().target, what: what() })}
+              </Text>
+              <If when={req().env}>{(e) => <EnvBadge env={e()} />}</If>
+            </View>
             <View class="overflow-hidden rounded-(--radius) border border-border bg-editor">
               <SqlEditor value={req().sql} readOnly maxRows={16} />
             </View>

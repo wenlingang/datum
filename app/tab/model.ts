@@ -617,6 +617,8 @@ export function stop(m: TabModel) {
 
 /** 运行编辑器里的 SQL(或 Redis 命令)。`override` 用于「插入并运行」「再次执行历史」。 */
 export function run(m: TabModel, override?: string, skipHistory = false, skipRisk = false) {
+  // 上一次还没执行完:忽略。否则慢的写语句没返回时再按一次 ⌘↵,同一条语句会发出去两次
+  if (m.running()) return;
   const sql = override ?? sqlToRun(m);
   if (!sql.trim()) {
     m.err.set(m.dbKind === "redis" ? t("tab.empty_command") : t("tab.empty_sql"));
@@ -923,6 +925,8 @@ async function runRedis(m: TabModel, cmd: string, skipHistory: boolean) {
 /** EXPLAIN 当前/选中的 SQL(纯 EXPLAIN 不执行查询)。 */
 export function explain(m: TabModel, override?: string) {
   if (!supportsSql(m.dbKind) || m.kind !== "query") return;
+  // 执行中:先返回的 EXPLAIN 会把「执行中」清掉,正在跑的写语句就又能再点一次
+  if (m.running()) return;
   const sql = override ?? sqlToRun(m);
   if (!sql.trim()) {
     m.err.set(t("tab.empty_sql"));
@@ -947,7 +951,7 @@ export function suggestIndexes(m: TabModel, override?: string) {
 /** 对当前执行计划的语句真正执行一次(EXPLAIN ANALYZE),拿到实际耗时与行数;只对只读语句开放。 */
 export function explainAnalyze(m: TabModel) {
   const last = m.lastRun();
-  if (!last?.explain || !sqlText.isReadOnly(last.sql)) return;
+  if (m.running() || !last?.explain || !sqlText.isReadOnly(last.sql)) return;
   void runExplain(m, last.sql, true);
 }
 
@@ -1041,6 +1045,8 @@ export function cycleSort(m: TabModel, col: string) {
 /** 刷新当前 tab:表 tab 重拉结构与当前页;查询 tab 只重跑查询类语句(写语句不隐式重放)。 */
 export function refresh(m: TabModel) {
   if (m.kind === "query") {
+    // 还在执行:不重跑(run 也会忽略),免得提示「正在重新执行」却什么都没做
+    if (m.running()) return;
     const sql = sqlToRun(m);
     if (!sql.trim()) toast.info(t("tab.refreshed_tables"));
     else if (supportsSql(m.dbKind) && !sqlText.isQuery(sql)) toast.info(t("tab.refresh_skip_write"));
@@ -1161,10 +1167,15 @@ export function toggleDelete(m: TabModel, viewIx: number) {
 export async function commit(m: TabModel) {
   const table = m.table;
   if (!table) return;
-  const edits = Object.values(m.dirty());
+  const committed = m.dirty();
+  const sentEdits = Object.keys(committed);
+  const sentDeletes = m.deletes();
+  const edits = Object.values(committed);
   const pk = pkCol(m);
-  const deletes: RowDelete[] = pk ? m.deletes().map((v) => ({ table, pkCol: pk, pkValue: v })) : [];
+  const deletes: RowDelete[] = pk ? sentDeletes.map((v) => ({ table, pkCol: pk, pkValue: v })) : [];
   if (edits.length === 0 && deletes.length === 0) return;
+  // 上一次提交还没返回:暂存要成功后才清空,再按一次 ⌘S 会把同一批改动再提交一遍
+  if (m.running()) return;
   const token = ++m.token;
   m.running.set(true);
   // 提交前把暂存的改动写成等价 SQL 抓快照:写操作记录里留痕,提交后可撤销
@@ -1179,11 +1190,19 @@ export async function commit(m: TabModel) {
   try {
     const affected = await db.commitEdits(m.dbKind, m.connId, edits, deletes);
     recordWrite({ connId: m.connId, source: "grid", sql, ok: true, affected, elapsedMs: Date.now() - started, undo: prep.undo });
+    // 已提交的暂存不论这次结果是否过期(提交期间翻页、排序、刷新都会换 token)都要清掉,
+    // 否则页面重载后它们还挂着,再按一次 ⌘S 会把同一批改动再提交一遍
+    batch(() => {
+      m.dirty.update((d) => {
+        const next = { ...d };
+        for (const k of sentEdits) if (next[k] === committed[k]) delete next[k];
+        return next;
+      });
+      m.deletes.update((l) => l.filter((v) => !sentDeletes.includes(v)));
+    });
     if (token !== m.token) return;
     batch(() => {
       m.running.set(false);
-      m.dirty.set({});
-      m.deletes.set([]);
       m.undo.set(prep.undo.statements.length > 0 ? prep.undo : null);
     });
     if (deletes.length > 0) toast.success(t("tab.deleted_rows", { n: deletes.length }));

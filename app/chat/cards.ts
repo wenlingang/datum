@@ -2,7 +2,7 @@
 // 消息列表是虚拟化的,单元格会被复用到别的消息上。
 
 import { signal } from "nsh";
-import type { UndoPrep } from "../lib/types";
+import type { Env, UndoPrep } from "../lib/types";
 
 export type CardRun =
   | { kind: "idle" }
@@ -33,8 +33,16 @@ export function updateCard(key: string, patch: Partial<CardState>) {
   cards.update((m) => ({ ...m, [key]: { ...(m[key] ?? IDLE), ...patch } }));
 }
 
-export function clearCards() {
-  cards.set({});
+/** 清掉这些消息下的卡片状态(删除对话时用)。只清被删对话自己的:
+ *  别的对话里已执行的写语句卡片若被清回「执行」,就能再点一次、把同一条写语句再执行一遍。 */
+export function clearCardsOf(msgIds: readonly number[]) {
+  if (msgIds.length === 0) return;
+  const prefixes = msgIds.map((id) => `${id}:`);
+  cards.update((m) => {
+    const next: Record<string, CardState> = {};
+    for (const [k, v] of Object.entries(m)) if (!prefixes.some((p) => k.startsWith(p))) next[k] = v;
+    return next;
+  });
 }
 
 /** 待确认的执行:确认框挂在面板上(不随列表单元格回收)。 */
@@ -44,6 +52,8 @@ export interface ConfirmRequest {
   /** true 为「编辑器运行」,false 为直接执行 */
   readonly insert: boolean;
   readonly target: string;
+  /** 目标连接的环境,确认框里标出来 */
+  readonly env: Env | undefined;
   readonly statements: number;
   readonly destructive: boolean;
 }

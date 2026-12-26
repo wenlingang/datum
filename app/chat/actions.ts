@@ -22,7 +22,7 @@ import {
 import { hideInDemo } from "../store/privacy";
 import { toast } from "../store/toast";
 import { setAiOpen } from "../store/workspace";
-import { clearCards } from "./cards";
+import { clearCardsOf } from "./cards";
 import { chatDeps } from "./deps";
 
 /** 执行结果在对话里保留的行数。 */
@@ -185,8 +185,9 @@ export function openConversation(key: string) {
 export function removeConversation(key: string) {
   const c = chatDeps.headConn();
   if (!c || aiStore.streamingKey() === key) return;
+  const msgIds = aiStore.convo(key)?.messages.map((x) => x.id) ?? [];
   deleteConvo(c.id, key);
-  clearCards();
+  clearCardsOf(msgIds);
 }
 
 

@@ -312,7 +312,9 @@ export function insertAndRun(sql: string, connId: string, confirmed: boolean) {
     return;
   }
   let tab: WorkTab | undefined = workspace.tabs().find((x) => x.id === workspace.activeTab()?.id);
-  if (!tab || tab.kind !== "query" || tab.connId !== connId) {
+  // 当前 tab 还在执行:另开一个,不覆盖它的编辑器,也不让这次执行被忽略
+  const busy = tab ? modelOf(tab)?.running() === true : false;
+  if (!tab || tab.kind !== "query" || tab.connId !== connId || busy) {
     // 先聚焦目标连接,newQueryTab 才会建在它下面
     activate(connId);
     tab = newQueryTab();
@@ -324,8 +326,10 @@ export function insertAndRun(sql: string, connId: string, confirmed: boolean) {
   // 未经确认的(静态检查判定为只读而免确认)在只读模式下执行:
   // 静态检查看不穿视图里的写函数等副作用,由数据库兜底拒绝写入
   m.readOnlyNext = !confirmed;
-  // 仅当卡片已弹过破坏性确认时跳过审查;其余一律走审查门
-  run(m, sql, false, confirmed);
+  // 仅当卡片已弹过破坏性确认时跳过审查;其余一律走审查门。
+  // prod 上始终走编辑器的审查(影响行数预估、MySQL 改表评估),卡片上的确认不能代替它
+  const prod = conns.get(connId)?.env === "prod";
+  run(m, sql, false, confirmed && !prod);
 }
 
 /** 当前 tab 编辑器里选中的文本(引用给 AI)。 */

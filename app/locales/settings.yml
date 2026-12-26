@@ -814,6 +814,22 @@ import:
     en: Start Import
     zh-CN: 开始导入
     zh-TW: 開始匯入
+  prod_confirm:
+    en: "%{count} write statements will run on production connection %{conn} (one transaction)"
+    zh-CN: "将在生产库「%{conn}」上执行 %{count} 条写语句(单事务)"
+    zh-TW: "將在正式環境「%{conn}」上執行 %{count} 條寫入陳述式(單一交易)"
+  prod_danger:
+    en: "%{count} of them are destructive:"
+    zh-CN: "其中 %{count} 条是破坏性语句:"
+    zh-TW: "其中 %{count} 條是破壞性陳述式:"
+  prod_danger_more:
+    en: "and %{count} more"
+    zh-CN: "另有 %{count} 条"
+    zh-TW: "另有 %{count} 條"
+  prod_start:
+    en: Import to Production
+    zh-CN: 确认导入到生产库
+    zh-TW: 確認匯入到正式環境
 
 # 导入 CSV / JSON 成 SQLite 表(dialogs/ImportData.tsx)
 import_data:

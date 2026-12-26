@@ -4,7 +4,7 @@
 import { Clipboard } from "nsh";
 import { openSettings } from "../dialogs/index";
 import { chat as chatNative, db, type ExportFormat, grid } from "../lib/native";
-import type { ColumnsByTable, Connection, DbKind, QueryResult, TableDetail } from "../lib/types";
+import type { ColumnsByTable, Connection, DbKind, Env, QueryResult, TableDetail } from "../lib/types";
 import { activate, conns, loadTables, refreshTables } from "../store/conns";
 import { journalIdsOf, recordWrite } from "../store/journal";
 import { maxRows } from "../store/prefs";
@@ -17,6 +17,8 @@ export const chatDeps = {
   activate: (connId: string): void => activate(connId),
   /** AI 面板此刻看得见(侧边打开或全屏工作台)。 */
   panelVisible: (): boolean => workspace.aiOpen() || workspace.aiFullscreen(),
+  /** 连接的环境(prod 上执行前从严审查、确认框标出环境);连接已删时为 undefined。 */
+  envOf: (connId: string): Env | undefined => conns.get(connId)?.env,
   /** 当前连接(当前 tab 的连接,否则侧栏聚焦的连接)。 */
   headConn: (): Connection | undefined => workspace.headConn(),
   /** 当前 tab 正在浏览的表(零成本的上下文来源)。 */

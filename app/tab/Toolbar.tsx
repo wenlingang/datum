@@ -102,6 +102,7 @@ export function Toolbar(props: { m: TabModel }) {
         <Button
           testID="run"
           tooltip={tip(t("toolbar.run_tooltip"))}
+          disabled={m.running()}
           onPress={() => run(m)}
           class="flex-row items-center gap-1.5 px-2 hover:bg-primary-hover active:bg-primary-active"
         >
