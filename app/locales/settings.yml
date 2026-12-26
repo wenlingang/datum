@@ -874,6 +874,18 @@ import:
     en: Start Import
     zh-CN: 开始导入
     zh-TW: 開始匯入
+  progress:
+    en: "%{n} of %{total} statements executed"
+    zh-CN: "已执行 %{n} / 共 %{total} 条"
+    zh-TW: "已執行 %{n} / 共 %{total} 條"
+  cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-TW: 取消
+  cancelled:
+    en: "Import cancelled; the transaction was rolled back (DDL already run on MySQL is committed implicitly and stays)"
+    zh-CN: "导入已取消,事务已回滚(MySQL 上已执行的 DDL 会隐式提交,不会回滚)"
+    zh-TW: "匯入已取消,交易已復原(MySQL 上已執行的 DDL 會隱式提交,不會復原)"
 
 # 导入 CSV / JSON 成 SQLite 表(dialogs/ImportData.tsx)
 import_data:

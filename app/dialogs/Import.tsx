@@ -1,12 +1,13 @@
 // 导入数据库:选择目标库,从 .sql 文件读入或直接粘贴 SQL,单事务执行
 // (全成功提交,任一失败回滚并报告第几条)。对应 GPUI 版 dialogs/import.rs。
+// 后台执行、轮询进度(第 n / 共 m 条),可取消(取消即整体回滚,按中性结果显示)。
 // SQLite 连接多一个「CSV / JSON」页(ImportData.tsx),把数据文件导入成表。
 
 import { cleanup, computed, signal, Text, View, type Signal } from "nsh";
-import { Editor } from "nsh/base";
+import { Editor, Progress } from "nsh/base";
 import { t } from "nsh/i18n";
 import { db, dialogsNative, errorText, sql, store } from "../lib/native";
-import { supportsSql } from "../lib/types";
+import { supportsSql, type SqlImportProgress } from "../lib/types";
 import { askNotifyPermission } from "../lib/notify";
 import { conns, refreshTables } from "../store/conns";
 import { notifyTaskDone } from "../store/taskDone";
@@ -25,7 +26,12 @@ import type { ImportMode } from "./state";
 interface Report {
   ok: boolean;
   text: string;
+  /** 用户主动取消:中性样式,不当成错误 */
+  neutral?: boolean;
 }
+
+/** 轮询导入进度的间隔。 */
+const POLL_MS = 200;
 
 /** prod 导入审查框里最多列出的命中条数(高危优先);整份转储逐条列出会卡住界面。 */
 const MAX_REVIEW = 30;
@@ -86,7 +92,15 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
       report.set(null);
     },
   );
+  /** 进行中的导入进度(轮询 importSqlProgress) */
+  const progress = signal<SqlImportProgress | null>(null);
+  /** 已点取消、等待下一条语句前生效 */
+  const cancelling = signal(false);
+  /** 进行中导入的目标连接 id(取消用) */
+  let runningId: string | null = null;
+  let timer: ReturnType<typeof setInterval> | undefined;
   let alive = true;
+  // 卸载时不停轮询:进行中的导入继续轮询到结束,写操作记录与系统通知不因界面卸载而丢失
   cleanup(() => (alive = false));
 
   const running = () => props.running();
@@ -169,7 +183,8 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
     props.running.set(true);
     report.set(null);
     // 写操作留痕:整段脚本记一条(超长的由写日志截断并标记);只读脚本不记
-    const write = !sql.isReadOnly(stmts.join(";\n"));
+    const sqlText = stmts.join(";\n");
+    const write = !sql.isReadOnly(sqlText);
     const started = Date.now();
     void askNotifyPermission();
     // 结束提示:对话框自己显示结果,只在窗口不在前台时发系统通知(只写连接名与条数)
@@ -181,23 +196,61 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
         level: ok ? "success" : "error",
         toastInApp: false,
       });
-    try {
-      // 只在从未连接时建立连接:再 connect 会换掉用户会话(编辑器里没提交的事务就没了);已断开的要用户自己重新连接
-      if (conns.state(conn.id) === undefined) await db.connect(conn.kind, conn.id);
-      const n = await db.importSql(conn.kind, conn.id, stmts);
-      if (write) recordWrite({ connId: conn.id, source: "import", sql: stmts.join(";\n"), ok: true, elapsedMs: Date.now() - started });
+    const fail = (error: string) => {
+      if (write) recordWrite({ connId: conn.id, source: "import", sql: sqlText, ok: false, error, elapsedMs: Date.now() - started });
+      done(false, stmts.length);
+      if (alive) report.set({ ok: false, text: t("import.failed", { error }) });
+    };
+    const finish = (p: SqlImportProgress) => {
+      if (timer) clearInterval(timer);
+      timer = undefined;
+      runningId = null;
+      props.running.set(false);
+      cancelling.set(false);
+      progress.set(null);
+      if (p.cancelled) {
+        // 用户主动取消:整个事务已回滚;留痕但不发通知,结果按中性样式显示
+        if (write) recordWrite({ connId: conn.id, source: "import", sql: sqlText, ok: false, error: t("import.cancelled"), elapsedMs: Date.now() - started });
+        if (alive) report.set({ ok: false, neutral: true, text: t("import.cancelled") });
+        return;
+      }
+      if (p.error !== null) {
+        fail(p.error);
+        return;
+      }
+      const n = p.count ?? stmts.length;
+      if (write) recordWrite({ connId: conn.id, source: "import", sql: sqlText, ok: true, elapsedMs: Date.now() - started });
       done(true, n);
       if (!alive) return;
       report.set({ ok: true, text: t("import.done", { count: n }) });
       // 结构可能已变:刷新侧栏表列表
       void refreshTables(conn.id);
+    };
+    try {
+      // 只在从未连接时建立连接:再 connect 会换掉用户会话(编辑器里没提交的事务就没了);已断开的要用户自己重新连接
+      if (conns.state(conn.id) === undefined) await db.connect(conn.kind, conn.id);
+      await db.importSqlStart(conn.kind, conn.id, stmts);
     } catch (e) {
-      if (write) recordWrite({ connId: conn.id, source: "import", sql: stmts.join(";\n"), ok: false, error: errorText(e), elapsedMs: Date.now() - started });
-      done(false, stmts.length);
-      if (alive) report.set({ ok: false, text: t("import.failed", { error: errorText(e) }) });
-    } finally {
+      fail(errorText(e));
       props.running.set(false);
+      return;
     }
+    runningId = conn.id;
+    progress.set({ doneStatements: 0, total: stmts.length, done: false, cancelled: false, error: null, count: null });
+    const poll = () => {
+      const p = db.importSqlProgress(conn.id);
+      if (!p) return;
+      if (p.done) finish(p);
+      else if (alive) progress.set(p);
+    };
+    timer = setInterval(poll, POLL_MS);
+    poll();
+  }
+
+  function cancel() {
+    if (!runningId || cancelling()) return;
+    cancelling.set(true);
+    db.importSqlCancel(runningId);
   }
 
   const label = (s: string) => <SectionLabel>{s}</SectionLabel>;
@@ -257,14 +310,34 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
             (count() > 0 ? t("import.statements_n", { count: count() }) : t("import.no_statements"))}
         </Text>
       </View>
+      <If when={running() ? progress() : null}>
+        {(p) => (
+          <Progress
+            testID="import-progress"
+            value={p().total > 0 ? Math.min(100, Math.round((p().doneStatements / p().total) * 100)) : 0}
+            accessibilityLabel={t("import.title")}
+            class="gap-1.5"
+            trackClass="h-1.5 overflow-hidden rounded-full bg-raised"
+            indicatorClass="h-full rounded-full bg-primary"
+          >
+            <Text class={`${FS.xs} text-muted-foreground`}>
+              {t("import.progress", { n: p().doneStatements.toLocaleString(), total: p().total.toLocaleString() })}
+            </Text>
+          </Progress>
+        )}
+      </If>
       <If when={report()}>
         {(r) => (
-          <View class="rounded-(--radius-lg) px-3 py-2.5" style={{ backgroundColor: color(r().ok ? "selection" : "deleted") }}>
-            <If
-              when={r().ok}
-              else={<ErrorText testID="import-report" text={r().text} />}
-            >
-              <Text testID="import-report" class={`${FS.sm} text-foreground`}>
+          <View
+            class="rounded-(--radius-lg) px-3 py-2.5"
+            style={{ backgroundColor: color(r().neutral ? "raised" : r().ok ? "selection" : "deleted") }}
+          >
+            <If when={r().ok || r().neutral} else={<ErrorText testID="import-report" text={r().text} />}>
+              <Text
+                testID="import-report"
+                class={`${FS.sm}`}
+                classList={{ "text-foreground": !r().neutral, "text-muted-foreground": !!r().neutral }}
+              >
                 {r().text}
               </Text>
             </If>
@@ -272,7 +345,18 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
         )}
       </If>
       <View class="flex-row justify-end gap-2.5">
-        <Btn testID="import-close" variant="outline" label={t("import.close")} disabled={running()} onPress={props.onClose} />
+        <If
+          when={running()}
+          else={<Btn testID="import-close" variant="outline" label={t("import.close")} onPress={props.onClose} />}
+        >
+          <Btn
+            testID="import-cancel"
+            variant="outline"
+            label={t("import.cancel")}
+            disabled={cancelling() || !progress()}
+            onPress={cancel}
+          />
+        </If>
         <Btn
           testID="import-run"
           variant="primary"

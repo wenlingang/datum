@@ -896,13 +896,47 @@ pub async fn import_sql(
     id: &str,
     statements: Vec<String>,
 ) -> AppResult<usize> {
+    import_sql_with(state, kind, id, statements, None).await
+}
+
+/// 同 [`import_sql`],可带进度 / 取消句柄:每条语句前检查取消(取消则整体回滚),执行后更新计数。
+pub async fn import_sql_with(
+    state: &AppState,
+    kind: &DbKind,
+    id: &str,
+    statements: Vec<String>,
+    ctl: Option<std::sync::Arc<crate::sql_import::Control>>,
+) -> AppResult<usize> {
     let id = id.to_string();
     match kind {
-        DbKind::Pg => pg::commands::pg_import_sql(state, id, statements).await,
-        DbKind::Mysql => my::commands::my_import_sql(state, id, statements).await,
-        DbKind::Sqlite => sqlite::commands::sqlite_import_sql(state, id, statements).await,
+        DbKind::Pg => pg::commands::pg_import_sql(state, id, statements, ctl).await,
+        DbKind::Mysql => my::commands::my_import_sql(state, id, statements, ctl).await,
+        DbKind::Sqlite => sqlite::commands::sqlite_import_sql(state, id, statements, ctl).await,
         DbKind::Redis => Err(unsupported()),
     }
+}
+
+/// 导入 SQL:后台开始(单事务),用 [`import_sql_progress`] 轮询、[`import_sql_cancel`] 取消。
+pub fn import_sql_start(
+    state: std::sync::Arc<AppState>,
+    kind: DbKind,
+    id: &str,
+    statements: Vec<String>,
+) -> AppResult<()> {
+    if kind == DbKind::Redis {
+        return Err(unsupported());
+    }
+    state.clone().sql_imports.start(state, kind, id, statements)
+}
+
+/// 导入 SQL 的当前进度;没开始过为 None。
+pub fn import_sql_progress(state: &AppState, id: &str) -> Option<crate::sql_import::Progress> {
+    state.sql_imports.progress(id)
+}
+
+/// 取消进行中的导入 SQL(下一条语句前生效,整个事务回滚)。
+pub fn import_sql_cancel(state: &AppState, id: &str) {
+    state.sql_imports.cancel(id)
 }
 
 /// 建表语句:MySQL 用 SHOW CREATE TABLE,其余由表详情合成。

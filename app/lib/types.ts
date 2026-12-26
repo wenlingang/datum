@@ -1413,6 +1413,19 @@ export interface ImportProgress {
   skipped: string[];
 }
 
+/** 导入 SQL 后台任务的进度(`db.importSqlProgress`)。 */
+export interface SqlImportProgress {
+  /** 已执行(未提交)的语句数 */
+  doneStatements: number;
+  total: number;
+  done: boolean;
+  /** 用户取消,整个事务已回滚 */
+  cancelled: boolean;
+  error: string | null;
+  /** 成功提交的语句数 */
+  count: number | null;
+}
+
 // ==== 测试数据生成 ====
 
 /** 列的基础类型(决定能生成什么值、值的上下限)。 */
