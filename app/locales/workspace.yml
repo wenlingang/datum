@@ -1,5 +1,9 @@
 _version: 2
 workspace:
+  query_tab_title:
+    en: SQL Query
+    zh-CN: SQL 查询
+    zh-TW: SQL 查詢
   copy_table_name:
     en: Copy Table Name
     zh-CN: 复制表名

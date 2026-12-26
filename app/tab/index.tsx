@@ -96,7 +96,7 @@ export function newQueryTab(sql?: string): WorkTab | undefined {
     return undefined;
   }
   const n = workspace.tabs().filter((x) => x.kind === "query" && x.connId === conn.id).length;
-  const base = "SQL Query";
+  const base = t("workspace.query_tab_title");
   const tab = makeTab("query", conn.id, null, n === 0 ? base : `${base} ${n + 1}`);
   if (!tab) return undefined;
   addTab(tab);

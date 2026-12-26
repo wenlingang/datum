@@ -194,6 +194,10 @@ toolbar:
     en: "Format SQL (⌘⇧F)"
     zh-CN: "格式化 SQL (⌘⇧F)"
     zh-TW: "格式化 SQL (⌘⇧F)"
+  explain:
+    en: Explain
+    zh-CN: 执行计划
+    zh-TW: 執行計畫
   explain_tooltip:
     en: "View Execution Plan (⌘E)"
     zh-CN: "查看执行计划 (⌘E)"

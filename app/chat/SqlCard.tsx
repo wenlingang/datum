@@ -160,6 +160,7 @@ export function SqlCard(props: {
   const state = () => cardState(props.cardKey);
   // 流式期间跟随增量;结束后用户的编辑不再被覆盖
   const value = () => (props.streaming ? props.sql : (state().value ?? props.sql));
+  const copied = signal(false);
   const dirty = () => value() !== props.sql;
   const statements = () => sqlNative.statements(value()).length;
   const destructive = () => sqlNative.analyze(value()).length > 0;
@@ -258,11 +259,13 @@ export function SqlCard(props: {
         <Btn
           small
           variant="ghost"
-          icon="copy"
-          label={t("sql_card.copy")}
+          icon={copied() ? "check" : "copy"}
+          label={copied() ? t("sql_card.copied") : t("sql_card.copy")}
           onPress={() => {
+            // 按钮本身变成「已复制」,不再另弹 Toast
             chatDeps.copy(value());
-            toast.success(t("sql_card.copied"));
+            copied.set(true);
+            setTimeout(() => copied.set(false), 1500);
           }}
         />
         <If when={destructive() && run().kind === "idle"}>

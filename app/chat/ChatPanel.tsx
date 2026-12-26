@@ -10,7 +10,6 @@ import { chat as chatNative } from "../lib/native";
 import type { DbKind } from "../lib/types";
 import { type AiMessage, aiStore, setPendingRef, stopStreaming, type ToolStep } from "../store/ai";
 import { maskTable } from "../store/privacy";
-import { toast } from "../store/toast";
 import { toggleAiFullscreen } from "../store/workspace";
 import { Btn, Hint, Icon, IconButton, tip, EmptyState, SectionLabel } from "../ui/kit";
 import { FS } from "../ui/text";
@@ -286,7 +285,6 @@ function Actions(props: { msg: AiMessage; last: boolean }) {
   const copy = async () => {
     await Clipboard.writeText(replyText(props.msg));
     copied.set(true);
-    toast.success(t("chat.copied"));
     setTimeout(() => copied.set(false), 1500);
   };
   return (

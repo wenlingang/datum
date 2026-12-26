@@ -155,7 +155,7 @@ export function Toolbar(props: { m: TabModel }) {
           variant="ghost"
           testID="explain"
           icon="list-tree"
-          label="Explain"
+          label={t("toolbar.explain")}
           kbd={shortcutLabel("tab::Explain")}
           tooltip={t("toolbar.explain_tooltip")}
           onPress={() => explain(m)}
