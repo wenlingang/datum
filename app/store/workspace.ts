@@ -152,6 +152,21 @@ export function focusTab(tab: WorkTab) {
   activeByConn.update((m) => ({ ...m, [tab.connId]: tab.id }));
 }
 
+/** 标签栏里用方向键切过去的 tab(id):它的主体挂载时不让编辑器抢键盘焦点,焦点留在标签栏上继续切。只管下一次挂载。 */
+let keyboardSwitchedTabId: string | null = null;
+
+/** 用方向键切 tab 前调用(先于 focusTab)。 */
+export function markKeyboardTabSwitch(id: string) {
+  keyboardSwitchedTabId = id;
+}
+
+/** tab 主体挂载时调用一次:是否由标签栏方向键切来;调用后清除标记。 */
+export function takeKeyboardTabSwitch(id: string): boolean {
+  const hit = keyboardSwitchedTabId === id;
+  keyboardSwitchedTabId = null;
+  return hit;
+}
+
 /** 该连接下已打开的表浏览 tab。 */
 export function findTableTab(connId: string, table: string): WorkTab | undefined {
   return tabs().find((t) => t.kind === "table" && t.connId === connId && t.table === table);
