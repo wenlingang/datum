@@ -672,9 +672,9 @@ conn_form:
     zh-CN: 生产环境:导入、修改和高风险语句按最严格的规则审查
     zh-TW: 正式環境:匯入、修改和高風險語句按最嚴格的規則審查
   prod_suspect_hint:
-    en: The host or database name looks like production. If it is, set the environment to PROD
-    zh-CN: 主机或库名看起来像生产环境,如果是,请把环境设为 PROD
-    zh-TW: 主機或資料庫名稱看起來像正式環境,如果是,請把環境設為 PROD
+    en: The connection name, host or database looks like production. If it is, set the environment to PROD
+    zh-CN: 连接名、主机或库名看起来像生产环境,如果是,请把环境设为 PROD
+    zh-TW: 連線名稱、主機或資料庫名稱看起來像正式環境,如果是,請把環境設為 PROD
   name_required:
     en: Please enter a name
     zh-CN: 请填写名称
