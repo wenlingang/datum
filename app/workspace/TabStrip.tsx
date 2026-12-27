@@ -10,6 +10,7 @@ import {
   closeTabsBeside,
   finishRename,
   focusTab,
+  markKeyboardTabSwitch,
   startRename,
   tabsBeside,
   type WorkTab,
@@ -106,6 +107,8 @@ function stepTab(id: string, to: "prev" | "next" | "first" | "last") {
   const n = tabs.length;
   const j = to === "prev" ? (i - 1 + n) % n : to === "next" ? (i + 1) % n : to === "first" ? 0 : n - 1;
   const next = tabs[j];
+  // 目标已是当前 tab(首个上按 Home 等)时不会重新挂载,不打标记,免得残留到之后的挂载
+  if (next.id !== workspace.activeTab()?.id) markKeyboardTabSwitch(next.id);
   focusTab(next);
   tabRefs.get(next.id)?.focus();
 }
