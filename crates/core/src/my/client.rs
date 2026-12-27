@@ -577,7 +577,13 @@ impl MyPool {
 
     /// 在单事务里逐条执行导入 SQL:全成功提交,任一失败回滚(错误标注第几条)。
     /// 注意 MySQL 的 DDL 会隐式提交,含 DDL 的导入无法保证整体原子。
-    pub async fn import_sql(&self, id: &str, statements: &[String]) -> AppResult<usize> {
+    /// 带 `ctl` 时每条语句前检查取消(取消则回滚),执行后更新进度。
+    pub async fn import_sql(
+        &self,
+        id: &str,
+        statements: &[String],
+        ctl: Option<&crate::sql_import::Control>,
+    ) -> AppResult<usize> {
         let pool = self.pool(id).await?;
         let mut conn = pool.get_conn().await.map_err(qerr)?;
         let mut tx = conn
@@ -585,6 +591,10 @@ impl MyPool {
             .await
             .map_err(qerr)?;
         for (i, sql) in statements.iter().enumerate() {
+            if let Err(e) = crate::sql_import::check(ctl) {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
             if let Err(e) = tx.query_drop(sql).await {
                 let detail = e.to_string();
                 let _ = tx.rollback().await;
@@ -594,6 +604,7 @@ impl MyPool {
                 )
                 .with_detail(detail));
             }
+            crate::sql_import::step(ctl, i + 1);
         }
         tx.commit().await.map_err(qerr)?;
         Ok(statements.len())
@@ -624,7 +635,7 @@ impl MyPool {
                 esc_ident(&e.column),
                 esc_ident(&e.pk_col),
             );
-            tx.exec_drop(&sql, (e.new_value.as_str(), e.pk_value.as_str())).await.map_err(ederr)?;
+            tx.exec_drop(&sql, (e.new_value.as_deref(), e.pk_value.as_str())).await.map_err(ederr)?;
             n += tx.affected_rows();
         }
         for d in deletes {
@@ -721,7 +732,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: "2".into(),
             column: "name".into(),
-            new_value: "Bobby".into(),
+            new_value: Some("Bobby".into()),
         }];
         assert_eq!(pool.commit_edits("t", &edits, &[]).await.unwrap(), 1);
         let r2 = pool

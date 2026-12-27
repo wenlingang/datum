@@ -201,7 +201,7 @@ test("sqlite-alter.png:亮色,SQLite 表单改列类型,预览 12 步重建表�
   const app = await start("light");
   await openRoastery(app);
   await app.rightClick("id:table-list >> label:products");
-  await app.press("label:Alter Table");
+  await app.press("label:Alter Table…");
   await app.waitFor("id:alter-dialog", T);
   // 第 5 列 origin:TEXT → VARCHAR(40)
   await app.clear("id:alter-type:4");
@@ -248,7 +248,7 @@ INSERT INTO products_backup (id, category_id, sku, name, origin, region, roast_l
   await app.keyboard.press("mod+shift+enter");
   await app.waitFor("text:/Executed successfully/", T);
   await app.rightClick("id:table-list >> label:products");
-  await app.press("label:Compare with Another Table");
+  await app.press("label:Compare with Another Table…");
   await app.waitFor("id:data-diff", T);
   // 目标默认是同一连接里的同名表,改选副本:点下拉框里显示的表名打开,再选 products_backup
   await app.waitFor("id:ddiff-target-table >> text:products", T);
@@ -303,7 +303,7 @@ test("test-data.png:暗色,给 orders 生成测试数据的对话框与预览", 
   const app = await start("dark");
   await openRoastery(app);
   await app.rightClick("id:table-list >> label:orders");
-  await app.press("label:Generate Test Data");
+  await app.press("label:Generate Test Data…");
   await app.waitFor("id:testdata-dialog", T);
   await app.waitFor("id:testdata-preview-grid", T);
   await app.wait(1000);

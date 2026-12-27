@@ -172,7 +172,7 @@ async fn cell_edit_binds_values() {
         pk_col: "id".into(),
         pk_value: "9007199254740993".into(),
         column: "v".into(),
-        new_value: r"a\b'c".into(),
+        new_value: Some(r"a\b'c".into()),
     };
     let del = RowDelete { table: t.clone(), pk_col: "id".into(), pk_value: "1".into() };
     let n = service::commit_edits(&st, &MY, &id, vec![edit], vec![del]).await;

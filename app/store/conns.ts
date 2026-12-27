@@ -18,6 +18,8 @@ const databases = signal<Record<string, string[]>>({});
 export type ConnState = "connecting" | "connected" | "lost";
 const states = signal<Record<string, ConnState>>({});
 const loading = signal<Record<string, true>>({});
+/** 最近一次加载表列表失败的原因(成功或重新加载时清掉)。 */
+const loadErrors = signal<Record<string, string>>({});
 
 export const conns = {
   /** 全部连接。 */
@@ -35,6 +37,8 @@ export const conns = {
   state: (id: string): ConnState | undefined => states()[id],
   isConnected: (id: string) => states()[id] === "connected",
   isLoading: (id: string) => !!loading()[id],
+  /** 最近一次加载表列表失败的原因;没有失败为 undefined。 */
+  loadError: (id: string): string | undefined => loadErrors()[id],
 };
 
 /** 从磁盘重读连接列表。 */
@@ -59,13 +63,14 @@ function setKey<T>(s: { update(f: (v: Record<string, T>) => Record<string, T>): 
   });
 }
 
-/** 原生调用出错后上报:用户会话断了就把连接标为「已断开」,刚断开时提示一次(已是断开的不再提示)。 */
-export function reportError(id: string, e: unknown) {
+/** 原生调用出错后上报:用户会话断了就把连接标为「已断开」,刚断开时提示一次(已是断开的不再提示)。
+ *  `silent`:后台探测(唤醒后 ping)发现的断开只更新状态,不弹 Toast —— 状态栏和竖轨已经会显示。 */
+export function reportError(id: string, e: unknown, opts?: { silent?: boolean }) {
   if (!isConnectionLost(e)) return;
   const was = states()[id];
   setKey(states, id, "lost");
   const conn = conns.get(id);
-  if (was !== "lost" && conn) toast.error(t("workspace.conn_lost_toast", { name: conn.name }));
+  if (was !== "lost" && conn && !opts?.silent) toast.error(t("workspace.conn_lost_toast", { name: conn.name }));
 }
 
 /** 加载连接的表/key 列表。只有从未连接过时才建立连接:已连接(或已断开)时只重读表清单 ——
@@ -75,7 +80,10 @@ export async function loadTables(id: string): Promise<string[]> {
   const conn = conns.get(id);
   if (!conn) return [];
   if (loading()[id]) return tables()[id] ?? [];
-  setKey(loading, id, true);
+  batch(() => {
+    setKey(loading, id, true);
+    setKey(loadErrors, id, undefined);
+  });
   const fresh = states()[id] === undefined;
   let list: string[];
   try {
@@ -85,12 +93,16 @@ export async function loadTables(id: string): Promise<string[]> {
     }
     list = await db.listObjects(conn.kind, id);
   } catch (e) {
+    // 原因写进 loadErrors,侧栏表列表里直接显示(带重试)。侧栏正显示这个连接、且没有旧列表时
+    // 错误已经在列表位置写明,不再弹 Toast;其他情况(后台给别的连接加载、刷新时保留旧列表)照旧提示
+    const inline = tables()[id] === undefined && activeId() === id;
     batch(() => {
       setKey(loading, id, undefined);
+      setKey(loadErrors, id, errorText(e));
       if (fresh && states()[id] === "connecting") setKey(states, id, undefined);
     });
     if (isConnectionLost(e)) reportError(id, e);
-    else toast.error(t("store.conn_load_failed", { name: conn.name, error: errorText(e) }));
+    else if (!inline) toast.error(t("store.conn_load_failed", { name: conn.name, error: errorText(e) }));
     return [];
   }
   batch(() => {
@@ -129,6 +141,7 @@ export function forget(id: string) {
     setKey(columns, id, undefined);
     setKey(databases, id, undefined);
     setKey(states, id, undefined);
+    setKey(loadErrors, id, undefined);
   });
 }
 
@@ -200,6 +213,7 @@ export async function reconnect(id: string): Promise<boolean> {
   }
   batch(() => {
     setKey(tables, id, list);
+    setKey(loadErrors, id, undefined);
     setKey(states, id, "connected");
   });
   const stateful = conn.kind === "pg" || conn.kind === "mysql";
@@ -219,7 +233,7 @@ export function startWakeChecks() {
       untracked(() => {
         for (const c of connections()) {
           if (c.kind === "sqlite" || states()[c.id] !== "connected") continue;
-          db.ping(c.kind, c.id).catch((e) => reportError(c.id, e));
+          db.ping(c.kind, c.id).catch((e) => reportError(c.id, e, { silent: true }));
         }
       });
     }, WAKE_PROBE_DELAY_MS);

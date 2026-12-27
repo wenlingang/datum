@@ -147,9 +147,9 @@ toolbar:
     zh-CN: "运行"
     zh-TW: "執行"
   run_with_limit:
-    en: "Run (limit %{n})"
-    zh-CN: "运行 (limit %{n})"
-    zh-TW: "執行 (limit %{n})"
+    en: "Run · %{n} rows"
+    zh-CN: "运行 · %{n} 行"
+    zh-TW: "執行 · %{n} 列"
   stop:
     en: "Stop"
     zh-CN: "停止"
@@ -194,6 +194,10 @@ toolbar:
     en: "Format SQL (⌘⇧F)"
     zh-CN: "格式化 SQL (⌘⇧F)"
     zh-TW: "格式化 SQL (⌘⇧F)"
+  explain:
+    en: Explain
+    zh-CN: 执行计划
+    zh-TW: 執行計畫
   explain_tooltip:
     en: "View Execution Plan (⌘E)"
     zh-CN: "查看执行计划 (⌘E)"
@@ -264,6 +268,10 @@ snippets:
     zh-CN: "片段保存失败:%{error}"
     zh-TW: "片段儲存失敗:%{error}"
 history:
+  row_hint:
+    en: "Enter runs it again (or fills it into the editor for another connection); Space shows the full SQL"
+    zh-CN: "回车再次执行(其他连接的条目只填入编辑器);空格展开完整 SQL"
+    zh-TW: "Enter 再次執行(其他連線的項目只填入編輯器);空白鍵展開完整 SQL"
   undo:
     en: "Undo (%{rows} rows)"
     zh-CN: "撤销(%{rows} 行)"
@@ -296,6 +304,18 @@ history:
     en: "History for the current database cleared"
     zh-CN: "当前数据库的历史已清空"
     zh-TW: "目前資料庫的歷史記錄已清除"
+  clear_title:
+    en: "Clear the query history of %{name}?"
+    zh-CN: "清空 %{name} 的查询历史?"
+    zh-TW: "清除 %{name} 的查詢歷史記錄?"
+  clear_desc:
+    en: "All %{count} recorded queries of this connection are removed. This can't be reversed."
+    zh-CN: "这个连接记下的 %{count} 条查询都会删掉,删掉后不能恢复。"
+    zh-TW: "這個連線記下的 %{count} 筆查詢都會刪除,刪除後無法還原。"
+  clear_cancel:
+    en: "Cancel"
+    zh-CN: "取消"
+    zh-TW: "取消"
   empty:
     en: "No history for this database yet. Successfully executed SQL will appear here"
     zh-CN: "当前数据库暂无历史记录,执行成功的 SQL 会出现在这里"
@@ -333,6 +353,30 @@ cell:
     en: "Stage now, then commit all with ⌘S"
     zh-CN: "暂存后 ⌘S 一次提交"
     zh-TW: "暫存後按 ⌘S 一次提交"
+  set_null:
+    en: "Set NULL"
+    zh-CN: "设为 NULL"
+    zh-TW: "設為 NULL"
+  set_null_tooltip:
+    en: "Clear the value and save NULL (not an empty string); stage it to apply"
+    zh-CN: "清空并存为 NULL(不是空字符串),暂存后生效"
+    zh-TW: "清空並存為 NULL(不是空字串),暫存後生效"
+  not_null_tooltip:
+    en: "This column is NOT NULL"
+    zh-CN: "该列不允许 NULL"
+    zh-TW: "此欄不允許 NULL"
+  null_placeholder:
+    en: "NULL — type to enter a value"
+    zh-CN: "NULL(输入内容即改为该值)"
+    zh-TW: "NULL(輸入內容即改為該值)"
+  revert:
+    en: "Revert"
+    zh-CN: "还原"
+    zh-TW: "還原"
+  revert_tooltip:
+    en: "Discard this cell's staged change and go back to the database value"
+    zh-CN: "丢弃这格的暂存修改,回到库里的值"
+    zh-TW: "捨棄此格的暫存修改,回到資料庫中的值"
   edit_title:
     en: "Edit Cell"
     zh-CN: "编辑单元格"
@@ -342,6 +386,22 @@ cell:
     zh-CN: "查看单元格"
     zh-TW: "檢視儲存格"
 tab:
+  staged_count:
+    en: "Staged changes: %{n}"
+    zh-CN: "%{n} 处修改"
+    zh-TW: "%{n} 處修改"
+  staged_discard:
+    en: "Discard"
+    zh-CN: "丢弃"
+    zh-TW: "捨棄"
+  staged_commit:
+    en: "Commit"
+    zh-CN: "提交"
+    zh-TW: "提交"
+  commit_failed:
+    en: "Commit failed: %{error}"
+    zh-CN: "提交失败:%{error}"
+    zh-TW: "提交失敗:%{error}"
   sqlite_rolled_back:
     en: "The script had opened a transaction that never committed; it was rolled back, and foreign_keys / legacy_alter_table were restored to their values before the run"
     zh-CN: "脚本开启的事务没有走到提交,已整体回滚;foreign_keys / legacy_alter_table 已恢复为执行前的值"
@@ -422,6 +482,18 @@ tab:
     en: "Re-running current SQL…"
     zh-CN: "正在重新执行当前 SQL…"
     zh-TW: "正在重新執行目前的 SQL…"
+  refresh_busy:
+    en: "Still running — the current SQL was not re-run"
+    zh-CN: "仍在执行,当前 SQL 未重新执行"
+    zh-TW: "仍在執行,目前的 SQL 未重新執行"
+  page_total:
+    en: "· %{n} rows total"
+    zh-CN: "· 共 %{n} 行"
+    zh-TW: "· 共 %{n} 列"
+  page_total_estimate:
+    en: "· about %{n} rows"
+    zh-CN: "· 约 %{n} 行"
+    zh-TW: "· 約 %{n} 列"
   deleted_rows:
     en: "Deleted %{n} rows"
     zh-CN: "已删除 %{n} 行"
@@ -470,6 +542,10 @@ tab:
     en: "Query failed"
     zh-CN: "查询出错"
     zh-TW: "查詢出錯"
+  exec_error:
+    en: "Execution failed"
+    zh-CN: "执行出错"
+    zh-TW: "執行出錯"
   query_ok_rows:
     en: "Query succeeded · %{n} rows returned"
     zh-CN: "查询成功 · 返回 %{n} 行"
@@ -516,6 +592,18 @@ tab:
       zh-CN: "粘贴"
       zh-TW: "貼上"
 grid:
+  sort_hint:
+    en: "Sorts by this column; press again to change the order"
+    zh-CN: "按此列排序;再按一次切换顺序"
+    zh-TW: "依此欄排序;再按一次切換順序"
+  sorted_asc:
+    en: "Sorted ascending"
+    zh-CN: "升序"
+    zh-TW: "遞增排序"
+  sorted_desc:
+    en: "Sorted descending"
+    zh-CN: "降序"
+    zh-TW: "遞減排序"
   view_detail:
     en: "View Details"
     zh-CN: "查看详情"
@@ -541,9 +629,9 @@ grid:
     zh-CN: "复制 INSERT 语句"
     zh-TW: "複製 INSERT 陳述式"
   undo_delete:
-    en: "Undo Delete"
-    zh-CN: "撤销删除"
-    zh-TW: "復原刪除"
+    en: "Cancel Delete"
+    zh-CN: "取消删除"
+    zh-TW: "取消刪除"
   delete_row:
     en: "Delete Row"
     zh-CN: "删除行"
@@ -597,6 +685,10 @@ erd:
     en: "No foreign key relationships found in this database (neither constraints nor xxx_id naming)"
     zh-CN: "该库未发现外键关系(物理约束或 xxx_id 命名均无)"
     zh-TW: "此資料庫未發現外鍵關聯(無實體約束,也無 xxx_id 命名)"
+  empty_db:
+    en: "This database has no tables yet"
+    zh-CN: "这个库里还没有表"
+    zh-TW: "這個資料庫裡還沒有資料表"
   inferred:
     en: "Inferred Relationships"
     zh-CN: "推断关系"
@@ -649,6 +741,10 @@ erd:
     en: "Fit to View"
     zh-CN: "适配视野"
     zh-TW: "符合視窗大小"
+  focus_table:
+    en: "Focus on %{table} and its related tables"
+    zh-CN: "聚焦 %{table} 及其关联表"
+    zh-TW: "聚焦 %{table} 及其關聯表"
   minimap_show:
     en: "Show Minimap"
     zh-CN: "显示小地图"
@@ -686,6 +782,14 @@ erd:
     zh-CN: "无法创建画布"
     zh-TW: "無法建立畫布"
 rinsight:
+  view_key_hint:
+    en: "Opens the key to view and edit it"
+    zh-CN: "打开此 key 查看与编辑"
+    zh-TW: "開啟此 key 檢視與編輯"
+  toggle_prefix_hint:
+    en: "Shows or hides the sub-prefixes"
+    zh-CN: "展开或收起子前缀"
+    zh-TW: "展開或收合子前綴"
   other_children:
     en: "Others (too many distinct sub-prefixes)"
     zh-CN: "其余(子前缀太多,未细分)"
@@ -838,6 +942,18 @@ rinsight:
     en: "Analysis failed: %{error}"
     zh-CN: "分析失败:%{error}"
     zh-TW: "分析失敗:%{error}"
+  poll_failed:
+    en: "Reading scan progress failed: %{error}. Progress is no longer updating; click Analyze Again to retry"
+    zh-CN: "读取扫描进度失败:%{error}。进度已停止更新,点「重新分析」重试"
+    zh-TW: "讀取掃描進度失敗:%{error}。進度已停止更新,點「重新分析」重試"
+  cancel_failed:
+    en: "Canceling the analysis failed: %{error}"
+    zh-CN: "取消分析失败:%{error}"
+    zh-TW: "取消分析失敗:%{error}"
+  scan_stalled:
+    en: "Progress stopped updating at %{scanned} / %{total} keys"
+    zh-CN: "进度停在 %{scanned} / %{total} 个 key"
+    zh-TW: "進度停在 %{scanned} / %{total} 個 key"
   no_memory_usage:
     en: "This server does not allow MEMORY USAGE; results count keys only"
     zh-CN: "该实例不允许 MEMORY USAGE,结果只按 key 数统计"
@@ -1004,6 +1120,10 @@ undo:
     zh-CN: "把这 %{rows} 行恢复成执行前的样子?之后对它们的改动会被覆盖。"
     zh-TW: "把這 %{rows} 列還原成執行前的樣子?之後對它們的變動會被覆蓋。"
 diag:
+  click_to_copy:
+    en: "Click to copy"
+    zh-CN: "点击复制"
+    zh-TW: "點擊複製"
   title:
     en: "Diagnostics"
     zh-CN: "数据库诊断"
@@ -1032,6 +1152,14 @@ diag:
     en: "Connecting…"
     zh-CN: "正在连接…"
     zh-TW: "正在連線…"
+  connect_failed:
+    en: "Connecting failed: %{error}"
+    zh-CN: "连接失败:%{error}"
+    zh-TW: "連線失敗:%{error}"
+  retry:
+    en: "Retry"
+    zh-CN: "重试"
+    zh-TW: "重試"
   empty:
     en: "Nothing here right now"
     zh-CN: "当前没有记录"
@@ -1944,6 +2072,14 @@ ddiff:
     en: Pick the source and target tables, then Compare. Reads run in read-only sessions with a time limit
     zh-CN: 选好源表与目标表,再点「开始对比」。读取在只读会话里进行,并限时
     zh-TW: 選好來源與目標資料表,再點「開始比對」。讀取在唯讀工作階段裡進行,並限時
+  failed:
+    en: "Comparing failed: %{error}"
+    zh-CN: "对比失败:%{error}"
+    zh-TW: "比對失敗:%{error}"
+  retry:
+    en: "Retry"
+    zh-CN: "重试"
+    zh-TW: "重試"
   cols_only_source:
     en: "Only in source (not compared): %{cols}"
     zh-CN: "只在源表的列(不比较):%{cols}"
@@ -2049,6 +2185,10 @@ sdiff:
     en: Target
     zh-CN: 目标库
     zh-TW: 目標庫
+  pick_target:
+    en: Pick a connection
+    zh-CN: 选择连接
+    zh-TW: 選擇連線
   no_candidates:
     en: Add another connection of the same database type to compare with
     zh-CN: 先添加另一个同类型数据库的连接,才能对比
@@ -2069,6 +2209,14 @@ sdiff:
     en: Pick a target database, then Compare
     zh-CN: 选一个目标库,再点「开始对比」
     zh-TW: 選一個目標庫,再點「開始比對」
+  failed:
+    en: "Comparing failed: %{error}"
+    zh-CN: "对比失败:%{error}"
+    zh-TW: "比對失敗:%{error}"
+  retry:
+    en: "Retry"
+    zh-CN: "重试"
+    zh-TW: "重試"
   identical:
     en: "No differences: %{n} tables, their views and triggers match"
     zh-CN: "没有差异:%{n} 张表及视图、触发器结构一致"
@@ -2234,6 +2382,10 @@ rkey:
     en: "Delete"
     zh-CN: "删除"
     zh-TW: "刪除"
+  delete_field:
+    en: "Delete Field"
+    zh-CN: "删除字段"
+    zh-TW: "刪除欄位"
   deleted:
     en: "Deleted"
     zh-CN: "已删除"
@@ -2765,6 +2917,10 @@ rlive:
     en: "Receiving"
     zh-CN: "接收中"
     zh-TW: "接收中"
+  stop_failed:
+    en: "Stopping failed: %{error}"
+    zh-CN: "停止失败:%{error}"
+    zh-TW: "停止失敗:%{error}"
   monitoring:
     en: "Monitoring, stops in %{s} s"
     zh-CN: "监视中,%{s} 秒后停止"
@@ -3156,6 +3312,18 @@ advisor:
     en: Analyzing the statement and verifying candidates…
     zh-CN: 正在分析语句、验证候选…
     zh-TW: 正在分析語句、驗證候選…
+  connecting:
+    en: "Connecting…"
+    zh-CN: "正在连接…"
+    zh-TW: "正在連線…"
+  connect_failed:
+    en: "Connecting failed: %{error}"
+    zh-CN: "连接失败:%{error}"
+    zh-TW: "連線失敗:%{error}"
+  retry:
+    en: "Retry"
+    zh-CN: "重试"
+    zh-TW: "重試"
   ask_ai:
     en: Ask AI for More
     zh-CN: 让 AI 补充

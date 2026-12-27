@@ -15,7 +15,7 @@ import { CellDialog } from "./CellDialog";
 import { RowDetailDialog } from "./DetailDialogs";
 import { FilterBar } from "./FilterBar";
 import { conns, refreshTables } from "../store/conns";
-import { closeTab } from "../store/workspace";
+import { dropTab } from "../store/workspace";
 import { ErrorText } from "../ui/error";
 import { openTable } from "./index";
 import { modelOf, refresh, refreshRedisKey, type TabModel } from "./model";
@@ -88,7 +88,7 @@ function RedisKeyBody(props: { m: TabModel; tabId: string }) {
           reload={() => refreshRedisKey(m, key)}
           onRenamed={(next) => {
             // 新名字开一个标签页,关掉旧名字的;侧栏的 key 列表重读
-            closeTab(props.tabId);
+            dropTab(props.tabId);
             openTable(m.connId, next);
             void refreshTables(m.connId);
           }}

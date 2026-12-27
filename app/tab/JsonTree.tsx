@@ -6,6 +6,7 @@
 import { Clipboard, computed, effect, signal, Text, untracked, View } from "nsh";
 import { Menu as NativeMenu } from "nsh/desktop";
 import { t } from "nsh/i18n";
+import { focusKeys } from "../lib/a11y";
 import { grid } from "../lib/native";
 import type { DbKind, JsonKind, JsonNode, JsonPath } from "../lib/types";
 import { toast } from "../store/toast";
@@ -161,7 +162,7 @@ export function JsonTree(props: JsonTreeProps) {
   };
 
   return (
-    <View testID={props.testID} class="gap-px">
+    <View testID={props.testID} class="gap-px" role="tree">
       <Each of={rows()} key={(r) => r.id}>
         {(item) => {
           // 截断行的 id 以 + 结尾,同一个 key 不会在两种行之间切换
@@ -178,6 +179,24 @@ export function JsonTree(props: JsonTreeProps) {
           const isSel = () => selected() === r().id;
           const container = () => isContainer(r().node);
           const s = () => scalar(r().node);
+          const keyText = () => (r().key === null ? "" : typeof r().key === "number" ? `[${r().key}]` : String(r().key));
+          const summary = () =>
+            r().node.kind === "object"
+              ? `{…} ${t("json.n_keys", { n: childCount(r().node) })}`
+              : r().node.kind === "array"
+                ? `[…] ${t("json.n_items", { n: childCount(r().node) })}`
+                : s().text;
+          // 键盘:Tab 聚焦节点,回车 / 空格同单击(选中、展开 / 收起);右方向键展开、左方向键收起
+          const keys = focusKeys({
+            right: () => {
+              selected.set(r().id);
+              if (container() && !open().has(r().id)) toggle(r().id);
+            },
+            left: () => {
+              selected.set(r().id);
+              if (container() && open().has(r().id)) toggle(r().id);
+            },
+          });
           return (
             <View
               testID={`json-node:${pathId(r().path)}`}
@@ -188,7 +207,13 @@ export function JsonTree(props: JsonTreeProps) {
                 selected.set(r().id);
                 if (container()) toggle(r().id);
               }}
+              onFocus={keys.onFocus}
+              onBlur={keys.onBlur}
               onContextMenu={(e) => menu(r(), e.pagePosition)}
+              role="treeitem"
+              accessibilityLevel={r().depth + 1}
+              accessibilityLabel={keyText() ? `${keyText()}: ${summary()}` : summary()}
+              accessibilityState={container() ? { selected: isSel(), expanded: open().has(r().id) } : { selected: isSel() }}
             >
               <View class="w-[14px] shrink-0 items-center">
                 <If when={container()}>

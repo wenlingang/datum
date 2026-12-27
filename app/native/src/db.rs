@@ -187,6 +187,25 @@ impl Db {
             .map_err(err)
     }
 
+    /// 导入 SQL:后台开始(单事务),用 `import_sql_progress` 轮询、`import_sql_cancel` 取消。
+    pub async fn import_sql_start(kind: String, id: String, statements: Vec<String>) -> Result<(), String> {
+        let k = kind_of(&kind)?;
+        spawn(async move { service::import_sql_start(state(), k, &id, statements) })
+            .await?
+            .map_err(err)
+    }
+
+    /// 导入 SQL 的进度 `{ doneStatements, total, done, cancelled, error, count }`;没开始过为 null。
+    pub fn import_sql_progress(id: String) -> Result<JsonValue, String> {
+        json(service::import_sql_progress(&state(), &id))
+    }
+
+    /// 取消进行中的导入 SQL(下一条语句前生效,整个事务回滚)。
+    pub fn import_sql_cancel(id: String) -> Result<(), String> {
+        service::import_sql_cancel(&state(), &id);
+        Ok(())
+    }
+
     /// SQLite:连接上 legacy_alter_table / foreign_keys 的当前值 `{ legacyAlterTable, foreignKeys }`。
     pub async fn sqlite_session_flags(id: String) -> Result<JsonValue, String> {
         spawn(async move { service::sqlite_session_flags(&state(), &id).await })

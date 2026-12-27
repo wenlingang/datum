@@ -6,12 +6,28 @@ import { Tab, Tabs } from "nsh/base";
 import { t } from "nsh/i18n";
 import { ReconnectHint } from "./ReconnectHint";
 import { maxRows } from "../store/prefs";
+import { shortcutLabel } from "../store/keymap";
 import { supportsSql } from "../lib/types";
+import { sql as sqlText } from "../lib/native";
 import { Btn, Dot, Hint, tip, EmptyState, Loading, Icon, SectionLabel } from "../ui/kit";
 import { FS } from "../ui/text";
 import { ResultGrid } from "./Grid";
 import { PlanView } from "./PlanView";
-import { aiExplainPlan, aiFixError, canAnalyze, explainAnalyze, selectResult, type StmtResult, suggestIndexes, viewIndices, type TabModel } from "./model";
+import {
+  aiExplainPlan,
+  aiFixError,
+  canAnalyze,
+  commit,
+  discardStaged,
+  explainAnalyze,
+  hasStaged,
+  selectResult,
+  stagedCount,
+  type StmtResult,
+  suggestIndexes,
+  viewIndices,
+  type TabModel,
+} from "./model";
 import { ErrorText } from "../ui/error";
 import { ViewSwitch } from "./ui";
 
@@ -20,6 +36,12 @@ function okSummary(m: TabModel): string {
   if (m.resultIsQuery()) return t("tab.query_ok_rows", { n: viewIndices(m).length });
   const affected = r?.affected ? ` · ${t("tab.affected_rows", { n: r.affected })}` : "";
   return `${t("tab.exec_ok")}${affected}`;
+}
+
+/** 最近一次执行的是写语句(非查询、非 Explain):失败时状态说「执行出错」而不是「查询出错」。 */
+function failedWrite(m: TabModel): boolean {
+  const last = m.lastRun();
+  return !!last && !last.explain && !sqlText.isQuery(last.sql);
 }
 
 /** 查询 tab 结果区上方的状态行。 */
@@ -34,7 +56,7 @@ export function StatusLine(props: { m: TabModel }) {
       </If>
       <If when={state() === "error"}>
         <Dot color="destructive" />
-        <Text class={`${FS.xs} font-bold text-destructive`}>{t("tab.query_error")}</Text>
+        <Text class={`${FS.xs} font-bold text-destructive`}>{failedWrite(m) ? t("tab.exec_error") : t("tab.query_error")}</Text>
       </If>
       <If when={state() === "ok"}>
         <Dot color="success" />
@@ -55,7 +77,8 @@ export function StatusLine(props: { m: TabModel }) {
 type Body = "error" | "execOk" | "noRows" | "noMatch" | "grid" | "running" | "none";
 
 function bodyOf(m: TabModel): Body {
-  if (m.err() !== null) return "error";
+  // 表 tab 已有结果时(提交失败、刷新失败)报错改放网格上方的条里,网格和暂存标记保留
+  if (m.err() !== null && !(m.kind === "table" && m.result())) return "error";
   const r = m.result();
   if (r) {
     const rows = r.rows.length;
@@ -114,6 +137,37 @@ function StmtTabs(props: { m: TabModel; list: StmtResult[] }) {
   );
 }
 
+/** 表格暂存改动的常驻条:N 处修改 · 丢弃 · 提交 ⌘S。 */
+function StagedBar(props: { m: TabModel }) {
+  const m = props.m;
+  return (
+    <View testID="staged-bar" class="flex-row items-center gap-2 border-b border-border bg-panel px-3 py-1.5">
+      <Icon name="pencil" size={13} color="primary" />
+      <Text testID="staged-count" class={`${FS.xs} min-w-0 flex-1 font-medium text-foreground`}>
+        {t("tab.staged_count", { n: stagedCount(m) })}
+      </Text>
+      <Btn
+        small
+        variant="ghost"
+        testID="staged-discard"
+        label={t("tab.staged_discard")}
+        disabled={m.running()}
+        onPress={() => discardStaged(m)}
+      />
+      <Btn
+        small
+        variant="primary"
+        testID="staged-commit"
+        icon="check"
+        label={t("tab.staged_commit")}
+        kbd={shortcutLabel("tab::Commit")}
+        loading={m.running()}
+        onPress={() => void commit(m)}
+      />
+    </View>
+  );
+}
+
 /** 结果主体。 */
 export function Results(props: { m: TabModel }) {
   const m = props.m;
@@ -125,6 +179,15 @@ export function Results(props: { m: TabModel }) {
   const explained = () => aiReady() && m.lastRun()?.explain === true;
   return (
     <View class="min-h-0 flex-1 bg-background">
+      <If when={hasStaged(m)}>
+        <StagedBar m={m} />
+      </If>
+      {/* 表 tab 保留网格时的报错条 */}
+      <If when={m.err() !== null && body() !== "error"}>
+        <View class="border-b border-border">
+          <ErrorText testID="query-error" mono class="px-3 py-2" text={m.err() ?? ""} />
+        </View>
+      </If>
       <If when={(m.multi()?.length ?? 0) > 1 ? m.multi() : null}>{(list) => <StmtTabs m={m} list={list()} />}</If>
       <If when={m.multi()?.[m.multiIndex()]?.skipped}>
         <Hint class="p-3">{t("tab.stmt_skipped")}</Hint>
@@ -203,6 +266,7 @@ export function Results(props: { m: TabModel }) {
                   icon="play"
                   label={t("plan.analyze")}
                   tooltip={t("plan.analyze_tooltip")}
+                  disabled={m.running()}
                   onPress={() => explainAnalyze(m)}
                 />
               </If>

@@ -31,7 +31,7 @@ import { openQueryOn } from "../tab";
 import { type AlterState, type ImpactState, modelOf, refresh, type RiskGate } from "../tab/model";
 import { RiskGateDialog } from "../tab/RiskDialog";
 import { ErrorText } from "../ui/error";
-import { Btn, color, Icon, IconButton, SectionLabel, TextField, tip, Loading } from "../ui/kit";
+import { Btn, Icon, IconButton, SectionLabel, TextField, tip, Loading } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import { closeTestData, showTestData, testDataTarget } from "./ops";
 
@@ -403,222 +403,231 @@ function TestDataForm(props: { connId: string; table: string }) {
       >
         {(a) => (
           <View class="min-h-0 shrink gap-3.5">
-            {/* 行数 · 种子 · 语言 · AI */}
-            <View class="flex-row items-end gap-3">
-              <View class="w-[140px] gap-2">
-                <SectionLabel>{t("testdata.rows")}</SectionLabel>
-                <TextField
-                  testID="testdata-rows"
-                  value={rowsText()}
-                  mono
-                  invalid={rows() === null}
-                  disabled={running()}
-                  onChange={({ value }) => {
-                    rowsText.set(value);
-                    report.set(null);
-                  }}
-                />
-              </View>
-              <View class="w-[220px] gap-2">
-                <SectionLabel>{t("testdata.seed")}</SectionLabel>
-                <View class="flex-row items-center gap-1.5">
+            {/* 设置、列、预览在滚动区里;按钮栏固定在下面,矮窗口里也够得着 */}
+            <Scroll class="min-h-0 shrink" contentClass="gap-3.5" testID="testdata-body">
+              {/* 行数 · 种子 · 语言 · AI */}
+              <View class="flex-row items-end gap-3">
+                <View class="w-[140px] gap-2">
+                  <SectionLabel>{t("testdata.rows")}</SectionLabel>
                   <TextField
-                    testID="testdata-seed"
-                    class="min-w-0 flex-1"
-                    value={seedText()}
+                    testID="testdata-rows"
+                    value={rowsText()}
                     mono
-                    invalid={seed() === null}
+                    invalid={rows() === null}
                     disabled={running()}
-                    onChange={({ value }) => seedText.set(value)}
-                  />
-                  <IconButton
-                    icon="refresh-cw"
-                    testID="testdata-new-seed"
-                    tooltip={t("testdata.new_seed")}
-                    disabled={running()}
-                    onPress={() => seedText.set(String(testData.randomSeed()))}
-                    class="h-8 w-8 border border-input"
+                    onChange={({ value }) => {
+                      rowsText.set(value);
+                      report.set(null);
+                    }}
                   />
                 </View>
-              </View>
-              <View class="w-[150px] gap-2">
-                <SectionLabel>{t("testdata.language")}</SectionLabel>
-                <Dropdown
-                  testID="testdata-locale"
-                  items={[
-                    { value: "en", title: t("testdata.locale_en") },
-                    { value: "zh", title: t("testdata.locale_zh") },
-                  ]}
-                  value={locale()}
-                  label={locale() === "zh" ? t("testdata.locale_zh") : t("testdata.locale_en")}
-                  accessibilityLabel={t("testdata.language")}
-                  disabled={running()}
-                  onChange={(v) => locale.set(v as TdLocale)}
+                <View class="w-[220px] gap-2">
+                  <SectionLabel>{t("testdata.seed")}</SectionLabel>
+                  <View class="flex-row items-center gap-1.5">
+                    <TextField
+                      testID="testdata-seed"
+                      class="min-w-0 flex-1"
+                      value={seedText()}
+                      mono
+                      invalid={seed() === null}
+                      disabled={running()}
+                      onChange={({ value }) => seedText.set(value)}
+                    />
+                    <IconButton
+                      icon="refresh-cw"
+                      testID="testdata-new-seed"
+                      tooltip={t("testdata.new_seed")}
+                      disabled={running()}
+                      onPress={() => seedText.set(String(testData.randomSeed()))}
+                      class="h-8 w-8 border border-input"
+                    />
+                  </View>
+                </View>
+                <View class="w-[150px] gap-2">
+                  <SectionLabel>{t("testdata.language")}</SectionLabel>
+                  <Dropdown
+                    testID="testdata-locale"
+                    items={[
+                      { value: "en", title: t("testdata.locale_en") },
+                      { value: "zh", title: t("testdata.locale_zh") },
+                    ]}
+                    value={locale()}
+                    label={locale() === "zh" ? t("testdata.locale_zh") : t("testdata.locale_en")}
+                    accessibilityLabel={t("testdata.language")}
+                    disabled={running()}
+                    onChange={(v) => locale.set(v as TdLocale)}
+                  />
+                </View>
+                <View class="flex-1" />
+                <Btn
+                  testID="testdata-ai"
+                  variant="ai"
+                  icon={aiBusy() ? "loader-circle" : "wand-sparkles"}
+                  label={aiBusy() ? t("testdata.ai_busy") : t("testdata.ai_infer")}
+                  tooltip={aiStore.ready() ? t("testdata.ai_privacy") : t("testdata.ai_not_ready")}
+                  disabled={!aiStore.ready() || busy()}
+                  onPress={() => void askAi()}
                 />
               </View>
-              <View class="flex-1" />
-              <Btn
-                testID="testdata-ai"
-                variant="ai"
-                icon={aiBusy() ? "loader-circle" : "wand-sparkles"}
-                label={aiBusy() ? t("testdata.ai_busy") : t("testdata.ai_infer")}
-                tooltip={aiStore.ready() ? t("testdata.ai_privacy") : t("testdata.ai_not_ready")}
-                disabled={!aiStore.ready() || busy()}
-                onPress={() => void askAi()}
-              />
-            </View>
-            {/* 行数 / 种子填错时说明原因(红框本身看不出要填什么) */}
-            <If when={rows() === null || seed() === null}>
-              <ErrorText
-                testID="testdata-input-error"
-                size="xs"
-                text={
-                  rows() === null
-                    ? t("testdata.rows_invalid", { max: MAX_ROWS.toLocaleString() })
-                    : t("testdata.seed_invalid")
-                }
-              />
-            </If>
-            <If when={aiNote()}>
-              {(n) => (
-                <If
-                  when={n().error}
-                  else={
-                    <Text testID="testdata-ai-note" class={`${FS.xs} text-muted-foreground`}>
-                      {n().text}
-                    </Text>
+              {/* 行数 / 种子填错时说明原因(红框本身看不出要填什么) */}
+              <If when={rows() === null || seed() === null}>
+                <ErrorText
+                  testID="testdata-input-error"
+                  size="xs"
+                  text={
+                    rows() === null
+                      ? t("testdata.rows_invalid", { max: MAX_ROWS.toLocaleString() })
+                      : t("testdata.seed_invalid")
                   }
-                >
-                  <ErrorText testID="testdata-ai-note" size="xs" text={n().text} />
-                </If>
-              )}
-            </If>
+                />
+              </If>
+              <If when={aiNote()}>
+                {(n) => (
+                  <If
+                    when={n().error}
+                    else={
+                      <Text testID="testdata-ai-note" class={`${FS.xs} text-muted-foreground`}>
+                        {n().text}
+                      </Text>
+                    }
+                  >
+                    <ErrorText testID="testdata-ai-note" size="xs" text={n().text} />
+                  </If>
+                )}
+              </If>
 
-            {/* 父表还没有数据的外键 */}
-            <Each of={a().parentEmpty}>
-              {(pe) => (
-                <View class="flex-row items-center gap-2 rounded-(--radius) border border-warning/40 bg-warning/10 px-2.5 py-1.5">
-                  <Icon name="triangle-alert" size={13} color="warning" />
-                  <Text testID="testdata-parent-empty" class={`${FS.xs} min-w-0 flex-1 text-foreground`}>
-                    {t(pe().nullable ? "testdata.parent_empty_null" : "testdata.parent_empty", {
-                      columns: pe().columns.join(", "),
-                      parent: pe().parent,
-                    })}
+              {/* 父表还没有数据的外键 */}
+              <Each of={a().parentEmpty}>
+                {(pe) => (
+                  <View class="flex-row items-center gap-2 rounded-(--radius) border border-warning/40 bg-warning/10 px-2.5 py-1.5">
+                    <Icon name="triangle-alert" size={13} color="warning" />
+                    <Text testID="testdata-parent-empty" class={`${FS.xs} min-w-0 flex-1 text-foreground`}>
+                      {t(pe().nullable ? "testdata.parent_empty_null" : "testdata.parent_empty", {
+                        columns: pe().columns.join(", "),
+                        parent: pe().parent,
+                      })}
+                    </Text>
+                    <Btn
+                      small
+                      variant="outline"
+                      label={t("testdata.generate_parent", { parent: pe().parent })}
+                      disabled={running()}
+                      onPress={() => showTestData(connId, pe().parent)}
+                    />
+                  </View>
+                )}
+              </Each>
+
+              {/* 各列的生成方式 */}
+              <View class="overflow-hidden rounded-(--radius-lg) border border-border">
+                <View class="flex-row items-center gap-3 border-b border-border bg-panel px-3 py-1.5">
+                  <SectionLabel class="w-[220px]">{t("testdata.col_column")}</SectionLabel>
+                  <SectionLabel class="w-[200px]">{t("testdata.col_generator")}</SectionLabel>
+                  <SectionLabel class="flex-1">{t("testdata.col_options")}</SectionLabel>
+                  <SectionLabel class="w-[64px]">{t("testdata.col_null")}</SectionLabel>
+                </View>
+                <Scroll class="shrink" style={{ maxHeight: 260 }} testID="testdata-columns">
+                  <Each of={columns()} key={(c) => c.name}>
+                    {(c, i) => (
+                      <ColumnRow
+                        plan={c()}
+                        index={i()}
+                        meta={meta(c().name)}
+                        fkTarget={(() => {
+                          const m = meta(c().name);
+                          const g = m?.fk ? a().meta.fks.find((f) => f.constraint === m.fk) : undefined;
+                          return g ? `${g.refTable}(${g.refColumns.filter((x) => x).join(", ") || "PK"})` : "";
+                        })()}
+                        kinds={kindItems()}
+                        drafts={drafts()}
+                        disabled={running()}
+                        onKind={(k) => setKind(c().name, k)}
+                        onParam={(key, raw, numeric) => setParam(c().name, key, raw, numeric)}
+                        onNull={(r) => setColumn(c().name, { nullRatio: r })}
+                      />
+                    )}
+                  </Each>
+                </Scroll>
+              </View>
+
+              {/* 预览 */}
+              <View class="gap-1.5">
+                <View class="flex-row items-center gap-2">
+                  <SectionLabel>{t("testdata.preview")}</SectionLabel>
+                  <Text testID="testdata-preview-summary" class={`${FS.xs} flex-1 text-fg-faint`}>
+                    {previewing()
+                      ? t("testdata.preview_loading")
+                      : preview()
+                        ? t("testdata.preview_of", {
+                            count: preview()!.rows.length,
+                            rows: (rows() ?? 0).toLocaleString(),
+                          })
+                        : ""}
                   </Text>
                   <Btn
                     small
-                    variant="outline"
-                    label={t("testdata.generate_parent", { parent: pe().parent })}
-                    disabled={running()}
-                    onPress={() => showTestData(connId, pe().parent)}
+                    variant="ghost"
+                    icon="refresh-cw"
+                    testID="testdata-preview"
+                    label={t("testdata.refresh")}
+                    disabled={!plan() || previewing()}
+                    onPress={() => void runPreview()}
                   />
                 </View>
-              )}
-            </Each>
-
-            {/* 各列的生成方式 */}
-            <View class="overflow-hidden rounded-(--radius-lg) border border-border">
-              <View class="flex-row items-center gap-3 border-b border-border bg-panel px-3 py-1.5">
-                <SectionLabel class="w-[220px]">{t("testdata.col_column")}</SectionLabel>
-                <SectionLabel class="w-[200px]">{t("testdata.col_generator")}</SectionLabel>
-                <SectionLabel class="flex-1">{t("testdata.col_options")}</SectionLabel>
-                <SectionLabel class="w-[64px]">{t("testdata.col_null")}</SectionLabel>
-              </View>
-              <Scroll class="shrink" style={{ maxHeight: 260 }} testID="testdata-columns">
-                <Each of={columns()} key={(c) => c.name}>
-                  {(c, i) => (
-                    <ColumnRow
-                      plan={c()}
-                      index={i()}
-                      meta={meta(c().name)}
-                      fkTarget={(() => {
-                        const m = meta(c().name);
-                        const g = m?.fk ? a().meta.fks.find((f) => f.constraint === m.fk) : undefined;
-                        return g ? `${g.refTable}(${g.refColumns.filter((x) => x).join(", ") || "PK"})` : "";
-                      })()}
-                      kinds={kindItems()}
-                      drafts={drafts()}
-                      disabled={running()}
-                      onKind={(k) => setKind(c().name, k)}
-                      onParam={(key, raw, numeric) => setParam(c().name, key, raw, numeric)}
-                      onNull={(r) => setColumn(c().name, { nullRatio: r })}
-                    />
-                  )}
-                </Each>
-              </Scroll>
-            </View>
-
-            {/* 预览 */}
-            <View class="gap-1.5">
-              <View class="flex-row items-center gap-2">
-                <SectionLabel>{t("testdata.preview")}</SectionLabel>
-                <Text testID="testdata-preview-summary" class={`${FS.xs} flex-1 text-fg-faint`}>
-                  {previewing()
-                    ? t("testdata.preview_loading")
-                    : preview()
-                      ? t("testdata.preview_of", {
-                          count: preview()!.rows.length,
-                          rows: (rows() ?? 0).toLocaleString(),
-                        })
-                      : ""}
-                </Text>
-                <Btn
-                  small
-                  variant="ghost"
-                  icon="refresh-cw"
-                  testID="testdata-preview"
-                  label={t("testdata.refresh")}
-                  disabled={!plan() || previewing()}
-                  onPress={() => void runPreview()}
-                />
-              </View>
-              <View class="overflow-hidden rounded-(--radius-lg) border border-border bg-background" style={{ height: 200 }}>
-                <If
-                  when={preview()}
-                  else={
-                    <View class="flex-1 items-center justify-center px-6">
-                      <If when={previewError()}>{(e) => <ErrorText testID="testdata-preview-error" text={e()} />}</If>
-                    </View>
-                  }
-                >
-                  {(pv) => <PreviewGrid preview={pv()} />}
-                </If>
-              </View>
-            </View>
-
-            <If when={running() ? (progress() ?? { rows: 0, total: rows() ?? 0 }) : null}>
-              {(p) => (
-                <Progress
-                  testID="testdata-progress"
-                  value={percent()}
-                  class="gap-1.5"
-                  trackClass="h-1.5 overflow-hidden rounded-full bg-raised"
-                  indicatorClass="h-full rounded-full bg-primary"
-                >
-                  <Text class={`${FS.xs} text-muted-foreground`}>
-                    {t("testdata.progress", {
-                      rows: p().rows.toLocaleString(),
-                      total: p().total.toLocaleString(),
-                      percent: percent(),
-                    })}
-                  </Text>
-                </Progress>
-              )}
-            </If>
-
-            <If when={report()}>
-              {(r) => (
-                <View class="rounded-(--radius-lg) px-3 py-2.5" style={{ backgroundColor: color(r().ok ? "selection" : "deleted") }}>
-                  <If when={r().ok} else={<ErrorText testID="testdata-report" text={r().text} />}>
-                    <Text testID="testdata-report" class={`${FS.sm} text-foreground`}>
-                      {r().text}
-                    </Text>
+                <View class="overflow-hidden rounded-(--radius-lg) border border-border bg-background" style={{ height: 200 }}>
+                  <If
+                    when={preview()}
+                    else={
+                      <View class="flex-1 items-center justify-center px-6">
+                        <If when={previewError()}>{(e) => <ErrorText testID="testdata-preview-error" text={e()} />}</If>
+                      </View>
+                    }
+                  >
+                    {(pv) => <PreviewGrid preview={pv()} />}
                   </If>
                 </View>
-              )}
-            </If>
+              </View>
 
-            <View class="flex-row items-center justify-end gap-2.5">
+              <If when={running() ? (progress() ?? { rows: 0, total: rows() ?? 0 }) : null}>
+                {(p) => (
+                  <Progress
+                    testID="testdata-progress"
+                    value={percent()}
+                    class="gap-1.5"
+                    trackClass="h-1.5 overflow-hidden rounded-full bg-raised"
+                    indicatorClass="h-full rounded-full bg-primary"
+                  >
+                    <Text class={`${FS.xs} text-muted-foreground`}>
+                      {t("testdata.progress", {
+                        rows: p().rows.toLocaleString(),
+                        total: p().total.toLocaleString(),
+                        percent: percent(),
+                      })}
+                    </Text>
+                  </Progress>
+                )}
+              </If>
+
+              <If when={report()}>
+                {(r) => (
+                  // 中性底色 + 状态图标(成功 circle-check / 失败 circle-alert),不借用选中色、删除行色
+                  <View class="flex-row items-start gap-2 rounded-(--radius-lg) border border-border bg-muted px-3 py-2.5">
+                    <Icon
+                      name={r().ok ? "circle-check" : "circle-alert"}
+                      size={14}
+                      color={r().ok ? "success" : "negative"}
+                      class="mt-0.5 shrink-0"
+                    />
+                    <If when={r().ok} else={<ErrorText testID="testdata-report" text={r().text} class="min-w-0 flex-1" />}>
+                      <Text testID="testdata-report" class={`${FS.sm} min-w-0 flex-1 text-foreground`}>
+                        {r().text}
+                      </Text>
+                    </If>
+                  </View>
+                )}
+              </If>
+            </Scroll>
+            <View class="shrink-0 flex-row items-center justify-end gap-2.5">
               <Text class={`${FS.xs} flex-1 text-fg-faint`}>
                 {(rows() ?? 0) > SINGLE_TX_MAX
                   ? t("testdata.batched", { max: SINGLE_TX_MAX.toLocaleString(), every: COMMIT_EVERY.toLocaleString() })

@@ -37,6 +37,17 @@ export function clearCards() {
   cards.set({});
 }
 
+/** 只清掉这些消息里的卡片状态(删除一段对话时用;其他对话的「已执行」「撤销」原样保留)。
+ *  卡片 key 是 `消息 id:序号`,按 `消息 id:` 前缀过滤。 */
+export function clearCardsOf(msgIds: readonly number[]) {
+  if (msgIds.length === 0) return;
+  const prefixes = msgIds.map((id) => `${id}:`);
+  const owned = (k: string) => prefixes.some((p) => k.startsWith(p));
+  cards.update((m) => Object.fromEntries(Object.entries(m).filter(([k]) => !owned(k))));
+  const req = confirm();
+  if (req && owned(req.cardKey)) confirm.set(null);
+}
+
 /** 待确认的执行:确认框挂在面板上(不随列表单元格回收)。 */
 export interface ConfirmRequest {
   readonly cardKey: string;

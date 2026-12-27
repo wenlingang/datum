@@ -9,7 +9,8 @@ pub struct CellEdit {
     pub pk_col: String,
     pub pk_value: String,
     pub column: String,
-    pub new_value: String,
+    /// 新值;`None` 写成 SQL NULL(前端传 null)。
+    pub new_value: Option<String>,
 }
 
 /// 待删除的行:按主键定位。
@@ -62,7 +63,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: "2".into(),
             column: "name".into(),
-            new_value: "Bobby".into(),
+            new_value: Some("Bobby".into()),
         }];
         let n = commit_edits(&pool, "t", &edits, &[]).await.unwrap();
         assert_eq!(n, 1);
@@ -95,14 +96,14 @@ mod tests {
                 pk_col: "id".into(),
                 pk_value: "1".into(),
                 column: "email".into(),
-                new_value: "changed@x.com".into(),
+                new_value: Some("changed@x.com".into()),
             },
             CellEdit {
                 table: "users".into(),
                 pk_col: "id".into(),
                 pk_value: "1".into(),
                 column: "id".into(),
-                new_value: "not-a-number".into(),
+                new_value: Some("not-a-number".into()),
             },
         ];
         assert!(commit_edits(&pool, "t", &edits, &[]).await.is_err());
@@ -145,7 +146,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: "1".into(),
             column: "name".into(),
-            new_value: "aa".into(),
+            new_value: Some("aa".into()),
         }];
         let dels = vec![
             RowDelete {
@@ -199,7 +200,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: "1".into(),
             column: "qty".into(),
-            new_value: "42".into(),
+            new_value: Some("42".into()),
         }];
         let n = commit_edits(&pool, "t", &edits, &[]).await.unwrap();
         assert_eq!(n, 1);
@@ -247,7 +248,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: id.into(),
             column: column.into(),
-            new_value: value.into(),
+            new_value: Some(value.into()),
         };
         let hostile = r"it's \'; DROP TABLE dbstudio_types; --";
         let edits = vec![

@@ -164,7 +164,7 @@ async fn check_restart_round_trip(dir: PathBuf, c: Connection) {
     exec(&st, kind, &id, "DELETE FROM journal_items").await;
     exec(&st, kind, &id, "INSERT INTO journal_items VALUES (1,'a',NULL),(2,'b','x')").await;
     let before = dump(&st, kind, &id).await;
-    let edits = vec![CellEdit { table: "journal_items".into(), pk_col: "id".into(), pk_value: "1".into(), column: "status".into(), new_value: "edited".into() }];
+    let edits = vec![CellEdit { table: "journal_items".into(), pk_col: "id".into(), pk_value: "1".into(), column: "status".into(), new_value: Some("edited".into()) }];
     let deletes = vec![RowDelete { table: "journal_items".into(), pk_col: "id".into(), pk_value: "2".into() }];
     let (stmts, prep) = service::grid_undo_prepare(&st, &kind, &id, &edits, &deletes).await.unwrap();
     assert_eq!(stmts.len(), 2);

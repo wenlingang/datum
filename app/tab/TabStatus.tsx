@@ -6,7 +6,23 @@ import { t } from "nsh/i18n";
 import { workspace } from "../store/workspace";
 import { Dot, IconButton } from "../ui/kit";
 import { FS } from "../ui/text";
-import { canNext, canPrev, gotoPage, modelOf, PAGE_SIZE, viewIndices } from "./model";
+import { canNext, canPrev, gotoPage, isActive, modelOf, PAGE_SIZE, type TabModel, viewIndices } from "./model";
+
+/** 分页旁的总行数:到了最后一页就是确数(前面各页 + 这一页);否则用整表估算(有筛选时估算不准,不显示)。
+ *  没有可显示的(还没读回、出错、没有估算)为 null。 */
+function totalLabel(x: TabModel): string | null {
+  const result = x.result();
+  if (!result || x.err() !== null) return null;
+  const rows = result.rows.length;
+  // 翻到了空页(读取期间行被删了):前面各页的行数不再可信
+  if (rows === 0 && x.page() > 0) return null;
+  const seen = x.page() * PAGE_SIZE + rows;
+  if (!x.hasMore()) return t("tab.page_total", { n: seen.toLocaleString() });
+  const est = x.rowEstimate();
+  if (est === null || x.applied().some(isActive)) return null;
+  // 估算可能偏小(统计信息过时):至少比已经看到的多一行
+  return t("tab.page_total_estimate", { n: Math.max(est, seen + 1).toLocaleString() });
+}
 
 /** 表浏览 tab 的行列数与耗时(无错误且有结果时)。 */
 export function TabStats() {
@@ -54,6 +70,13 @@ export function Pager() {
             {String(x().page() + 1)}
           </Text>
           <Text class={`${FS.xs} text-muted-foreground`}>{t("workspace.page_suffix", { size: PAGE_SIZE })}</Text>
+          <If when={totalLabel(x())}>
+            {(label) => (
+              <Text testID="page-total" class={`${FS.xs} text-muted-foreground`}>
+                {label()}
+              </Text>
+            )}
+          </If>
           <IconButton
             icon="chevron-left"
             size={13}

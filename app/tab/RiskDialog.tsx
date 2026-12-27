@@ -5,13 +5,14 @@ import { Clipboard, Scroll, Text, View } from "nsh";
 import { Button, Editor } from "nsh/base";
 import { t } from "nsh/i18n";
 import { impactRowsText, tDyn } from "../lib/i18n";
-import type { AlterAlgorithm, AlterAssessment, AlterOpVerdict, AlterRisk } from "../lib/types";
+import type { AlterAlgorithm, AlterAssessment, AlterOpVerdict, AlterRisk, Env } from "../lib/types";
+import { conns } from "../store/conns";
 import { toast } from "../store/toast";
-import { Icon } from "../ui/kit";
+import { Btn, EnvBadge, Icon } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import type { AlterState, ImpactState, RiskGate, TabModel } from "./model";
 import { formatBytes } from "./RedisInsight";
-import { ConfirmFrame } from "../dialogs/controls";
+import { DialogFrame } from "../dialogs/controls";
 
 /** 预览表格最多显示的列数(其余列折叠,避免弹窗被宽表撑开)。 */
 const PREVIEW_COLS = 6;
@@ -269,18 +270,59 @@ function Alter(props: { s: AlterState | undefined }) {
   );
 }
 
-function Body(props: { gate: RiskGate }) {
+/** 有高危语句:标题说「破坏性」、确认按钮用红色;只需核对的(如 prod 上带 WHERE 的 UPDATE)降一档。 */
+const isDanger = (g: RiskGate) => g.findings.some((f) => f.level === "danger");
+
+/** 只有单表 UPDATE / DELETE 能生成撤销(执行时才知道能不能);其余写法(DROP、TRUNCATE、改表结构、INSERT、
+ *  Redis 命令……)一定撤销不了。 */
+const MAYBE_UNDOABLE = /^\s*(update|delete)\b/i;
+
+/** 底部提示:`undoable` 为调用方确知的结果;不给时按语句判断——一定撤销不了才说「不可撤销」,
+ *  可能撤销得了(执行时再生成)就只提醒核对目标。 */
+function irreversible(g: RiskGate, undoable: boolean | undefined): boolean {
+  if (undoable !== undefined) return !undoable;
+  return !g.relational || !g.findings.every((f) => !f.schemaChange && MAYBE_UNDOABLE.test(f.sql));
+}
+
+/** 影响行数 / 改表评估还在预估:确认按钮转圈,预估完再放行。 */
+function estimating(g: RiskGate): boolean {
+  const impacts = g.relational && !g.noImpact && g.impacts().some((s) => s.state === "loading");
+  return impacts || g.alters().some((s) => s.state === "loading");
+}
+
+/** 在哪儿执行:连接名 + 环境徽章 + 库名,正文色,放在标题下第一行。 */
+function Target(props: { gate: RiskGate; env: Env | null }) {
   const g = props.gate;
-  // 有高危语句才说「具有破坏性」;只是要核对的写操作(如 prod 上带 WHERE 的 UPDATE)换个说法
-  const danger = g.findings.some((f) => f.level === "danger");
+  return (
+    <View testID="risk-target" class="flex-row flex-wrap items-center gap-1.5">
+      <If when={g.targetLabel}>
+        <Text class={`${FS.sm} font-medium text-foreground`}>{g.targetLabel}</Text>
+      </If>
+      <If when={props.env}>{(env) => <EnvBadge env={env()} />}</If>
+      <If when={g.database}>
+        {(db) => (
+          <>
+            <If when={g.targetLabel || props.env}>
+              <Text class={`${FS.sm} text-fg-faint`}>/</Text>
+            </If>
+            <Text class={`${FS.sm} ${MONO} min-w-0 shrink text-foreground line-clamp-1`}>{db()}</Text>
+          </>
+        )}
+      </If>
+    </View>
+  );
+}
+
+function Body(props: { gate: RiskGate; env: Env | null; undoable?: boolean }) {
+  const g = props.gate;
   const count = g.findings.length;
-  const target = g.database
-    ? t(danger ? "risk.target_db" : "risk.target_db_review", { db: g.database, count })
-    : t(danger ? "risk.target_conn" : "risk.target_conn_review", { target: g.targetLabel, count });
   return (
     <View class="min-h-0 shrink gap-3">
       <View class="gap-1.5">
-        <Text class={`${FS.sm} text-muted-foreground`}>{target}</Text>
+        <Target gate={g} env={props.env} />
+        <Text class={`${FS.sm} text-muted-foreground`}>
+          {t(isDanger(g) ? "risk.list_danger" : "risk.list_review", { count })}
+        </Text>
         <If when={g.note}>{(n) => <Text class={`${FS.xs} text-muted-foreground`}>{n()}</Text>}</If>
       </View>
       <Scroll class="min-h-0 shrink" style={{ maxHeight: 460 }} contentClass="gap-2">
@@ -329,34 +371,62 @@ function Body(props: { gate: RiskGate }) {
             </View>
           )}
         </Each>
-        <View class="flex-row items-center gap-1.5">
-          <Icon name="triangle-alert" size={13} color="negative" />
-          <Text class={`${FS.xs} font-bold text-negative`}>{t("risk.irreversible")}</Text>
-        </View>
+        <If
+          when={irreversible(g, props.undoable)}
+          else={<Text class={`${FS.xs} text-muted-foreground`}>{t("risk.check_target")}</Text>}
+        >
+          <View class="flex-row items-center gap-1.5">
+            <Icon name="triangle-alert" size={13} color="negative" />
+            <Text class={`${FS.xs} font-bold text-negative`}>{t("risk.irreversible")}</Text>
+          </View>
+        </If>
       </Scroll>
     </View>
   );
 }
 
-/** 风险审查弹窗:`gate` 非空时显示。编辑器之外的执行入口(如 SQLite 改表结构)也用它。 */
-export function RiskGateDialog(props: { gate: RiskGate | null; onCancel: () => void; onConfirm: () => void }) {
+/**
+ * 风险审查弹窗:`gate` 非空时显示。编辑器之外的执行入口(如 SQLite 改表结构)也用它。
+ * 可选:`connId` / `env` 让第一行带上环境徽章(都不给则不显示徽章);`undoable` 为调用方确知能否撤销
+ * (不给按语句判断);`title` / `confirmLabel` 覆盖默认的标题与按钮文案。
+ */
+export function RiskGateDialog(props: {
+  gate: RiskGate | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+  connId?: string | null;
+  env?: Env | null;
+  undoable?: boolean;
+  title?: string;
+  confirmLabel?: string;
+}) {
+  const danger = () => (props.gate ? isDanger(props.gate) : true);
+  const env = () => props.env ?? conns.get(props.connId)?.env ?? null;
   return (
-    <ConfirmFrame
+    <DialogFrame
+      role="alertdialog"
       testID="risk-dialog"
       open={props.gate !== null}
       onClose={props.onCancel}
-      title={t("risk.title")}
+      title={props.title ?? (danger() ? t("risk.title") : t("risk.title_review"))}
+      width={560}
       icon="triangle-alert"
-      iconColor="destructive"
-      cancelLabel={t("risk.cancel")}
-      cancelTestID="risk-cancel"
-      confirmLabel={t("risk.confirm")}
-      confirmTestID="risk-confirm"
-      confirmVariant="danger"
-      onConfirm={props.onConfirm}
+      iconColor={danger() ? "destructive" : "warning"}
     >
-      <If when={props.gate}>{(g) => <Body gate={g()} />}</If>
-    </ConfirmFrame>
+      <View class="min-h-0 shrink gap-3">
+        <If when={props.gate}>{(g) => <Body gate={g()} env={env()} undoable={props.undoable} />}</If>
+      </View>
+      <View class="flex-row justify-end gap-2">
+        <Btn variant="outline" label={t("risk.cancel")} onPress={props.onCancel} testID="risk-cancel" />
+        <Btn
+          variant={danger() ? "danger" : "primary"}
+          label={props.confirmLabel ?? t("risk.confirm")}
+          loading={props.gate ? estimating(props.gate) : false}
+          onPress={props.onConfirm}
+          testID="risk-confirm"
+        />
+      </View>
+    </DialogFrame>
   );
 }
 
@@ -369,5 +439,5 @@ export function RiskDialog(props: { m: TabModel }) {
     m.risk.set(null);
     gate?.onConfirm();
   };
-  return <RiskGateDialog gate={m.risk()} onCancel={cancel} onConfirm={confirm} />;
+  return <RiskGateDialog gate={m.risk()} onCancel={cancel} onConfirm={confirm} connId={m.connId} />;
 }

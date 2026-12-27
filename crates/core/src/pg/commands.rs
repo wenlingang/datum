@@ -60,8 +60,9 @@ pub async fn pg_import_sql(
     state: &AppState,
     id: String,
     statements: Vec<String>,
+    ctl: Option<std::sync::Arc<crate::sql_import::Control>>,
 ) -> AppResult<usize> {
-    state.pg_pool.import_sql(&id, &statements).await
+    state.pg_pool.import_sql(&id, &statements, ctl.as_deref()).await
 }
 
 pub async fn pg_table_detail(

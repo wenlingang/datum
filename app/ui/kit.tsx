@@ -81,7 +81,7 @@ export function IconButton(props: {
   );
 }
 
-export type ButtonVariant = "primary" | "secondary" | "ghost" | "outline" | "danger" | "ai";
+export type ButtonVariant = "primary" | "secondary" | "ghost" | "outline" | "danger" | "danger-ghost" | "ai";
 
 const VARIANT: Record<ButtonVariant, { box: string; text: string; icon: string }> = {
   primary: {
@@ -105,6 +105,8 @@ const VARIANT: Record<ButtonVariant, { box: string; text: string; icon: string }
     text: "text-destructive-foreground",
     icon: "destructive-foreground",
   },
+  /** 行内的破坏性操作(诊断页「终止」):无底色,红字 */
+  "danger-ghost": { box: "hover:bg-destructive/10 active:bg-destructive/20", text: "text-negative", icon: "negative" },
   ai: { box: "bg-ai hover:opacity-90 active:opacity-80", text: "text-on-ai", icon: "on-ai" },
 };
 
@@ -253,7 +255,7 @@ export function Loading(props: { label: string; class?: string; testID?: string 
 /** 小号加粗分节标题(设置页、详情栏)。 */
 export function SectionLabel(props: { children: JSX.Element; class?: string; testID?: string }) {
   return (
-    <Text testID={props.testID} class={`${FS.xs} font-bold text-fg-faint ${props.class ?? ""}`}>
+    <Text testID={props.testID} class={`${FS.xs} font-bold text-muted-foreground ${props.class ?? ""}`}>
       {props.children}
     </Text>
   );
@@ -351,20 +353,16 @@ export function SearchField(props: {
   );
 }
 
-/** 品牌洗色:靛 → 紫 → 青 渐隐,铺在顶栏/状态栏底下(容器需 relative)。 */
+/** 品牌洗色:单一主色极淡渐隐,铺在顶栏/状态栏底下(容器需 relative)。只用主色一种,不再混紫 / 青。 */
 export function BrandWash(props: { mirror?: boolean }) {
   return (
     <View
-      class={`pointer-events-none absolute inset-0 ${props.mirror ? "bg-linear-to-l" : "bg-linear-to-r"} from-primary/10 via-ai/5 via-40% to-data/0 to-80%`}
+      class={`pointer-events-none absolute inset-0 ${props.mirror ? "bg-linear-to-l" : "bg-linear-to-r"} from-primary/5 to-primary/0 to-60%`}
     />
   );
 }
 
-/** 霓虹渐变发丝线:压在顶栏下缘(`top` 为 false)或状态栏上缘。 */
+/** 中性发丝分隔线:压在顶栏下缘(`top` 为 false)或状态栏上缘。`mirror` 保留兼容,纯色线无方向。 */
 export function BrandLine(props: { mirror?: boolean; top?: boolean }) {
-  return (
-    <View
-      class={`pointer-events-none absolute left-0 right-0 h-px ${props.top ? "top-0" : "bottom-0"} ${props.mirror ? "bg-linear-to-l" : "bg-linear-to-r"} from-primary/80 via-ai/70 via-40% to-data/0 to-90%`}
-    />
-  );
+  return <View class={`pointer-events-none absolute left-0 right-0 h-px bg-border ${props.top ? "top-0" : "bottom-0"}`} />;
 }

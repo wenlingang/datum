@@ -137,6 +137,18 @@ journal:
     en: "No writes match the filters"
     zh-CN: "没有符合筛选条件的写操作"
     zh-TW: "沒有符合篩選條件的寫入操作"
+  clear_filters:
+    en: "Clear Filters"
+    zh-CN: "清除筛选"
+    zh-TW: "清除篩選"
+  load_failed:
+    en: "Loading the write journal failed: %{error}"
+    zh-CN: "加载写操作记录失败:%{error}"
+    zh-TW: "載入寫入操作紀錄失敗:%{error}"
+  retry:
+    en: "Retry"
+    zh-CN: "重试"
+    zh-TW: "重試"
   empty_hint:
     en: "Every write Datum runs here — from the editor, AI, grid edits, imports and undo — is kept on this computer with what it changed, and can be undone later, even after a restart."
     zh-CN: "Datum 在这里执行的每次写操作(编辑器、AI、表格编辑、导入、撤销)都记在本机,连同改动了什么;之后也能撤销,重启之后也行。"

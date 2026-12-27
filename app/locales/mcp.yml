@@ -41,6 +41,22 @@ mcp:
     en: Token reset; update the configuration in your MCP clients
     zh-CN: 令牌已重置,请更新 MCP 客户端里的配置
     zh-TW: 權杖已重設,請更新 MCP 用戶端裡的設定
+  token_reset_title:
+    en: Reset the MCP token?
+    zh-CN: 重置 MCP 令牌?
+    zh-TW: 重設 MCP 權杖?
+  token_reset_desc:
+    en: "The old token stops working immediately: connected Claude Code / Cursor get 401 errors until you update their configuration with the new token."
+    zh-CN: "旧令牌立即失效:已接入的 Claude Code / Cursor 会一直报 401,直到在它们的配置里换上新令牌。"
+    zh-TW: "舊權杖立即失效:已接入的 Claude Code / Cursor 會一直報 401,直到在它們的設定裡換上新權杖。"
+  token_reset_confirm:
+    en: Reset Token
+    zh-CN: 重置令牌
+    zh-TW: 重設權杖
+  token_reset_cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-TW: 取消
   confirm_title:
     en: AI wants to run a write statement
     zh-CN: AI 请求执行写操作

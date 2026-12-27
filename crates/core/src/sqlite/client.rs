@@ -166,14 +166,21 @@ impl SqlitePool {
     }
 
     /// 在单事务里逐条执行导入 SQL:全成功提交,任一失败整体回滚(错误标注第几条)。
-    pub fn import_sql(&self, id: &str, statements: &[String]) -> AppResult<usize> {
+    /// 带 `ctl` 时每条语句前检查取消(取消则回滚),执行后更新进度。
+    pub fn import_sql(
+        &self,
+        id: &str,
+        statements: &[String],
+        ctl: Option<&crate::sql_import::Control>,
+    ) -> AppResult<usize> {
         self.with_conn_mut(id, |conn| {
             let tx = conn.transaction().map_err(|e| {
                 AppError::new(ErrorKind::Query, t!("core.err.begin_tx_failed"))
                     .with_detail(e.to_string())
             })?;
             for (i, sql) in statements.iter().enumerate() {
-                // 出错直接返回:tx 被 drop 时自动回滚
+                // 出错 / 取消直接返回:tx 被 drop 时自动回滚
+                crate::sql_import::check(ctl)?;
                 tx.execute_batch(sql).map_err(|e| {
                     AppError::new(
                         ErrorKind::Query,
@@ -181,6 +188,7 @@ impl SqlitePool {
                     )
                     .with_detail(e.to_string())
                 })?;
+                crate::sql_import::step(ctl, i + 1);
             }
             tx.commit().map_err(|e| {
                 AppError::new(ErrorKind::Query, t!("core.err.commit_tx_failed"))
@@ -509,7 +517,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: "1".into(),
             column: "name".into(),
-            new_value: "Bobby".into(),
+            new_value: Some("Bobby".into()),
         }];
         assert_eq!(p.with_txn("t", &edits, &[]).unwrap(), 1);
         let r = p.query("t", "SELECT name FROM users WHERE id=1").unwrap();
@@ -533,18 +541,61 @@ mod tests {
                 pk_col: "id".into(),
                 pk_value: "1".into(),
                 column: "name".into(),
-                new_value: "Changed".into(),
+                new_value: Some("Changed".into()),
             },
             CellEdit {
                 table: "users".into(),
                 pk_col: "id".into(),
                 pk_value: "1".into(),
                 column: "no_such_col".into(),
-                new_value: "x".into(),
+                new_value: Some("x".into()),
             },
         ];
         assert!(p.with_txn("t", &bad, &[]).is_err());
         let r = p.query("t", "SELECT name FROM users WHERE id=1").unwrap();
         assert_eq!(r.rows[0][0].as_deref(), Some("Alice")); // 第一条也被回滚
+    }
+
+    #[test]
+    fn import_sql_reports_progress_and_cancel_rolls_back() {
+        use crate::sql_import::Control;
+        use std::sync::Arc;
+        let p = pool();
+        p.query("t", "CREATE TABLE n(i INTEGER)").unwrap();
+        let script: Vec<String> = (1..=3).map(|i| format!("INSERT INTO n VALUES ({i})")).collect();
+
+        // 不取消:逐条计数,全部提交
+        let ctl = Control::default();
+        assert_eq!(p.import_sql("t", &script, Some(&ctl)).unwrap(), 3);
+        assert_eq!(ctl.done_statements(), 3);
+        assert!(!ctl.stopped());
+
+        // 第一条执行后取消(行写入回调里触发):第二条前中止,第一条也回滚
+        let ctl = Arc::new(Control::default());
+        let hook = ctl.clone();
+        p.with_conn_mut("t", |c| {
+            let _ = c.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, _: &str, _: i64| hook.cancel()));
+            Ok(())
+        })
+        .unwrap();
+        let more: Vec<String> = (4..=6).map(|i| format!("INSERT INTO n VALUES ({i})")).collect();
+        let e = p.import_sql("t", &more, Some(&ctl)).unwrap_err();
+        assert!(ctl.stopped(), "{e}");
+        assert_eq!(ctl.done_statements(), 1);
+        p.with_conn_mut("t", |c| {
+            let _ = c.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+            Ok(())
+        })
+        .unwrap();
+        let r = p.query("t", "SELECT count(*) FROM n").unwrap();
+        assert_eq!(r.rows[0][0].as_deref(), Some("3"));
+
+        // 语句出错不算取消
+        let ctl = Control::default();
+        let bad = vec!["INSERT INTO n VALUES (7)".to_string(), "INSERT INTO nope VALUES (1)".to_string()];
+        assert!(p.import_sql("t", &bad, Some(&ctl)).is_err());
+        assert!(!ctl.stopped());
+        let r = p.query("t", "SELECT count(*) FROM n").unwrap();
+        assert_eq!(r.rows[0][0].as_deref(), Some("3"));
     }
 }

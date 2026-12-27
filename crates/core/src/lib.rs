@@ -28,6 +28,7 @@ pub mod schema;
 pub mod schema_diff;
 pub mod service;
 pub mod sql;
+pub mod sql_import;
 pub mod sqlite;
 pub mod ssh;
 pub mod testdata;

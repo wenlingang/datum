@@ -59,7 +59,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: "1".into(),
             column: "no_such_col".into(),
-            new_value: "x".into(),
+            new_value: Some("x".into()),
         }];
         let dels = vec![RowDelete {
             table: "dtest".into(),
@@ -86,7 +86,7 @@ mod tests {
             pk_col: "id".into(),
             pk_value: "1".into(),
             column: "qty".into(),
-            new_value: "42".into(),
+            new_value: Some("42".into()),
         }];
         assert_eq!(commit_edits(&p, "t", &edits, &[]).unwrap(), 1);
         let r = p.query("t", "SELECT qty FROM numtest WHERE id=1").unwrap();

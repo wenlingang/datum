@@ -175,7 +175,8 @@ export interface CellEdit {
   pkCol: string;
   pkValue: string;
   column: string;
-  newValue: string;
+  /** 新值;`null` 写成 SQL NULL */
+  newValue: string | null;
 }
 
 export interface RowDelete {
@@ -1410,6 +1411,19 @@ export interface ImportProgress {
   error: string | null;
   /** 追加时表里没有、被跳过的列 */
   skipped: string[];
+}
+
+/** 导入 SQL 后台任务的进度(`db.importSqlProgress`)。 */
+export interface SqlImportProgress {
+  /** 已执行(未提交)的语句数 */
+  doneStatements: number;
+  total: number;
+  done: boolean;
+  /** 用户取消,整个事务已回滚 */
+  cancelled: boolean;
+  error: string | null;
+  /** 成功提交的语句数 */
+  count: number | null;
 }
 
 // ==== 测试数据生成 ====

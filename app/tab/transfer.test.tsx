@@ -9,6 +9,7 @@ async function openFromConn(): Promise<App> {
   await app.press("id:rail-c-src");
   await app.waitFor("id:table-list >> label:customers");
   await app.press("label:Connection Actions");
+  await app.press("text:Compare & Migrate");
   await app.press("label:Copy Tables to Another Database…");
   await app.waitFor("id:transfer");
   await app.waitFor("id:xfer-table:customers");
@@ -87,6 +88,7 @@ test("换目标连接后,新的规划出来之前不能开始(旧规划作废)",
   await app.press("id:rail-c-src");
   await app.waitFor("id:table-list >> label:customers");
   await app.press("label:Connection Actions");
+  await app.press("text:Compare & Migrate");
   await app.press("label:Copy Tables to Another Database…");
   await app.waitFor("id:xfer-table:notes");
   await app.press("id:xfer-check:notes");
@@ -141,6 +143,7 @@ test("窗口在后台时迁移完成:发系统通知,并监听点通知", async 
   await app.press("id:rail-c-src");
   await app.waitFor("id:table-list >> label:customers");
   await app.press("label:Connection Actions");
+  await app.press("text:Compare & Migrate");
   await app.press("label:Copy Tables to Another Database…");
   await app.waitFor("id:xfer-table:notes");
   await prepareNotes(app, "notes_bg");
@@ -161,6 +164,7 @@ test("窗口在前台、正看着迁移 tab 时完成:不弹提示,也不发系�
   await app.press("id:rail-c-src");
   await app.waitFor("id:table-list >> label:customers");
   await app.press("label:Connection Actions");
+  await app.press("text:Compare & Migrate");
   await app.press("label:Copy Tables to Another Database…");
   await app.waitFor("id:xfer-table:notes");
   await prepareNotes(app, "notes_fg");

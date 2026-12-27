@@ -378,7 +378,13 @@ impl PgPool {
     }
 
     /// 在单事务里逐条执行导入 SQL:全成功提交,任一失败整体回滚(错误标注第几条)。
-    pub async fn import_sql(&self, id: &str, statements: &[String]) -> AppResult<usize> {
+    /// 带 `ctl` 时每条语句前检查取消(取消则回滚),执行后更新进度。
+    pub async fn import_sql(
+        &self,
+        id: &str,
+        statements: &[String],
+        ctl: Option<&crate::sql_import::Control>,
+    ) -> AppResult<usize> {
         let conn = self.get(id)?;
         let mut client = conn.session().await?;
         let r = async {
@@ -387,6 +393,10 @@ impl PgPool {
                     .with_detail(describe(&e))
             })?;
             for (i, sql) in statements.iter().enumerate() {
+                if let Err(e) = crate::sql_import::check(ctl) {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
                 txn.simple_query(sql).await.map_err(|e| {
                     AppError::new(
                         ErrorKind::Query,
@@ -394,6 +404,7 @@ impl PgPool {
                     )
                     .with_detail(describe(&e))
                 })?;
+                crate::sql_import::step(ctl, i + 1);
             }
             txn.commit().await.map_err(|e| {
                 AppError::new(ErrorKind::Query, t!("core.err.commit_tx_failed"))

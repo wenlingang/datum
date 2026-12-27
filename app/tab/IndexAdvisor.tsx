@@ -278,9 +278,30 @@ export function IndexAdvisor(props: { m: AdvisorModel }) {
       <If
         when={advice()}
         else={
+          // 还没有结果:分析中 / 连接中转圈;连接失败写明原因 + 重试(不再是一片空白)
           <View class="flex-1 items-center justify-center p-6">
             <If when={m.busy()}>
               <Loading label={t("advisor.running")} />
+            </If>
+            <If when={!m.busy() && !conns.isConnected(m.connId)}>
+              <If
+                when={!conns.isLoading(m.connId) ? conns.loadError(m.connId) : undefined}
+                else={<Loading testID="advisor-connecting" label={t("advisor.connecting")} />}
+              >
+                {(err) => (
+                  <View testID="advisor-connect-error" class="w-full max-w-[520px] items-center gap-2">
+                    <ErrorText class="self-stretch" text={t("advisor.connect_failed", { error: err() })} />
+                    <Btn
+                      testID="advisor-retry"
+                      small
+                      variant="outline"
+                      icon="refresh-cw"
+                      label={t("advisor.retry")}
+                      onPress={() => void loadTables(m.connId)}
+                    />
+                  </View>
+                )}
+              </If>
             </If>
           </View>
         }
