@@ -64,7 +64,7 @@ async fn check_round_trips(st: &AppState, kind: DbKind, id: &str) {
     assert_eq!(prep.rows, 4);
     assert_eq!(prep.statements.len(), 4);
     assert!(prep.statements[0].starts_with("INSERT"), "删除的先撤销:{:?}", prep.statements);
-    for stmt in datum_core::sql::stmt::statements(sql) {
+    for stmt in datum_core::sql::stmt::statements(sql, datum_core::sql::Dialect::from_kind(&kind).unwrap()) {
         exec(st, kind, id, &stmt).await;
     }
     assert_ne!(dump(st, kind, id).await, before);
@@ -82,7 +82,7 @@ async fn check_round_trips(st: &AppState, kind: DbKind, id: &str) {
     };
     let prep = service::undo_prepare(st, &kind, id, multi).await.unwrap();
     assert!(prep.reason.is_none(), "{:?}", prep.reason);
-    for stmt in datum_core::sql::stmt::statements(multi) {
+    for stmt in datum_core::sql::stmt::statements(multi, datum_core::sql::Dialect::from_kind(&kind).unwrap()) {
         exec(st, kind, id, &stmt).await;
     }
     assert_ne!(dump(st, kind, id).await, before);

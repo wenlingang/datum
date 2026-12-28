@@ -438,11 +438,11 @@ pub fn sql_completions_in(
         return None;
     }
 
-    let stmt_start = split_statements(text)
+    let stmt_start = split_statements(text, dialect.unwrap_or(Dialect::Pg))
         .into_iter()
         .find(|r| offset <= r.end)
         .map_or(0, |r| r.start);
-    let stmt = current_statement(text, offset);
+    let stmt = current_statement(text, offset, dialect.unwrap_or(Dialect::Pg));
     let stmt_before = &text[stmt_start.min(start)..start];
 
     // 「表.」或「别名.」→ 该表的列
@@ -880,7 +880,7 @@ static VALUE_POS: LazyLock<Regex> = LazyLock::new(|| {
 /// 判断光标是否处在某列的取值位置;列需能对应到语句里引用的表(别名 / 表名限定,或在唯一的表里)。
 pub fn value_context(text: &str, offset: usize, columns: &ColumnsByTable) -> Option<ValueContext> {
     let offset = offset.min(text.len());
-    let stmt_start = split_statements(text)
+    let stmt_start = split_statements(text, Dialect::Pg)
         .into_iter()
         .find(|r| offset <= r.end)
         .map_or(0, |r| r.start);
@@ -915,7 +915,7 @@ fn resolve_column(
     col_raw: &str,
     columns: &ColumnsByTable,
 ) -> Option<(String, String)> {
-    let stmt = current_statement(text, offset);
+    let stmt = current_statement(text, offset, Dialect::Pg);
     let refs = table_refs(&stmt, columns);
     let has_col = |t: &str| columns.get(t).and_then(|cs| cs.iter().find(|c| c.name.eq_ignore_ascii_case(col_raw)).map(|c| c.name.clone()));
     match qualifier {
@@ -953,7 +953,7 @@ static JSON_SEG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"->>?\s*(?:'((?
 /// 判断光标是否在 JSON 键名位置;列需能对应到语句里引用的表。是否 JSON 类型由调用方按列类型判断。
 pub fn json_key_context(text: &str, offset: usize, columns: &ColumnsByTable) -> Option<JsonKeyContext> {
     let offset = offset.min(text.len());
-    let stmt_start = split_statements(text)
+    let stmt_start = split_statements(text, Dialect::Pg)
         .into_iter()
         .find(|r| offset <= r.end)
         .map_or(0, |r| r.start);

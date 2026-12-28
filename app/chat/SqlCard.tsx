@@ -30,7 +30,7 @@ const PREVIEW_ROWS = 5;
  */
 function ImpactPreview(props: { sql: string }) {
   const to = target();
-  const writes = sqlNative.statements(props.sql).filter((s) => !sqlNative.isReadOnly(s));
+  const writes = sqlNative.statements(props.sql, to?.kind ?? "pg").filter((s) => !sqlNative.isReadOnly(s));
   const states = signal<ImpactState[]>(writes.map(() => ({ state: "loading" })));
   let alive = true;
   cleanup(() => {
@@ -167,7 +167,7 @@ export function SqlCard(props: {
   const value = () => (props.streaming ? props.sql : (state().value ?? props.sql));
   const copied = signal(false);
   const dirty = () => value() !== props.sql;
-  const statements = () => sqlNative.statements(value()).length;
+  const statements = () => sqlNative.statements(value(), props.kind).length;
   const destructive = () => sqlNative.analyze(value()).length > 0;
   const run = () => state().run;
 
@@ -178,9 +178,9 @@ export function SqlCard(props: {
       sql: v,
       insert,
       target: props.target,
-      statements: sqlNative.statements(v).length,
+      statements: sqlNative.statements(v, props.kind).length,
       // 按目标环境审查:prod 上与编辑器同样从严,命中即按危险操作确认
-      destructive: sqlNative.analyze(v, targetIsProd()).length > 0,
+      destructive: targetIsProd() ? editorGates(props.kind, v) : sqlNative.analyze(v).length > 0,
     });
   };
   const clickInsert = () => {

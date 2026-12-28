@@ -136,6 +136,7 @@ if want tab; then
   run tab-unit "$D" tab/placeholders.test.ts
   run tab-unit-privacy "$D" store/privacy.test.ts
   run tab-unit-native "$D" lib/native.test.ts
+  run tab-data-safety "$D" tab/data-safety.test.tsx
   # 敏感数据遮罩:同一份库加一张客户表,连接的遮罩打开(本地连接默认不遮罩)
   D="$ROOT/tab-mask"; mkdir -p "$D"
   sqlite3 "$D/roastery.db" < "$HERE/roastery-seed.sql"

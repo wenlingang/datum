@@ -158,11 +158,23 @@ fn lex(doc: &str, rules: Rules) -> Vec<Lexed> {
                     }
                     in_exec_comment = true;
                 } else {
+                    // 只有 PG 的块注释能嵌套;另两种遇到第一个 */ 就结束
+                    let nested = matches!(rules, Rules::Pg | Rules::PgLegacy);
+                    let mut depth = 1;
                     i += 2;
-                    while i < chars.len() && !(chars[i].1 == '*' && at(i + 1) == Some('/')) {
-                        i += 1;
+                    while i < chars.len() && depth > 0 {
+                        match (chars[i].1, at(i + 1)) {
+                            ('*', Some('/')) => {
+                                depth -= 1;
+                                i += 2;
+                            }
+                            ('/', Some('*')) if nested => {
+                                depth += 1;
+                                i += 2;
+                            }
+                            _ => i += 1,
+                        }
                     }
-                    i += 2;
                 }
                 clean.push(' ');
             }
@@ -206,6 +218,67 @@ fn lex(doc: &str, rules: Rules) -> Vec<Lexed> {
         });
     }
     out
+}
+
+/// 按连接所用数据库的词法切分,供实际执行用:返回 (原文范围, 是否为空或只有注释)。
+/// 建函数 / 存储过程 / 触发器的 `BEGIN … END` 主体不拆开;风险检查不做这层合并(宁可多看一眼里面的语句)。
+pub(crate) fn split(doc: &str, dialect: super::Dialect) -> Vec<(std::ops::Range<usize>, bool)> {
+    use super::Dialect;
+    let rules = match dialect {
+        Dialect::Pg => Rules::Pg,
+        Dialect::Mysql => Rules::MySql,
+        Dialect::Sqlite => Rules::Sqlite,
+    };
+    let mut out: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    // 正在拼的例程主体:还差几个 END
+    let mut open = 0i32;
+    for l in lex(doc, rules) {
+        let inside = open > 0;
+        let bare = QUOTED_IDENT.replace_all(&l.clean, " _ ");
+        if inside || ROUTINE.is_match(&bare) {
+            open = (open + block_balance(&bare, dialect, inside)).max(0);
+        }
+        match out.last_mut() {
+            Some((r, blank)) if inside => {
+                r.end = l.range.end;
+                *blank = false;
+            }
+            _ => out.push((l.range, l.clean.trim().is_empty())),
+        }
+    }
+    out
+}
+
+static ROUTINE: LazyLock<Regex> =
+    LazyLock::new(|| {
+        re(concat!(
+            r"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:definer\s*=[^(;]*?(?:\(\s*\))?[^(;]*?\s)?",
+            r"(?:(?:temp|temporary|aggregate|constraint)\s+)*(?:function|procedure|trigger|event)\b"
+        ))
+    });
+/// 带引号的标识符(叫 begin / end 的列不是块的开头结尾)。
+static QUOTED_IDENT: LazyLock<Regex> = LazyLock::new(|| re(r#""[^"]*"|`[^`]*`|\[[^\]]*\]"#));
+static BLOCK_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:^|[^\w.$@])(begin\s+atomic|begin|case|end\s+(?:if|loop|while|repeat|case)|end)\b")
+});
+
+/// 一段例程主体里开了几个块、关了几个块(`BEGIN` / `CASE` 开,`END` 关;`END IF` 之类不算)。
+/// PG 只有 `BEGIN ATOMIC` 的主体不在字符串里,别的 `BEGIN` 不当成块。
+fn block_balance(clean: &str, dialect: super::Dialect, inside: bool) -> i32 {
+    let mut n = 0;
+    for c in BLOCK_WORD.captures_iter(clean) {
+        let word = c[1].to_ascii_lowercase();
+        n += match word.split_whitespace().collect::<Vec<_>>()[..] {
+            ["begin", "atomic"] => 1,
+            ["begin"] if dialect == super::Dialect::Pg => 0,
+            ["begin"] => 1,
+            // CASE 只在主体里成对数:主体之前(参数默认值等)出现的不影响
+            ["case"] if inside || n > 0 => 1,
+            ["end", "case"] | ["end"] if inside || n > 0 => -1,
+            _ => 0,
+        };
+    }
+    n
 }
 
 static SEGMENT: LazyLock<Regex> =
@@ -1617,6 +1690,12 @@ mod tests {
         assert!(f[0].sql.starts_with("MERGE"));
         // 黑名单已命中的不再重复列
         assert_eq!(analyze_sql_strict("DROP TABLE t").len(), 1);
+    }
+
+    #[test]
+    fn nested_block_comment_cannot_hide_a_write() {
+        let f = analyze_sql_strict("SELECT 1 /* /* */ ' */; DELETE FROM t; --'");
+        assert!(f.iter().any(|x| x.sql.contains("DELETE FROM t")), "{f:?}");
     }
 
     #[test]

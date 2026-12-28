@@ -1,13 +1,14 @@
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult, ErrorKind};
 use crate::pg::client::PgPool;
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CellEdit {
     pub table: String,
-    pub pk_col: String,
-    pub pk_value: String,
+    /// 定位这一行的全部主键列与值(联合主键少一列就会命中别的行)
+    pub pk: RowKey,
     pub column: String,
     /// 新值;`None` 写成 SQL NULL(前端传 null)。
     pub new_value: Option<String>,
@@ -18,8 +19,62 @@ pub struct CellEdit {
 #[serde(rename_all = "camelCase")]
 pub struct RowDelete {
     pub table: String,
-    pub pk_col: String,
-    pub pk_value: String,
+    pub pk: RowKey,
+}
+
+/// 一行的主键:(列名, 值),联合主键有多项。
+pub type RowKey = Vec<(String, String)>;
+
+/// 同一行的全部修改,合成一条 UPDATE 提交。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowEdit<'a> {
+    pub table: &'a str,
+    pub pk: &'a RowKey,
+    /// (列名, 新值)
+    pub sets: Vec<(&'a str, Option<&'a str>)>,
+}
+
+/// 按行合并暂存的格子(顺序按每行第一次出现)。
+///
+/// 逐格 UPDATE 时,先改了主键的那条会让后面按旧主键定位的都落空;合成一条就没有先后。
+/// 同时要删除的行不再先改:改了主键后同样会删不到,而且改了也白改。
+pub fn row_edits<'a>(edits: &'a [CellEdit], deletes: &[RowDelete]) -> Vec<RowEdit<'a>> {
+    use std::collections::{HashMap, HashSet};
+    let gone: HashSet<(&str, &RowKey)> = deletes.iter().map(|d| (d.table.as_str(), &d.pk)).collect();
+    let mut at: HashMap<(&str, &RowKey), usize> = HashMap::new();
+    let mut out: Vec<RowEdit> = Vec::new();
+    for e in edits {
+        let row = (e.table.as_str(), &e.pk);
+        if gone.contains(&row) {
+            continue;
+        }
+        let i = *at.entry(row).or_insert_with(|| {
+            out.push(RowEdit { table: &e.table, pk: &e.pk, sets: vec![] });
+            out.len() - 1
+        });
+        out[i].sets.push((&e.column, e.new_value.as_deref()));
+    }
+    out
+}
+
+/// 每条 UPDATE / DELETE 必须正好命中一行,否则报错(调用方随之整体回滚):
+/// 0 行 = 行已被删或主键已变,多行 = 主键没能唯一定位。
+pub fn check_one_row(affected: u64, table: &str, pk: &RowKey) -> AppResult<()> {
+    if affected == 1 {
+        return Ok(());
+    }
+    let key = pk.iter().map(|(c, v)| format!("{c} = {v}")).collect::<Vec<_>>().join(", ");
+    let msg = if affected == 0 { t!("core.err.edit_row_missing") } else { t!("core.err.edit_row_ambiguous", n = affected) };
+    Err(AppError::new(ErrorKind::Edit, msg).with_detail(format!("{table}: {key}")))
+}
+
+/// 没有主键条件的提交会改到整张表,绝不放行。
+pub fn check_keys(edits: &[CellEdit], deletes: &[RowDelete]) -> AppResult<()> {
+    let bad = edits.iter().map(|e| (&e.table, &e.pk)).chain(deletes.iter().map(|d| (&d.table, &d.pk))).find(|(_, pk)| pk.is_empty());
+    match bad {
+        Some((table, _)) => Err(AppError::new(ErrorKind::Edit, t!("core.err.edit_no_key")).with_detail(table.clone())),
+        None => Ok(()),
+    }
 }
 
 /// 批量提交编辑与删除:单事务,全成功或全回滚。返回受影响行数。
@@ -60,8 +115,7 @@ mod tests {
         .unwrap();
         let edits = vec![CellEdit {
             table: "users".into(),
-            pk_col: "id".into(),
-            pk_value: "2".into(),
+            pk: vec![("id".into(), "2".into())],
             column: "name".into(),
             new_value: Some("Bobby".into()),
         }];
@@ -93,15 +147,13 @@ mod tests {
         let edits = vec![
             CellEdit {
                 table: "users".into(),
-                pk_col: "id".into(),
-                pk_value: "1".into(),
+                pk: vec![("id".into(), "1".into())],
                 column: "email".into(),
                 new_value: Some("changed@x.com".into()),
             },
             CellEdit {
                 table: "users".into(),
-                pk_col: "id".into(),
-                pk_value: "1".into(),
+                pk: vec![("id".into(), "1".into())],
                 column: "id".into(),
                 new_value: Some("not-a-number".into()),
             },
@@ -143,21 +195,18 @@ mod tests {
         // 编辑 + 删除同一事务:改 1 行、删 2 行
         let edits = vec![CellEdit {
             table: "dbstudio_deltest".into(),
-            pk_col: "id".into(),
-            pk_value: "1".into(),
+            pk: vec![("id".into(), "1".into())],
             column: "name".into(),
             new_value: Some("aa".into()),
         }];
         let dels = vec![
             RowDelete {
                 table: "dbstudio_deltest".into(),
-                pk_col: "id".into(),
-                pk_value: "2".into(),
+                pk: vec![("id".into(), "2".into())],
             },
             RowDelete {
                 table: "dbstudio_deltest".into(),
-                pk_col: "id".into(),
-                pk_value: "3".into(),
+                pk: vec![("id".into(), "3".into())],
             },
         ];
         assert_eq!(commit_edits(&pool, "t", &edits, &dels).await.unwrap(), 3);
@@ -197,8 +246,7 @@ mod tests {
             .unwrap();
         let edits = vec![CellEdit {
             table: "dbstudio_numtest".into(),
-            pk_col: "id".into(),
-            pk_value: "1".into(),
+            pk: vec![("id".into(), "1".into())],
             column: "qty".into(),
             new_value: Some("42".into()),
         }];
@@ -245,8 +293,7 @@ mod tests {
         .unwrap();
         let set = |column: &str, value: &str| CellEdit {
             table: "dbstudio_types".into(),
-            pk_col: "id".into(),
-            pk_value: id.into(),
+            pk: vec![("id".into(), id.into())],
             column: column.into(),
             new_value: Some(value.into()),
         };
@@ -260,7 +307,7 @@ mod tests {
             set("a", "{1,2,3}"),
             set("s", hostile),
         ];
-        assert_eq!(commit_edits(&pool, "t", &edits, &[]).await.unwrap(), 7);
+        assert_eq!(commit_edits(&pool, "t", &edits, &[]).await.unwrap(), 1);
         let r = pool
             .query(
                 "t",
@@ -285,8 +332,7 @@ mod tests {
         // 主键为 uuid 也能按类型定位删除
         let del = RowDelete {
             table: "dbstudio_types".into(),
-            pk_col: "id".into(),
-            pk_value: id.into(),
+            pk: vec![("id".into(), id.into())],
         };
         assert_eq!(commit_edits(&pool, "t", &[], &[del]).await.unwrap(), 1);
         // 不存在的列给出明确错误

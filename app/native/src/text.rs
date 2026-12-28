@@ -12,6 +12,11 @@ fn dialect(kind: &str) -> Result<Dialect, String> {
     Dialect::from_kind(&k).ok_or_else(|| format!("{kind} 没有 SQL 方言"))
 }
 
+/// 切分语句用的方言:没有 SQL 方言的(Redis)按 PG,切分不会因此报错。
+fn dialect_or_pg(kind: &str) -> Dialect {
+    dialect(kind).unwrap_or(Dialect::Pg)
+}
+
 /// 一条风险命中 → `{ sql, level: "danger" | "warning", kind, object }`。
 fn finding_json(f: RiskFinding) -> serde_json::Map<String, JsonValue> {
     let v = serde_json::json!({
@@ -46,15 +51,15 @@ impl Sql {
     }
 
     /// 把文档拆成语句(去掉空语句)。
-    pub fn statements(doc: String) -> Vec<String> {
-        stmt::statements(&doc)
+    pub fn statements(doc: String, kind: String) -> Vec<String> {
+        stmt::statements(&doc, dialect_or_pg(&kind))
     }
 
     /// 光标(字符偏移)所在的语句。
-    pub fn current_statement(doc: String, caret: u32) -> String {
+    pub fn current_statement(doc: String, caret: u32, kind: String) -> String {
         // TSX 给的是 UTF-16 偏移,core 要字节偏移
         let byte = utf16_to_byte(&doc, caret as usize);
-        stmt::current_statement(&doc, byte)
+        stmt::current_statement(&doc, byte, dialect_or_pg(&kind))
     }
 
     /// 是否为返回结果集的查询语句。

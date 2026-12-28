@@ -18,7 +18,7 @@ import {
   dirtyKey,
   isJsonDoc,
   openRowDetail,
-  pkIndex,
+  rowKeyOf,
   toggleDelete,
   viewRow,
   type TabModel,
@@ -131,10 +131,7 @@ function GridCell(props: { m: TabModel; row: number; col: number }) {
   const type = () => columnTypes(m)[columnName(m, props.col)] ?? null;
   const style = () => grid.classifyCell(value(), type());
   const align = () => columnAlign(m, props.col);
-  const pk = () => {
-    const pi = pkIndex(m);
-    return pi === null ? null : (viewRow(m, props.row)?.[pi] ?? "");
-  };
+  const pk = () => rowKeyOf(m, props.row);
   const deleted = () => {
     const p = pk();
     return p !== null && m.deletes().includes(p);
@@ -243,10 +240,9 @@ function showHeaderMenu(m: TabModel, col: number, at: { x: number; y: number }) 
 }
 
 function showRowMenu(m: TabModel, row: number, col: number, at: { x: number; y: number }) {
-  const editable = pkIndex(m) !== null;
+  const pk = rowKeyOf(m, row);
+  const editable = pk !== null;
   const deletable = editable && m.table !== null;
-  const pi = pkIndex(m);
-  const pk = pi === null ? null : (viewRow(m, row)?.[pi] ?? "");
   const deleted = pk !== null && m.deletes().includes(pk);
   const masked = isMaskedCell(m, row, col);
   const json = !masked && isJsonDoc(viewRow(m, row)?.[col] ?? null);

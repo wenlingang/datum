@@ -169,12 +169,11 @@ async fn cell_edit_binds_values() {
     exec(&st, &id, &format!("INSERT INTO {t} VALUES (9007199254740992, 'x'), (9007199254740993, 'y'), (1, 'z')")).await;
     let edit = CellEdit {
         table: t.clone(),
-        pk_col: "id".into(),
-        pk_value: "9007199254740993".into(),
+        pk: vec![("id".into(), "9007199254740993".into())],
         column: "v".into(),
         new_value: Some(r"a\b'c".into()),
     };
-    let del = RowDelete { table: t.clone(), pk_col: "id".into(), pk_value: "1".into() };
+    let del = RowDelete { table: t.clone(), pk: vec![("id".into(), "1".into())] };
     let n = service::commit_edits(&st, &MY, &id, vec![edit], vec![del]).await;
     assert_eq!(n.unwrap(), 2);
     assert_eq!(scalar(&st, &id, &format!("SELECT v FROM {t} WHERE id = 9007199254740993")).await, r"a\b'c");

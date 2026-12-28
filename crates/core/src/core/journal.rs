@@ -242,11 +242,11 @@ fn tables_of(e: &JournalEntry) -> Vec<String> {
     let norm = |t: &str| crate::sql::impact::unquote(t.rsplit('.').next().unwrap_or(t)).to_lowercase();
     let mut out: Vec<String> = e.undo.iter().flat_map(|u| u.snapshots.iter().map(|s| norm(&s.table))).collect();
     if out.is_empty() {
-        for stmt in crate::sql::stmt::statements(&e.sql) {
-            for d in [crate::sql::Dialect::Pg, crate::sql::Dialect::Mysql] {
+        // 记录里没有数据库类型:两种写法各认一遍(只用来提示,多认不碍事)
+        for d in [crate::sql::Dialect::Pg, crate::sql::Dialect::Mysql] {
+            for stmt in crate::sql::stmt::statements(&e.sql, d) {
                 if let Some(qs) = crate::sql::impact::impact_queries(&stmt, d) {
                     out.extend(qs.iter().map(|q| norm(&q.table)));
-                    break;
                 }
             }
         }

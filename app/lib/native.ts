@@ -324,8 +324,9 @@ export const erd = {
 
 export const sql = {
   format: (s: string) => Sql.format(s),
-  statements: (doc: string) => Sql.statements(doc),
-  currentStatement: (doc: string, caret: number) => Sql.currentStatement(doc, caret),
+  /** 按连接所用数据库的词法切分(注释、引号规则各不相同) */
+  statements: (doc: string, kind: DbKind) => Sql.statements(doc, kind),
+  currentStatement: (doc: string, caret: number, kind: DbKind) => Sql.currentStatement(doc, caret, kind),
   isQuery: (s: string) => Sql.isQuery(s),
   isReadOnly: (doc: string) => Sql.isReadOnly(doc),
   /** 一条 Redis 命令会不会改数据(认不出的按会写处理) */
