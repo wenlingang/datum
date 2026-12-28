@@ -195,10 +195,12 @@ async fn pg_stops_after_cap() {
     db.exec("DROP FUNCTION lower(int)").await;
 
     // 辅助会话被占着:等不到就照旧读完,不报错
-    let hold = db.st.pg_pool.with_meta(&db.id, |_| Box::pin(tokio::time::sleep(Duration::from_secs(3))));
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let hold = db.st.pg_pool.with_meta(&db.id, |_| Box::pin(async move { released.await.is_ok() }));
     let (held, _) = tokio::join!(hold, async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         db.assert_reads_all("SELECT * FROM big").await;
+        release.send(()).unwrap();
     });
     held.unwrap();
 
