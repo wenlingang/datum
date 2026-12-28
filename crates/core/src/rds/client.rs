@@ -65,13 +65,13 @@ pub struct KeyDetail {
 
 #[derive(Default)]
 pub struct RedisPool {
-    conns: Mutex<HashMap<String, MultiplexedConnection>>,
+    conns: std::sync::Mutex<HashMap<String, MultiplexedConnection>>,
     /// 建连参数(集群分析时照着它连其余节点);经 SSH 隧道的连接没有(隧道只通当前节点)
-    infos: Mutex<HashMap<String, redis::ConnectionInfo>>,
+    infos: std::sync::Mutex<HashMap<String, redis::ConnectionInfo>>,
     /// 各连接最近一次的分析(进行中或已结束)
     analyses: Mutex<HashMap<String, std::sync::Arc<super::analysis::Analysis>>>,
     /// 建实时会话专用连接的参数(与普通连接同一目标 / 认证 / TLS,含 SSH 隧道)
-    live_params: Mutex<HashMap<String, super::live::LiveParams>>,
+    live_params: std::sync::Mutex<HashMap<String, super::live::LiveParams>>,
     /// 实时会话(Pub/Sub、MONITOR),按会话 id
     lives: Mutex<HashMap<String, std::sync::Arc<super::live::LiveSession>>>,
     /// 进行中的 Lua 脚本执行:执行 id → (连接 id, 任务)。放弃等待 / 断开连接时中止任务、关掉它的专用连接
@@ -351,10 +351,10 @@ async fn read_detail(con: &mut MultiplexedConnection, key: &str) -> AppResult<Ke
 impl RedisPool {
     pub async fn connect(&self, id: &str, url: &str) -> AppResult<()> {
         let con = open(url).await?;
-        self.conns.lock().await.insert(id.to_string(), con);
+        self.conns.lock().unwrap().insert(id.to_string(), con);
         self.remember_info(id, url, false).await;
         if let Some(p) = super::live::LiveParams::from_plain_url(url) {
-            self.live_params.lock().await.insert(id.to_string(), p);
+            self.live_params.lock().unwrap().insert(id.to_string(), p);
         }
         Ok(())
     }
@@ -362,16 +362,16 @@ impl RedisPool {
     /// 按连接地址建连(可能经 SSH 隧道,见 [`open_target`])。
     pub async fn connect_target(&self, id: &str, target: &Target, url: &str, ssl: SslMode) -> AppResult<()> {
         let con = open_target(target, url, ssl).await?;
-        self.conns.lock().await.insert(id.to_string(), con);
+        self.conns.lock().unwrap().insert(id.to_string(), con);
         self.remember_info(id, url, target.tunneled()).await;
         if let Some(p) = super::live::LiveParams::from_url(target.clone(), url, ssl) {
-            self.live_params.lock().await.insert(id.to_string(), p);
+            self.live_params.lock().unwrap().insert(id.to_string(), p);
         }
         Ok(())
     }
 
     async fn remember_info(&self, id: &str, url: &str, tunneled: bool) {
-        let mut infos = self.infos.lock().await;
+        let mut infos = self.infos.lock().unwrap();
         match redis::Client::open(url) {
             Ok(c) if !tunneled => {
                 infos.insert(id.to_string(), c.get_connection_info().clone());
@@ -398,7 +398,7 @@ impl RedisPool {
         if let Some(old) = self.analyses.lock().await.remove(id) {
             old.cancel();
         }
-        let base = self.infos.lock().await.get(id).cloned();
+        let base = self.infos.lock().unwrap().get(id).cloned();
         let a = super::analysis::start(con, base).await?;
         self.analyses.lock().await.insert(id.to_string(), a);
         Ok(())
@@ -466,7 +466,7 @@ impl RedisPool {
     async fn con_untimed(&self, id: &str) -> AppResult<MultiplexedConnection> {
         self.conns
             .lock()
-            .await
+            .unwrap()
             .get(id)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.not_connected")))
@@ -486,9 +486,27 @@ impl RedisPool {
 
     /// 断开:移除主连接与建连参数(断开后再用报「未连接」,而不是留着一条坏连接)。
     pub async fn disconnect(&self, id: &str) {
-        self.conns.lock().await.remove(id);
-        self.infos.lock().await.remove(id);
-        self.live_params.lock().await.remove(id);
+        self.detach(id);
+    }
+
+    pub(crate) fn detach(&self, id: &str) {
+        self.conns.lock().unwrap().remove(id);
+        self.infos.lock().unwrap().remove(id);
+        self.live_params.lock().unwrap().remove(id);
+    }
+
+    /// 把 `from` 名下的连接与建连参数挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        fn mv<T>(map: &std::sync::Mutex<HashMap<String, T>>, from: &str, to: &str) {
+            let mut map = map.lock().unwrap();
+            match map.remove(from) {
+                Some(v) => map.insert(to.to_string(), v),
+                None => map.remove(to),
+            };
+        }
+        mv(&self.conns, from, to);
+        mv(&self.infos, from, to);
+        mv(&self.live_params, from, to);
     }
 
     /// SCAN 遍历匹配的 key,最多返回 2000 个(避免超大库卡死)。
@@ -574,7 +592,7 @@ impl RedisPool {
     async fn live_params(&self, id: &str) -> AppResult<super::live::LiveParams> {
         self.live_params
             .lock()
-            .await
+            .unwrap()
             .get(id)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.not_connected")))
