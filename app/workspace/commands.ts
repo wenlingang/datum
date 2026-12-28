@@ -2,7 +2,7 @@
 // 对应 GPUI 版 actions.rs(键位)、main.rs(应用菜单)与 workspace/mod.rs 的 on_action。
 
 import { effect, keymap, platform } from "nsh";
-import { currentWindow, isAvailable, Menu, type MenuItem, type WindowRef } from "nsh/desktop";
+import { Application, currentWindow, isAvailable, Menu, type MenuItem, type WindowRef } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { openSettings } from "../dialogs";
 import { supportsSql } from "../lib/types";
@@ -11,7 +11,7 @@ import { activeShortcut, syncKeymap } from "../store/keymap";
 import { privacy, toggleDemoMode } from "../store/privacy";
 import { toast } from "../store/toast";
 import { checkUpdatesAndReport, updates } from "../store/update";
-import { closeTab, toggleAi, toggleAiFullscreen, toggleSidebar, workspace } from "../store/workspace";
+import { closeTab, confirmQuit, hasStagedTabs, toggleAi, toggleAiFullscreen, toggleSidebar, workspace } from "../store/workspace";
 import { newQueryTab, openErd, runTabCommand } from "../tab";
 
 let mainWindow: WindowRef | null = null;
@@ -143,10 +143,20 @@ export function installAppCommands() {
   } catch {
     mainWindow = null;
   }
+  // 退出(菜单、⌘Q):有未提交的暂存修改先确认;窗口可能正藏着,先唤回才看得到确认框
+  Application.on("quitRequest", () => {
+    if (hasStagedTabs()) mainWindow?.show();
+    void confirmQuit().then((ok) => (ok ? Application.quit() : Application.cancelQuitRequest()));
+  });
   // macOS 惯例:点关闭只隐藏窗口,留在 Dock;点 Dock 图标唤回,工作区状态不丢
   if (mainWindow && platform.os === "macos") {
     const win = mainWindow;
     win.set({ closeOnPress: false });
     win.on("closePress", () => win.hide());
+  } else if (mainWindow) {
+    // Windows / Linux 关掉窗口就是退出:同样先确认
+    const win = mainWindow;
+    win.set({ closeOnPress: false });
+    win.on("closePress", () => void confirmQuit().then((ok) => ok && win.close()));
   }
 }

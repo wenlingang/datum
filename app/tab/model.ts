@@ -42,7 +42,7 @@ import { journalIdsOf, journalSettled, newJournalId, recordWrite } from "../stor
 import { maxRows } from "../store/prefs";
 import { hideInDemo } from "../store/privacy";
 import { toast } from "../store/toast";
-import { focusTab, setStagedGuard, type WorkTab, workspace } from "../store/workspace";
+import { focusTab, setRunningGuard, setStagedGuard, type WorkTab, workspace } from "../store/workspace";
 import { openIndexAdvisor } from "./advisorModel";
 import { caretOf, primaryRange } from "./textpos";
 
@@ -461,6 +461,18 @@ export function discardStaged(m: TabModel) {
 setStagedGuard((tab) => {
   const m = modelOf(tab);
   return !!m && hasStaged(m);
+});
+
+// 关 tab 前:编辑器的语句还在执行(且这种库能停止)先问停止还是留在后台跑完
+setRunningGuard({
+  running: (tab) => {
+    const m = modelOf(tab);
+    return !!m && m.kind === "query" && m.running() && supportsCancel(m.dbKind);
+  },
+  stop: (tab) => {
+    const m = modelOf(tab);
+    if (m) stop(m);
+  },
 });
 
 // ------------------------------------------------------------ 编辑器文本

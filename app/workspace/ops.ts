@@ -19,7 +19,7 @@ import {
 } from "../store/conns";
 import { privacy } from "../store/privacy";
 import { toast } from "../store/toast";
-import { closeConnTabs, workspace } from "../store/workspace";
+import { closeConnTabs, stagedTabNames, workspace } from "../store/workspace";
 import type { TableDetailView } from "../tab";
 
 /** 导出格式,菜单顺序与 GPUI 版一致。 */
@@ -292,9 +292,15 @@ export async function confirmDeleteConnection(conn: Connection) {
     .then((l) => l.length > 0)
     .catch(() => false);
   const base = conn.env !== "local" ? t("ops.delete_conn_desc_keychain") : t("ops.delete_conn_desc");
+  const staged = stagedTabNames(conn.id);
+  const notes = [
+    base,
+    staged ? t("ops.delete_conn_staged", { tabs: staged }) : null,
+    hasJournal ? t("journal.delete_conn_journal_note") : null,
+  ];
   const { action } = await AlertDialog.show({
     title: t("ops.delete_conn_title", { name: conn.name }),
-    description: hasJournal ? `${base}\n\n${t("journal.delete_conn_journal_note")}` : base,
+    description: notes.filter((x) => x !== null).join("\n\n"),
     actions: hasJournal
       ? [
           { id: "cancel", label: t("ops.cancel"), role: "cancel" },
