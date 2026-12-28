@@ -10,6 +10,7 @@ use datum_core::ai::provider;
 use datum_core::ai::settings::{Protocol, ProviderConfig};
 use datum_core::commands::{self, AppState};
 use datum_core::core::connection::{Connection, DbKind, Env, SslMode};
+use datum_core::core::repository::ConnectionRepo;
 use datum_core::mask::{ConnMask, MaskRepo, MaskSettings, Override};
 use datum_core::service;
 use std::sync::{Arc, Mutex};
@@ -240,14 +241,20 @@ async fn history_tables_are_masked_in_core() {
     assert_eq!(render_history(&st, None, wire)[1].content, "Executed:");
 }
 
+/// 把连接改成生产环境。直接改配置文件:走 `save_connection` 会把密码搬进系统钥匙串,
+/// 几个测试并行写同一个条目会撞上「已存在」。
+fn set_prod(st: &AppState) {
+    let repo = ConnectionRepo::new(&st.config_dir);
+    let mut all = repo.load().unwrap();
+    all[0].env = Env::Prod;
+    repo.save(&all).unwrap();
+}
+
 /// 生产库未允许发数据:历史里的结果表整段不发(与界面侧的判断一致,core 再兜一层)。
 #[tokio::test]
 async fn history_tables_dropped_for_prod_without_permission() {
     let st = state(None).await;
-    let mut conns = commands::list_connections(&st).unwrap();
-    let mut c = conns.remove(0);
-    c.env = Env::Prod;
-    commands::save_connection(&st, c, None).unwrap();
+    set_prod(&st);
     let wire = vec![WireMessage {
         role: "user".into(),
         content: String::new(),
@@ -310,8 +317,6 @@ async fn history_errors_are_redacted_in_core() {
     let off = state(Some(false)).await;
     assert!(sent(&off).contains(EMAIL));
     // 生产库没允许发数据:遮罩关着也去掉
-    let mut c = commands::list_connections(&off).unwrap().remove(0);
-    c.env = Env::Prod;
-    commands::save_connection(&off, c, None).unwrap();
+    set_prod(&off);
     assert!(!sent(&off).contains(EMAIL));
 }
