@@ -613,18 +613,25 @@ impl RedisPool {
 
     /// 登记新会话。会话数到上限时先清掉已结束的;仍满则拒绝(并关掉刚建的连接)。
     async fn add_live(&self, s: std::sync::Arc<super::live::LiveSession>) -> AppResult<String> {
-        let mut lives = self.lives.lock().unwrap();
-        if lives.len() >= super::live::MAX_SESSIONS {
-            lives.retain(|_, x| x.running());
+        // 标准锁不能跨 await 拿着:登记完(或发现满了)就放开
+        let added = {
+            let mut lives = self.lives.lock().unwrap();
+            if lives.len() >= super::live::MAX_SESSIONS {
+                lives.retain(|_, x| x.running());
+            }
+            (lives.len() < super::live::MAX_SESSIONS).then(|| {
+                let sid = uuid::Uuid::new_v4().to_string();
+                lives.insert(sid.clone(), s.clone());
+                sid
+            })
+        };
+        match added {
+            Some(sid) => Ok(sid),
+            None => {
+                s.stop().await;
+                Err(AppError::new(ErrorKind::Connection, t!("core.err.redis_live_too_many", max = super::live::MAX_SESSIONS)))
+            }
         }
-        if lives.len() >= super::live::MAX_SESSIONS {
-            drop(lives);
-            s.stop().await;
-            return Err(AppError::new(ErrorKind::Connection, t!("core.err.redis_live_too_many", max = super::live::MAX_SESSIONS)));
-        }
-        let sid = uuid::Uuid::new_v4().to_string();
-        lives.insert(sid.clone(), s);
-        Ok(sid)
     }
 
     /// 开始 Pub/Sub 会话(专用连接),返回会话 id。
