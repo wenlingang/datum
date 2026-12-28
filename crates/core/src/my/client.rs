@@ -75,6 +75,7 @@ async fn read_only_on(
     max_rows: Option<u32>,
     timeout_ms: Option<u32>,
     guard: bool,
+    stop: Option<&Pool>,
 ) -> AppResult<QueryResult> {
     if guard {
         conn.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(qerr)?;
@@ -83,7 +84,7 @@ async fn read_only_on(
         Some(ms) => conn.query_drop(format!("SET SESSION max_execution_time = {ms}")).await.is_ok(),
         None => false,
     };
-    let result = MyPool::run_capped(conn, sql, max_rows).await;
+    let result = MyPool::run_stoppable(conn, sql, max_rows, stop).await;
     if limited {
         conn.query_drop("SET SESSION max_execution_time = DEFAULT").await.map_err(qerr)?;
     }
@@ -104,7 +105,7 @@ fn connerr(e: impl std::fmt::Display) -> AppError {
     )
     .with_detail(e.to_string())
 }
-fn qerr(e: impl std::fmt::Display) -> AppError {
+pub(super) fn qerr(e: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(e.to_string())
 }
 fn ederr(e: impl std::fmt::Display) -> AppError {
@@ -438,6 +439,7 @@ impl MyPool {
         timeout_ms: Option<u32>,
     ) -> AppResult<QueryResult> {
         let mut guard = self.session(id).await?;
+        let stop = self.pool(id).await?;
         let conn = guard.as_mut().expect("会话已建立");
         // 事务进行中时 SET TRANSACTION 报 1568;不在事务里则只作用于下一个事务(之后会恢复)
         let in_txn = match conn.query_drop("SET TRANSACTION READ ONLY").await {
@@ -455,12 +457,12 @@ impl MyPool {
             // 事务里改不了只读属性:放进保存点执行,结束后回到保存点 ——
             // 语句看得到事务里未提交的改动,而它自己造成的写入(如视图里调用的写函数)被撤销
             conn.query_drop("SAVEPOINT datum_ro").await.map_err(qerr)?;
-            let r = read_only_on(conn, sql, max_rows, timeout_ms, false).await;
+            let r = read_only_on(conn, sql, max_rows, timeout_ms, false, Some(&stop)).await;
             let _ = conn.query_drop("ROLLBACK TO SAVEPOINT datum_ro").await;
             let _ = conn.query_drop("RELEASE SAVEPOINT datum_ro").await;
             r
         } else {
-            read_only_on(conn, sql, max_rows, timeout_ms, true).await
+            read_only_on(conn, sql, max_rows, timeout_ms, true, Some(&stop)).await
         };
         match result {
             Err(e) if Self::drop_if_dead(&mut guard).await => Err(lost_from(e)),
@@ -478,7 +480,7 @@ impl MyPool {
     ) -> AppResult<QueryResult> {
         let pool = self.pool(id).await?;
         let mut conn = pool.get_conn().await.map_err(qerr)?;
-        read_only_on(&mut conn, sql, max_rows, timeout_ms, true).await
+        read_only_on(&mut conn, sql, max_rows, timeout_ms, true, None).await
     }
 
     /// 从连接池取一条连接独占使用(数据迁移);调用方用完应 `disconnect`,
@@ -518,7 +520,7 @@ impl MyPool {
 
     /// 在会话上执行(编辑器):结果行数不超过 max_rows(None = 不限)。
     /// 逐行流式读取:上限之内才转换存储,之后的行读完即丢(排空结果集保持协议干净、
-    /// affected_rows 可靠),峰值内存 O(max_rows)。
+    /// affected_rows 可靠),峰值内存 O(max_rows)。确定只读的单条查询读满上限后提前结束(见 `my::row_cap`)。
     pub async fn query_capped(
         &self,
         id: &str,
@@ -526,7 +528,8 @@ impl MyPool {
         max_rows: Option<u32>,
     ) -> AppResult<QueryResult> {
         let mut guard = self.session(id).await?;
-        let result = Self::run_capped(guard.as_mut().expect("会话已建立"), sql, max_rows).await;
+        let stop = self.pool(id).await?;
+        let result = Self::run_stoppable(guard.as_mut().expect("会话已建立"), sql, max_rows, Some(&stop)).await;
         match result {
             Err(e) if Self::drop_if_dead(&mut guard).await => Err(lost_from(e)),
             r => r,
@@ -548,6 +551,19 @@ impl MyPool {
         let mut conn = pool.get_conn().await.map_err(qerr)?;
         // 1094 Unknown thread id:语句刚好结束、连接已关闭
         Ok(conn.query_drop(format!("KILL QUERY {thread}")).await.is_ok())
+    }
+
+    /// 执行一条语句;`stop` 给定且语句确定只读时,读满上限就提前结束(另取连接结束它)。
+    async fn run_stoppable(
+        conn: &mut mysql_async::Conn,
+        sql: &str,
+        max_rows: Option<u32>,
+        stop: Option<&Pool>,
+    ) -> AppResult<QueryResult> {
+        match stop.zip(max_rows).filter(|_| crate::sql::row_cap::can_stop_early(sql)) {
+            Some((pool, cap)) => super::row_cap::run_killing(conn, pool, sql, cap).await,
+            None => Self::run_capped(conn, sql, max_rows).await,
+        }
     }
 
     async fn run_capped(

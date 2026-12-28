@@ -6,6 +6,7 @@ pub mod format;
 pub mod impact;
 pub mod params;
 pub mod risk;
+pub mod row_cap;
 pub mod stmt;
 pub mod undo;
 
