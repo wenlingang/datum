@@ -221,7 +221,17 @@ pub enum WirePart {
     },
     Text {
         text: String,
+        /// `text` 里原样带着的数据库报错(可能含数据值),发出前去掉其中的值
+        #[serde(default)]
+        errors: Vec<WireError>,
     },
+}
+
+/// 一条执行报错与产生它的 SQL。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WireError {
+    pub text: String,
+    pub sql: String,
 }
 
 /// 把界面发来的对话渲染成发给服务商的消息。`conn_id`:对话绑定的连接(决定能否发数据、怎么遮罩);
@@ -240,7 +250,15 @@ pub fn render_history(state: &AppState, conn_id: Option<&str>, wire: Vec<WireMes
             let mut out: Vec<String> = vec![];
             for p in m.parts {
                 match p {
-                    WirePart::Text { text } => out.push(text),
+                    // 和 run_query 的报错一致:遮罩开着、或这个库不允许发数据时去掉报错里的值
+                    WirePart::Text { mut text, errors } => {
+                        if !allow || policy.enabled {
+                            for e in errors.iter().filter(|e| !e.text.is_empty()) {
+                                text = text.replace(&e.text, &crate::ai::db_tools::redact_error(&e.text, &e.sql));
+                            }
+                        }
+                        out.push(text)
+                    }
                     WirePart::Table { .. } if !allow => {}
                     WirePart::Table { columns, mut rows, more, sql } => {
                         let table = sql.as_deref().and_then(crate::mask::source_table);

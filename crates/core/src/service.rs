@@ -21,14 +21,41 @@ fn unsupported() -> AppError {
 }
 
 /// 建立连接(读取已保存配置与密码)。
+///
+/// 新会话先放在临时名下,确认建连期间配置没改过才换到 `id` 名下:用户改了主机再保存时,
+/// 还在按旧配置建的连接不会顶到新配置的名下。
 pub async fn connect(state: &AppState, kind: &DbKind, id: &str) -> AppResult<()> {
-    let id = id.to_string();
-    match kind {
-        DbKind::Pg => pg::commands::pg_connect(state, id).await,
-        DbKind::Mysql => my::commands::my_connect(state, id).await,
-        DbKind::Sqlite => sqlite::commands::sqlite_connect(state, id).await,
-        DbKind::Redis => rds::commands::redis_connect(state, id).await,
+    let epoch = state.conn_epoch(id);
+    let key = format!("{id}\u{0}{}", uuid::Uuid::new_v4());
+    let conn_id = id.to_string();
+    let r = match kind {
+        DbKind::Pg => pg::commands::pg_connect(state, conn_id, &key).await,
+        DbKind::Mysql => my::commands::my_connect(state, conn_id, &key).await,
+        DbKind::Sqlite => sqlite::commands::sqlite_connect(state, conn_id, &key).await,
+        DbKind::Redis => rds::commands::redis_connect(state, conn_id, &key).await,
+    };
+    let epochs = state.conn_epochs.lock().unwrap();
+    if r.is_ok() && epochs.get(id).copied().unwrap_or(0) == epoch {
+        match kind {
+            DbKind::Pg => state.pg_pool.adopt(&key, id),
+            DbKind::Mysql => state.my_pool.adopt(&key, id),
+            DbKind::Sqlite => state.sqlite_pool.adopt(&key, id),
+            DbKind::Redis => state.redis_pool.adopt(&key, id),
+        }
+        state.tunnels.adopt(&key, id);
+        return Ok(());
     }
+    detach(state, &key);
+    r.and_then(|_| Err(AppError::new(ErrorKind::Connection, t!("core.err.not_connected"))))
+}
+
+/// 立即移除 `id` 名下的会话与隧道(不等手上的语句):之后的请求都报「未连接」,直到重新连接。
+pub(crate) fn detach(state: &AppState, id: &str) {
+    state.pg_pool.detach(id);
+    state.my_pool.detach(id);
+    state.sqlite_pool.disconnect(id);
+    state.redis_pool.detach(id);
+    state.tunnels.detach(id);
 }
 
 /// 该连接是否已建立。只看池里有没有,不探测会话是否健康。
@@ -75,7 +102,7 @@ pub async fn disconnect(state: &AppState, kind: &DbKind, id: &str) {
         DbKind::Redis => {
             // 实时会话的专用连接可能经同一条隧道:先停掉它们(退订、关连接、结束后台任务)
             state.redis_pool.stop_lives(&id).await;
-            state.redis_pool.abandon_evals(&id).await;
+            state.redis_pool.abandon_evals(&id);
             state.redis_pool.disconnect(&id).await;
             Ok(())
         }
@@ -1084,8 +1111,15 @@ pub async fn create_table_ddl(
 /// 整库列速览(补全与 AI 上下文用)。
 pub async fn fetch_columns(state: &AppState, kind: &DbKind, id: &str) -> AppResult<ColumnsByTable> {
     let dialect = Dialect::from_kind(kind).ok_or_else(unsupported)?;
+    let epoch = state.conn_epoch(id);
     let r = query_schema(state, kind, id, schema::columns_sql(dialect)).await?;
-    Ok(schema::rows_to_column_map(&r.rows))
+    let map = schema::rows_to_column_map(&r.rows);
+    // 留一份给遮罩用(展开 UNION 里的 `*`);期间改了连接配置的不留
+    let epochs = state.conn_epochs.lock().unwrap();
+    if epochs.get(id).copied().unwrap_or(0) == epoch {
+        state.columns.lock().unwrap().insert(id.to_string(), std::sync::Arc::new(map.clone()));
+    }
+    Ok(map)
 }
 
 /// 整库外键 + 主键(ER 图用)。

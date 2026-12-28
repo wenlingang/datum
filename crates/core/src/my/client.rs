@@ -66,8 +66,10 @@ fn lost_from(e: AppError) -> AppError {
 
 #[derive(Default)]
 pub struct MyPool {
-    pools: Mutex<HashMap<String, Pool>>,
+    pools: std::sync::Mutex<HashMap<String, Pool>>,
     sessions: std::sync::Mutex<HashMap<String, Arc<Session>>>,
+    /// 建连时所在的运行时:保存连接配置(同步调用)时要在后台关掉旧连接
+    rt: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
 /// 在给定连接上只读执行。`guard`:切成只读会话,由服务器拒绝写入(事务进行中时做不到,传 false)。
@@ -310,31 +312,49 @@ impl MyPool {
         ssl: SslMode,
     ) -> AppResult<()> {
         let pool = open_pool(target, user, pass, db, ssl).await?;
+        let _ = self.rt.set(tokio::runtime::Handle::current());
         // 换掉旧的会话与连接池(重新连接后从干净的会话开始),旧的在后台关掉
-        let old_session = self.sessions.lock().unwrap().remove(id);
-        let old_pool = self.pools.lock().await.insert(id.to_string(), pool);
-        tokio::spawn(async move {
-            if let Some(s) = old_session {
+        self.detach(id);
+        self.pools.lock().unwrap().insert(id.to_string(), pool);
+        Ok(())
+    }
+
+    /// 把 `from` 名下的连接池挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        let pool = self.pools.lock().unwrap().remove(from);
+        if let Some(pool) = pool {
+            self.detach(to);
+            self.pools.lock().unwrap().insert(to.to_string(), pool);
+        }
+    }
+
+    /// 立即移除会话与连接池,在后台关掉,不等手上的语句:之后的请求都报「未连接」。
+    pub(crate) fn detach(&self, id: &str) {
+        let pool = self.pools.lock().unwrap().remove(id);
+        let session = self.sessions.lock().unwrap().remove(id);
+        // 连过才有运行时;没连过就没有要关的
+        let Some(rt) = self.rt.get() else { return };
+        rt.spawn(async move {
+            if let Some(s) = session {
                 if let Some(conn) = s.conn.lock().await.take() {
                     let _ = conn.disconnect().await;
                 }
             }
-            if let Some(p) = old_pool {
+            if let Some(p) = pool {
                 let _ = p.disconnect().await;
             }
         });
-        Ok(())
     }
 
     /// 该连接是否已建立(在池里)。
     pub async fn is_connected(&self, id: &str) -> bool {
-        self.pools.lock().await.contains_key(id)
+        self.pools.lock().unwrap().contains_key(id)
     }
 
     async fn pool(&self, id: &str) -> AppResult<Pool> {
         self.pools
             .lock()
-            .await
+            .unwrap()
             .get(id)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.not_connected")))
@@ -349,7 +369,7 @@ impl MyPool {
     /// 服务器侧会话随之结束 —— 删库前强制断开残留连接用。
     pub async fn disconnect(&self, id: &str) {
         let session = self.sessions.lock().unwrap().remove(id);
-        let pool = self.pools.lock().await.remove(id);
+        let pool = self.pools.lock().unwrap().remove(id);
         // 等手上的语句结束;会话连接随之关闭(不归还连接池,池马上也要断开),再关连接池(它要等借出的连接都还回来)。
         // 在后台任务里做,这里最多等 DISCONNECT_WAIT:半开连接上挂住的查询不能把断开也一起挂住,超时就让它在后台收尾
         let closing = tokio::spawn(async move {

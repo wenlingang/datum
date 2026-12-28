@@ -825,13 +825,13 @@ impl Tunnel {
 /// 已建立连接所用的隧道,按连接 id 存放;断开连接时移除即关闭。
 #[derive(Default)]
 pub struct TunnelPool {
-    tunnels: Mutex<HashMap<String, Tunnel>>,
+    tunnels: std::sync::Mutex<HashMap<String, Tunnel>>,
 }
 
 impl TunnelPool {
     /// 存放(或替换)某连接的隧道;传 None 则只移除旧的。
     pub async fn set(&self, id: &str, tunnel: Option<Tunnel>) {
-        let mut map = self.tunnels.lock().await;
+        let mut map = self.tunnels.lock().unwrap();
         match tunnel {
             Some(t) => {
                 map.insert(id.to_string(), t);
@@ -843,7 +843,20 @@ impl TunnelPool {
     }
 
     pub async fn close(&self, id: &str) {
-        self.tunnels.lock().await.remove(id);
+        self.detach(id);
+    }
+
+    pub(crate) fn detach(&self, id: &str) {
+        self.tunnels.lock().unwrap().remove(id);
+    }
+
+    /// 把 `from` 名下的隧道挪到 `to`(替换原有的,直连时只移除);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        let mut map = self.tunnels.lock().unwrap();
+        match map.remove(from) {
+            Some(t) => map.insert(to.to_string(), t),
+            None => map.remove(to),
+        };
     }
 }
 

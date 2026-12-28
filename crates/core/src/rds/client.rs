@@ -65,17 +65,19 @@ pub struct KeyDetail {
 
 #[derive(Default)]
 pub struct RedisPool {
-    conns: Mutex<HashMap<String, MultiplexedConnection>>,
+    conns: std::sync::Mutex<HashMap<String, MultiplexedConnection>>,
     /// 建连参数(集群分析时照着它连其余节点);经 SSH 隧道的连接没有(隧道只通当前节点)
-    infos: Mutex<HashMap<String, redis::ConnectionInfo>>,
+    infos: std::sync::Mutex<HashMap<String, redis::ConnectionInfo>>,
     /// 各连接最近一次的分析(进行中或已结束)
     analyses: Mutex<HashMap<String, std::sync::Arc<super::analysis::Analysis>>>,
     /// 建实时会话专用连接的参数(与普通连接同一目标 / 认证 / TLS,含 SSH 隧道)
-    live_params: Mutex<HashMap<String, super::live::LiveParams>>,
+    live_params: std::sync::Mutex<HashMap<String, super::live::LiveParams>>,
     /// 实时会话(Pub/Sub、MONITOR),按会话 id
-    lives: Mutex<HashMap<String, std::sync::Arc<super::live::LiveSession>>>,
+    lives: std::sync::Mutex<HashMap<String, std::sync::Arc<super::live::LiveSession>>>,
     /// 进行中的 Lua 脚本执行:执行 id → (连接 id, 任务)。放弃等待 / 断开连接时中止任务、关掉它的专用连接
-    evals: Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>,
+    evals: std::sync::Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>,
+    /// 建连时所在的运行时:保存连接配置(同步调用)时要在后台停掉实时会话
+    rt: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
 pub(super) fn qerr(e: redis::RedisError) -> AppError {
@@ -351,10 +353,10 @@ async fn read_detail(con: &mut MultiplexedConnection, key: &str) -> AppResult<Ke
 impl RedisPool {
     pub async fn connect(&self, id: &str, url: &str) -> AppResult<()> {
         let con = open(url).await?;
-        self.conns.lock().await.insert(id.to_string(), con);
+        self.conns.lock().unwrap().insert(id.to_string(), con);
         self.remember_info(id, url, false).await;
         if let Some(p) = super::live::LiveParams::from_plain_url(url) {
-            self.live_params.lock().await.insert(id.to_string(), p);
+            self.live_params.lock().unwrap().insert(id.to_string(), p);
         }
         Ok(())
     }
@@ -362,16 +364,17 @@ impl RedisPool {
     /// 按连接地址建连(可能经 SSH 隧道,见 [`open_target`])。
     pub async fn connect_target(&self, id: &str, target: &Target, url: &str, ssl: SslMode) -> AppResult<()> {
         let con = open_target(target, url, ssl).await?;
-        self.conns.lock().await.insert(id.to_string(), con);
+        let _ = self.rt.set(tokio::runtime::Handle::current());
+        self.conns.lock().unwrap().insert(id.to_string(), con);
         self.remember_info(id, url, target.tunneled()).await;
         if let Some(p) = super::live::LiveParams::from_url(target.clone(), url, ssl) {
-            self.live_params.lock().await.insert(id.to_string(), p);
+            self.live_params.lock().unwrap().insert(id.to_string(), p);
         }
         Ok(())
     }
 
     async fn remember_info(&self, id: &str, url: &str, tunneled: bool) {
-        let mut infos = self.infos.lock().await;
+        let mut infos = self.infos.lock().unwrap();
         match redis::Client::open(url) {
             Ok(c) if !tunneled => {
                 infos.insert(id.to_string(), c.get_connection_info().clone());
@@ -398,7 +401,7 @@ impl RedisPool {
         if let Some(old) = self.analyses.lock().await.remove(id) {
             old.cancel();
         }
-        let base = self.infos.lock().await.get(id).cloned();
+        let base = self.infos.lock().unwrap().get(id).cloned();
         let a = super::analysis::start(con, base).await?;
         self.analyses.lock().await.insert(id.to_string(), a);
         Ok(())
@@ -466,7 +469,7 @@ impl RedisPool {
     async fn con_untimed(&self, id: &str) -> AppResult<MultiplexedConnection> {
         self.conns
             .lock()
-            .await
+            .unwrap()
             .get(id)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.not_connected")))
@@ -486,9 +489,37 @@ impl RedisPool {
 
     /// 断开:移除主连接与建连参数(断开后再用报「未连接」,而不是留着一条坏连接)。
     pub async fn disconnect(&self, id: &str) {
-        self.conns.lock().await.remove(id);
-        self.infos.lock().await.remove(id);
-        self.live_params.lock().await.remove(id);
+        self.detach(id);
+    }
+
+    /// 立即移除,名下的实时会话与脚本执行一并停掉(在后台退订、关连接)。
+    pub(crate) fn detach(&self, id: &str) {
+        self.abandon_evals(id);
+        let lives = self.take_lives(id);
+        if let Some(rt) = self.rt.get().filter(|_| !lives.is_empty()) {
+            rt.spawn(async move {
+                for s in lives {
+                    s.stop().await;
+                }
+            });
+        }
+        self.conns.lock().unwrap().remove(id);
+        self.infos.lock().unwrap().remove(id);
+        self.live_params.lock().unwrap().remove(id);
+    }
+
+    /// 把 `from` 名下的连接与建连参数挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        fn mv<T>(map: &std::sync::Mutex<HashMap<String, T>>, from: &str, to: &str) {
+            let mut map = map.lock().unwrap();
+            match map.remove(from) {
+                Some(v) => map.insert(to.to_string(), v),
+                None => map.remove(to),
+            };
+        }
+        mv(&self.conns, from, to);
+        mv(&self.infos, from, to);
+        mv(&self.live_params, from, to);
     }
 
     /// SCAN 遍历匹配的 key,最多返回 2000 个(避免超大库卡死)。
@@ -574,7 +605,7 @@ impl RedisPool {
     async fn live_params(&self, id: &str) -> AppResult<super::live::LiveParams> {
         self.live_params
             .lock()
-            .await
+            .unwrap()
             .get(id)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.not_connected")))
@@ -582,7 +613,7 @@ impl RedisPool {
 
     /// 登记新会话。会话数到上限时先清掉已结束的;仍满则拒绝(并关掉刚建的连接)。
     async fn add_live(&self, s: std::sync::Arc<super::live::LiveSession>) -> AppResult<String> {
-        let mut lives = self.lives.lock().await;
+        let mut lives = self.lives.lock().unwrap();
         if lives.len() >= super::live::MAX_SESSIONS {
             lives.retain(|_, x| x.running());
         }
@@ -613,7 +644,7 @@ impl RedisPool {
     pub async fn live(&self, sid: &str) -> AppResult<std::sync::Arc<super::live::LiveSession>> {
         self.lives
             .lock()
-            .await
+            .unwrap()
             .get(sid)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorKind::NotFound, t!("core.err.redis_live_ended")))
@@ -621,7 +652,7 @@ impl RedisPool {
 
     /// 停止一个会话(退订、关专用连接、结束后台任务);缓冲留着,界面还能看已收到的消息的详情。
     pub async fn stop_live(&self, sid: &str) {
-        let s = self.lives.lock().await.get(sid).cloned();
+        let s = self.lives.lock().unwrap().get(sid).cloned();
         if let Some(s) = s {
             s.stop().await;
         }
@@ -629,20 +660,21 @@ impl RedisPool {
 
     /// 停止并移除一个会话(关 tab、开始新会话时),缓冲随之释放;不存在也不报错。
     pub async fn close_live(&self, sid: &str) {
-        let s = self.lives.lock().await.remove(sid);
+        let s = self.lives.lock().unwrap().remove(sid);
         if let Some(s) = s {
             s.stop().await;
         }
     }
 
+    fn take_lives(&self, id: &str) -> Vec<std::sync::Arc<super::live::LiveSession>> {
+        let mut lives = self.lives.lock().unwrap();
+        let ids: Vec<String> = lives.iter().filter(|(_, s)| s.conn_id == id).map(|(k, _)| k.clone()).collect();
+        ids.iter().filter_map(|k| lives.remove(k)).collect()
+    }
+
     /// 断开连接时:停掉它名下的所有实时会话。
     pub async fn stop_lives(&self, id: &str) {
-        let gone: Vec<_> = {
-            let mut lives = self.lives.lock().await;
-            let ids: Vec<String> = lives.iter().filter(|(_, s)| s.conn_id == id).map(|(k, _)| k.clone()).collect();
-            ids.iter().filter_map(|k| lives.remove(k)).collect()
-        };
-        for s in gone {
+        for s in self.take_lives(id) {
             s.stop().await;
         }
     }
@@ -651,9 +683,9 @@ impl RedisPool {
     pub async fn eval(&self, id: &str, run: &str, req: super::lua::EvalRequest) -> AppResult<super::lua::EvalOutcome> {
         let p = self.live_params(id).await?;
         let task = tokio::spawn(async move { super::lua::eval(&p, &req).await });
-        self.evals.lock().await.insert(run.to_string(), (id.to_string(), task.abort_handle()));
+        self.evals.lock().unwrap().insert(run.to_string(), (id.to_string(), task.abort_handle()));
         let r = task.await;
-        self.evals.lock().await.remove(run);
+        self.evals.lock().unwrap().remove(run);
         match r {
             Ok(x) => x,
             Err(e) if e.is_cancelled() => Err(AppError::new(ErrorKind::Query, t!("core.err.redis_eval_abandoned"))),
@@ -663,14 +695,14 @@ impl RedisPool {
 
     /// 放弃等待一次执行:关掉它的专用连接。服务器上的脚本不会因此停下(要停只能 SCRIPT KILL)。
     pub async fn eval_abandon(&self, run: &str) {
-        if let Some((_, h)) = self.evals.lock().await.remove(run) {
+        if let Some((_, h)) = self.evals.lock().unwrap().remove(run) {
             h.abort();
         }
     }
 
     /// 断开连接时:放弃它名下所有进行中的执行。
-    pub async fn abandon_evals(&self, id: &str) {
-        let mut evals = self.evals.lock().await;
+    pub fn abandon_evals(&self, id: &str) {
+        let mut evals = self.evals.lock().unwrap();
         evals.retain(|_, (conn, h)| {
             if conn == id {
                 h.abort();

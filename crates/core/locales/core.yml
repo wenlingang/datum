@@ -77,6 +77,10 @@ core:
       en: Not connected. Please connect first
       zh-CN: 连接未建立,请先连接
       zh-TW: 尚未建立連線,請先連線
+    sqlite_txn_open:
+      en: The user has an open transaction on this SQLite database; nothing was executed. Try again after it is committed or rolled back
+      zh-CN: 用户在这个 SQLite 库上有未提交的事务,语句没有执行;等事务提交或回滚后再试
+      zh-TW: 使用者在這個 SQLite 資料庫上有未提交的交易,語句沒有執行;等交易提交或復原後再試
     export_write_failed:
       en: Failed to write the export file
       zh-CN: 写入导出文件失败

@@ -197,6 +197,16 @@ if want dialogs; then
   D="$ROOT/dialogs"; mkdir -p "$D"
   sqlite3 "$D/test.db" "create table t(id integer primary key, name text); insert into t(name) values('a'),('b');"
   run dialogs "$D" dialogs/dialogs.test.tsx
+  # 改连接配置:假的 PG / Redis 连接(原生的连接与查询用替身)。c-tunnel 标成 local 只为不碰系统钥匙串
+  D="$ROOT/conn-edit"; mkdir -p "$D"
+  net() { # id name kind env port database [ssh]
+    printf '{"id":"%s","name":"%s","kind":"%s","env":"%s","host":"127.0.0.1","port":%s,"user":"","database":"%s","plaintextPassword":"","sslMode":"disable"%s}' "$1" "$2" "$3" "$4" "$5" "$6" "${7:-}"
+  }
+  printf '[%s,%s,%s,%s]\n' "$(net c-a a pg local 1 d)" \
+    "$(net c-tunnel tunnel pg local 1 app ',"ssh":{"host":"bastion.example","port":22,"user":"ops","auth":"agent","keyPath":"","secret":"","proxyJump":""}')" \
+    "$(net r-local redis-local redis local 1 0)" "$(net r-prod redis-prod redis prod 2 0)" > "$D/connections.json"
+  printf '{"providers":[{"id":"mock","name":"Mock","protocol":"openai","baseUrl":"http://127.0.0.1:9","apiKey":"sk-test","enabled":true,"models":[{"id":"mock-model","enabled":true}]}],"current":{"providerId":"mock","model":"mock-model"}}' > "$D/ai_settings.json"
+  run conn-edit "$D" dialogs/conn-edit.test.tsx
 fi
 
 # 真实窗口:只在显式要求时跑(会开窗口,需要桌面环境)

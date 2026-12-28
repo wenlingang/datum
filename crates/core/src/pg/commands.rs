@@ -19,8 +19,8 @@ fn build_config(conn: &Connection, target: &Target, password: &str) -> tokio_pos
     cfg
 }
 
-/// 用连接 id 找到配置 + 密码,建立 PG 连接。
-pub async fn pg_connect(state: &AppState, id: String) -> AppResult<()> {
+/// 用连接 id 找到配置 + 密码,建立 PG 连接,存放在 `key` 名下。
+pub async fn pg_connect(state: &AppState, id: String, key: &str) -> AppResult<()> {
     let conns = crate::core::repository::ConnectionRepo::new(&state.config_dir).load()?;
     let conn = conns
         .into_iter()
@@ -29,8 +29,8 @@ pub async fn pg_connect(state: &AppState, id: String) -> AppResult<()> {
     let password = credentials::load_password(&state.backend, &conn)?;
     let (target, tunnel) = crate::ssh::resolve(&conn, &state.ssh_context(&conn)?).await?;
     let config = build_config(&conn, &target, &password);
-    state.pg_pool.connect_target(&id, &config, conn.ssl_mode, &target).await?;
-    state.tunnels.set(&id, tunnel).await;
+    state.pg_pool.connect_target(key, &config, conn.ssl_mode, &target).await?;
+    state.tunnels.set(key, tunnel).await;
     Ok(())
 }
 

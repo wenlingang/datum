@@ -18,7 +18,7 @@ fn build_url(conn: &Connection, target: &Target, password: &str) -> String {
     )
 }
 
-pub async fn redis_connect(state: &AppState, id: String) -> AppResult<()> {
+pub async fn redis_connect(state: &AppState, id: String, key: &str) -> AppResult<()> {
     let conns = ConnectionRepo::new(&state.config_dir).load()?;
     let conn = conns
         .into_iter()
@@ -29,9 +29,9 @@ pub async fn redis_connect(state: &AppState, id: String) -> AppResult<()> {
     let url = build_url(&conn, &target, &password);
     state
         .redis_pool
-        .connect_target(&id, &target, &url, conn.ssl_mode)
+        .connect_target(key, &target, &url, conn.ssl_mode)
         .await?;
-    state.tunnels.set(&id, tunnel).await;
+    state.tunnels.set(key, tunnel).await;
     Ok(())
 }
 

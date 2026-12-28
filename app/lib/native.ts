@@ -121,7 +121,7 @@ async function withHostTrust<T>(run: () => Promise<T>): Promise<T> {
 export const store = {
   connections: () => Store.connections() as Connection[],
   saveConnection: (conn: Connection, password: string | null) =>
-    Store.saveConnection(conn, password) as Connection,
+    Store.saveConnection(conn, password) as Connection & { sessionChanged: boolean },
   deleteConnection: (id: string) => Store.deleteConnection(id),
   switchDatabase: (id: string, database: string) => Store.switchDatabase(id, database) as Connection,
   testConnection: (conn: Connection, password: string | null) =>

@@ -23,6 +23,7 @@ import {
   previewString,
   sslLabel,
   testFailureTitle,
+  testOutdated,
   validate,
   withKind,
   withSslDefault,
@@ -124,6 +125,12 @@ function ConnectionForm(props: {
     }
     if (changed) errors.set(kept);
     if (error()) error.set(null);
+    // 改了连接参数:旧参数的测试结果作废,还在测的结果回来也不显示
+    if (testOutdated(prev, next) && test().kind !== "idle") {
+      attempt++;
+      if (fadeTimer) clearTimeout(fadeTimer);
+      test.set({ kind: "idle" });
+    }
   };
   /** 失焦时只校验这一格 */
   const check = (field: ConnField) => {

@@ -201,6 +201,24 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// 建连用的参数是否相同(不比较密码);名称、环境、MCP 档位不影响会话。
+    pub fn same_session(&self, other: &Connection) -> bool {
+        self.kind == other.kind
+            && self.host == other.host
+            && self.port == other.port
+            && self.user == other.user
+            && self.database == other.database
+            && self.file_path == other.file_path
+            && self.ssl_mode == other.ssl_mode
+            && match (&self.ssh, &other.ssh) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_endpoint(b),
+                _ => false,
+            }
+    }
+}
+
+impl Connection {
     /// 需要走的 SSH 隧道(SQLite 不走)。
     pub fn tunnel(&self) -> Option<&SshTunnel> {
         match self.kind {

@@ -14,6 +14,7 @@ import {
   type BoundConn,
   deleteConvo,
   newConvo,
+  noteSqlError,
   type ReplyOutcome,
   selectConvo,
   sendMessage,
@@ -71,11 +72,18 @@ export function convoKey(): string | null {
   return c ? aiStore.activeKey(c.id) : null;
 }
 
+/** 会话绑定的连接。类型、名称、库名按连接现在的配置写:绑定时存下的在改过连接后就不对了。 */
+export function boundOf(key: string | null): BoundConn | null {
+  const bound = aiStore.convo(key)?.bound ?? null;
+  const conn = chatDeps.headConn();
+  return bound && conn?.id === bound.connId ? { ...bound, kind: conn.kind, label: connLabel(conn) } : bound;
+}
+
 /** SQL 的目标连接:会话已绑定的连接,否则当前的关系库连接。 */
 export function target(): BoundConn | null {
   const key = convoKey();
   if (!key) return null;
-  const bound = aiStore.convo(key)?.bound;
+  const bound = boundOf(key);
   if (bound) return bound;
   const conn = chatDeps.headConn();
   if (!conn || !supportsSql(conn.kind)) return null;
@@ -261,7 +269,7 @@ function truncateSql(s: string): string {
  */
 export async function executeSql(sql: string): Promise<{ ok: boolean; summary: string; undo: UndoPrep | null }> {
   const key = convoKey();
-  const bound = key ? aiStore.convo(key)?.bound : null;
+  const bound = boundOf(key);
   if (!key || !bound) return { ok: false, summary: t("chat.not_bound"), undo: null };
   const stmts = sqlNative.statements(sql);
   const readOnly = sqlNative.isReadOnly(sql);
@@ -295,6 +303,7 @@ export async function executeSql(sql: string): Promise<{ ok: boolean; summary: s
     } catch (e) {
       parts.push(t("chat.failed", { label: label || t("chat.execution"), error: errorText(e) }));
       failure = errorText(e);
+      noteSqlError(failure, stmt);
       ok = false;
       break;
     }
@@ -330,7 +339,7 @@ export async function executeSql(sql: string): Promise<{ ok: boolean; summary: s
 /** 撤销某张卡片执行过的写操作:在一个事务里执行反向语句,并告知 AI。 */
 export async function undoCard(cardKeyValue: string, undo: UndoPrep): Promise<boolean> {
   const key = convoKey();
-  const bound = key ? aiStore.convo(key)?.bound : null;
+  const bound = boundOf(key);
   if (!key || !bound) return false;
   const sql = undo.statements.join(";\n");
   const undoes = chatDeps.journalIdsOf(undo);
@@ -350,7 +359,7 @@ export async function undoCard(cardKeyValue: string, undo: UndoPrep): Promise<bo
 /** 「编辑器运行」:只在会话绑定的连接上执行。`confirmed` 为卡片已做过破坏性确认。 */
 export function runInEditor(sql: string, confirmed: boolean) {
   const key = convoKey();
-  const bound = key ? aiStore.convo(key)?.bound : null;
+  const bound = boundOf(key);
   if (!bound) {
     toast.error(t("chat.not_bound"));
     return;
@@ -383,6 +392,7 @@ export function askAiReviewSql(sql: string, context: string) {
 
 /** 编辑器执行报错:请 AI 说明原因并给出修正后的 SQL。 */
 export function askAiFixError(sql: string, error: string) {
+  noteSqlError(error, sql);
   askAiAbout(sql, `${t("chat.fix_error_prompt")}\n\n${t("chat.error_label")}\n\`\`\`\n${error}\n\`\`\``);
 }
 

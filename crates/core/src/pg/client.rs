@@ -317,6 +317,19 @@ impl PgPool {
         self.conns.lock().unwrap().contains_key(id)
     }
 
+    /// 把 `from` 名下的会话挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        let mut conns = self.conns.lock().unwrap();
+        if let Some(c) = conns.remove(from) {
+            conns.insert(to.to_string(), c);
+        }
+    }
+
+    /// 立即移除连接,不等手上的语句:之后的请求都报「未连接」。
+    pub(crate) fn detach(&self, id: &str) {
+        self.conns.lock().unwrap().remove(id);
+    }
+
     /// 断开并移除缓存的连接(不存在时静默)。两条会话的 Client 随最后一个引用释放,
     /// 服务器侧会话随之终止(正在执行的语句先跑完)—— 删库前强制断开残留连接用。
     pub async fn disconnect(&self, id: &str) {
