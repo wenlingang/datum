@@ -28,6 +28,7 @@ import {
   type QueryResult,
   type RiskFinding,
   type RowDelete,
+  type RowKey,
   type TableDetail,
   type UndoPrep,
   type WriteImpact,
@@ -128,8 +129,13 @@ async function loadAlters(m: TabModel, gate: RiskGate) {
 
 /** 单元格全文弹窗的内容。 */
 export interface CellDialogState {
+  /** 打开时的行号;暂存与还原不用它(弹窗开着时数据可能重排),用 `rowKey` */
   viewIx: number;
   colIx: number;
+  /** 所在行的主键(见 `rowKeyOf`);不能编辑的结果为 null */
+  rowKey: string | null;
+  /** 打开时库里的值 */
+  original: string | null;
   column: string;
   dataType: string | null;
   /** 当前值:有暂存修改时是暂存的新值(可能是 NULL) */
@@ -417,17 +423,48 @@ export function columnTypes(m: TabModel): Record<string, string> {
   return out;
 }
 
-export function pkCol(m: TabModel): string | null {
-  return m.detail()?.columns.find((c) => c.isPk)?.name ?? null;
+/** 全部主键列(联合主键有多列),按表里的列顺序。 */
+export function pkCols(m: TabModel): string[] {
+  return m.detail()?.columns.filter((c) => c.isPk).map((c) => c.name) ?? [];
 }
 
-export function pkIndex(m: TabModel): number | null {
-  const pk = pkCol(m);
-  const ix = pk ? (m.result()?.columns.indexOf(pk) ?? -1) : -1;
-  return ix >= 0 ? ix : null;
+/** 结果能不能按主键定位到行:表有主键,且主键列都在结果里。 */
+export function hasRowKey(m: TabModel): boolean {
+  const cols = m.result()?.columns;
+  const pks = pkCols(m);
+  return !!cols && pks.length > 0 && pks.every((c) => cols.includes(c));
 }
 
-export const dirtyKey = (pk: string, col: string) => `${pk}\u0000${col}`;
+/** 视图第 `viewIx` 行的主键,序列化成字符串作行的身份(暂存、删除都按它记)。
+ *  没有主键、或主键里有 NULL(SQLite 允许,定位不到唯一一行)时为 null:这行不能编辑。 */
+export function rowKeyOf(m: TabModel, viewIx: number): string | null {
+  const row = viewRow(m, viewIx);
+  return row ? keyOfRow(m, row) : null;
+}
+
+function keyOfRow(m: TabModel, row: (string | null)[]): string | null {
+  if (!hasRowKey(m)) return null;
+  const cols = m.result()!.columns;
+  const key: RowKey = [];
+  for (const c of pkCols(m)) {
+    const v = row[cols.indexOf(c)];
+    if (v === null || v === undefined) return null;
+    key.push([c, v]);
+  }
+  return JSON.stringify(key);
+}
+
+/** 这个主键的行现在在视图的第几行;不在当前页为 null(提交 / 刷新后行的位置会变)。 */
+export function viewIxOfKey(m: TabModel, key: string): number | null {
+  const result = m.result();
+  if (!result) return null;
+  const ix = viewIndices(m).findIndex((ri) => keyOfRow(m, result.rows[ri]) === key);
+  return ix < 0 ? null : ix;
+}
+
+const parseKey = (key: string) => JSON.parse(key) as RowKey;
+
+export const dirtyKey = (rowKey: string, col: string) => `${rowKey}\u0000${col}`;
 
 export function canPrev(m: TabModel) {
   return m.browseTable() !== null && m.page() > 0;
@@ -516,7 +553,7 @@ export function sqlToRun(m: TabModel): string {
     const nl = text.indexOf("\n", caret);
     return text.slice(start, nl < 0 ? text.length : nl).trim();
   }
-  return sqlText.currentStatement(text, caret);
+  return sqlText.currentStatement(text, caret, m.dbKind);
 }
 
 // ------------------------------------------------------------ 结果
@@ -736,9 +773,15 @@ export function run(m: TabModel, override?: string, skipHistory = false, skipRis
     return;
   }
   // 多条语句:逐条执行,每条一个结果
-  const statements = sqlText.statements(sql);
+  const statements = sqlText.statements(sql, m.dbKind);
   if (statements.length > 1) {
     void runMany(m, statements, skipHistory);
+    return;
+  }
+  // 只有一条、但前后还有别的内容(`SELECT 1; -- 备注`):只发那一条,`;` 后面的注释 MySQL 会当成语法错误
+  const only = statements[0];
+  if (only !== undefined && only.trim() !== "" && ![only.trim(), `${only.trim()};`].includes(sql.trim())) {
+    run(m, only, skipHistory, true); // 整段已审查过
     return;
   }
   const query = sqlText.isQuery(sql);
@@ -1241,40 +1284,16 @@ async function loadRowEstimate(m: TabModel, table: string, token: number) {
 
 // ------------------------------------------------------------ 编辑与删除
 
-function pkOfView(m: TabModel, viewIx: number): string | null {
-  const pi = pkIndex(m);
-  if (pi === null) return null;
-  const row = viewRow(m, viewIx);
-  return row ? (row[pi] ?? "") : null;
-}
-
-/** 暂存单元格修改(视图行 + 列);`null` 表示设为 NULL。 */
-export function stageEdit(m: TabModel, viewIx: number, colIx: number, newValue: string | null) {
-  const pk = pkCol(m);
+/** 暂存某行某列的修改;`null` 表示设为 NULL。按主键而不是行号认行:行号在刷新、排序后会指向别的行。 */
+export function stageEdit(m: TabModel, rowKey: string, column: string, newValue: string | null) {
   const table = m.table;
-  const result = m.result();
-  if (!pk || !table || !result) return;
-  const pkValue = pkOfView(m, viewIx);
-  if (pkValue === null) return;
-  const column = result.columns[colIx];
-  if (column === undefined) return;
-  m.dirty.update((d) => ({ ...d, [dirtyKey(pkValue, column)]: { table, pkCol: pk, pkValue, column, newValue } }));
-}
-
-/** 某格暂存的修改(视图行 + 列);没有返回 undefined。 */
-export function stagedEdit(m: TabModel, viewIx: number, colIx: number): CellEdit | undefined {
-  const pkValue = pkOfView(m, viewIx);
-  const column = m.result()?.columns[colIx];
-  if (pkValue === null || column === undefined) return undefined;
-  return m.dirty()[dirtyKey(pkValue, column)];
+  if (!table) return;
+  m.dirty.update((d) => ({ ...d, [dirtyKey(rowKey, column)]: { table, pk: parseKey(rowKey), column, newValue } }));
 }
 
 /** 丢弃某格暂存的修改(弹窗「还原」)。 */
-export function unstageEdit(m: TabModel, viewIx: number, colIx: number) {
-  const pkValue = pkOfView(m, viewIx);
-  const column = m.result()?.columns[colIx];
-  if (pkValue === null || column === undefined) return;
-  const key = dirtyKey(pkValue, column);
+export function unstageEdit(m: TabModel, rowKey: string, column: string) {
+  const key = dirtyKey(rowKey, column);
   m.dirty.update((d) => {
     if (!(key in d)) return d;
     const { [key]: _, ...rest } = d;
@@ -1284,17 +1303,22 @@ export function unstageEdit(m: TabModel, viewIx: number, colIx: number) {
 
 /** 右键「删除行 / 撤销删除」:暂存/取消暂存该行的删除。 */
 export function toggleDelete(m: TabModel, viewIx: number) {
-  const pk = pkOfView(m, viewIx);
-  if (pk === null || pkCol(m) === null) return;
-  m.deletes.update((l) => (l.includes(pk) ? l.filter((d) => d !== pk) : [...l, pk]));
+  const key = rowKeyOf(m, viewIx);
+  if (key === null) return;
+  m.deletes.update((l) => (l.includes(key) ? l.filter((d) => d !== key) : [...l, key]));
 }
 
 /** prod 连接上提交删行前的审查:把要删的行写成一条等价的 DELETE,走编辑器同一个审查框(含影响行数预估)。 */
-function gridDeleteGate(m: TabModel, table: string, pk: string, values: string[], committed: Record<string, CellEdit>): RiskGate {
+function gridDeleteGate(m: TabModel, table: string, keys: string[], committed: Record<string, CellEdit>): RiskGate {
   const conn = conns.get(m.connId);
-  const sql = `DELETE FROM ${sqlText.ident(table, m.dbKind)} WHERE ${sqlText.ident(pk, m.dbKind)} IN (${values
-    .map((v) => sqlText.literal(v, m.dbKind))
-    .join(", ")})`;
+  const ident = (c: string) => sqlText.ident(c, m.dbKind);
+  const literal = (v: string) => sqlText.literal(v, m.dbKind);
+  const rows = keys.map(parseKey);
+  const where =
+    rows[0]?.length === 1
+      ? `${ident(rows[0][0][0])} IN (${rows.map((r) => literal(r[0][1])).join(", ")})`
+      : rows.map((r) => `(${r.map(([c, v]) => `${ident(c)} = ${literal(v)}`).join(" AND ")})`).join(" OR ");
+  const sql = `DELETE FROM ${ident(table)} WHERE ${where}`;
   const found = sqlText.analyze(sql, true);
   const findings: RiskFinding[] = found.length > 0 ? found : [{ sql, level: "warning", kind: "DELETE", object: table }];
   const database = conn ? (conn.kind === "sqlite" ? hideInDemo(conn.filePath ?? "") : conn.database) : "";
@@ -1306,7 +1330,7 @@ function gridDeleteGate(m: TabModel, table: string, pk: string, values: string[]
     impacts: signal<ImpactState[]>(findings.map(() => ({ state: "loading" as const }))),
     alters: signal<AlterState[]>(findings.map(() => ({ state: "none" as const }))),
     // 审查框开着时暂存又变了(又删了别的行 / 又改了格子):不能拿这次的确认放行,按新的暂存重新审查
-    onConfirm: () => void commit(m, m.dirty() === committed && m.deletes() === values),
+    onConfirm: () => void commit(m, m.dirty() === committed && m.deletes() === keys),
   };
 }
 
@@ -1323,11 +1347,10 @@ export async function commit(m: TabModel, skipRisk = false) {
   const committed = m.dirty();
   const sentDeletes = m.deletes();
   const edits = Object.values(committed);
-  const pk = pkCol(m);
-  const deletes: RowDelete[] = pk ? sentDeletes.map((v) => ({ table, pkCol: pk, pkValue: v })) : [];
+  const deletes: RowDelete[] = sentDeletes.map((k) => ({ table, pk: parseKey(k) }));
   if (edits.length === 0 && deletes.length === 0) return;
-  if (!skipRisk && pk && deletes.length > 0 && conns.get(m.connId)?.env === "prod") {
-    const gate = gridDeleteGate(m, table, pk, sentDeletes, committed);
+  if (!skipRisk && deletes.length > 0 && conns.get(m.connId)?.env === "prod") {
+    const gate = gridDeleteGate(m, table, sentDeletes, committed);
     m.risk.set(gate);
     void loadImpacts(m, gate);
     return;
@@ -1388,14 +1411,17 @@ export function openCell(m: TabModel, viewIx: number, colIx: number) {
   if (!result || !row) return;
   const column = result.columns[colIx] ?? "";
   // 有暂存的修改时打开暂存值:再改一次是在暂存值上改,「还原」回到库里的值
-  const staged = stagedEdit(m, viewIx, colIx);
+  const rowKey = m.table !== null ? rowKeyOf(m, viewIx) : null;
+  const staged = rowKey === null ? undefined : m.dirty()[dirtyKey(rowKey, column)];
   m.cell.set({
     viewIx,
     colIx,
+    rowKey,
+    original: row[colIx] ?? null,
     column,
     dataType: columnTypes(m)[column] ?? null,
     value: staged ? staged.newValue : (row[colIx] ?? null),
-    editable: pkCol(m) !== null && m.table !== null,
+    editable: rowKey !== null,
     staged: staged !== undefined,
     notNull: m.detail()?.columns.find((x) => x.name === column)?.notNull ?? false,
   });

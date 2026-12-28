@@ -263,7 +263,7 @@ export async function executeSql(sql: string): Promise<{ ok: boolean; summary: s
   const key = convoKey();
   const bound = key ? aiStore.convo(key)?.bound : null;
   if (!key || !bound) return { ok: false, summary: t("chat.not_bound"), undo: null };
-  const stmts = sqlNative.statements(sql);
+  const stmts = sqlNative.statements(sql, bound.kind);
   const readOnly = sqlNative.isReadOnly(sql);
   // 写语句:先抓会被改动的原始行,生成撤销用的反向语句
   const undo: UndoPrep | null = readOnly
