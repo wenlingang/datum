@@ -2274,6 +2274,10 @@ sdiff:
     zh-CN: 在目标库新开查询标签并放入脚本;要你自己执行(照常经过危险语句审查)
     zh-TW: 在目標庫新開查詢標籤並放入腳本;要你自己執行(照常經過危險語句審查)
 rkey:
+  string_conflict:
+    en: "The value on the server has changed since you started editing, so saving is blocked. Copy what you need, then revert to load the current value."
+    zh-CN: "服务器上的值在你编辑期间已被改动,现在保存会被拒绝。需要的内容先复制出来,再点「还原」载入当前值。"
+    zh-TW: "伺服器上的值在你編輯期間已被變動,現在儲存會被拒絕。需要的內容先複製出來,再點「還原」載入目前的值。"
   add:
     en: "Add"
     zh-CN: "新增"
