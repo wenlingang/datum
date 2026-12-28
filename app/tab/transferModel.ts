@@ -136,6 +136,8 @@ export function options(m: TransferModel, confirmed: boolean): TransferOptions |
 /** 选项变了:当前规划与旧的完成结果作废,稍后重新规划。 */
 export function schedulePlan(m: TransferModel) {
   if (m.planTimer) clearTimeout(m.planTimer);
+  // 还没回来的那次规划按的是旧选项:作废,免得它一到就把 stale 清掉、「开始」短暂可点
+  m.planSeq++;
   batch(() => {
     m.stale.set(true);
     if (!m.running()) {
