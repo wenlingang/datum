@@ -17,7 +17,8 @@ mysql_async = { version = "0.34", default-features = false, features = ["default
 rusqlite = { version = "0.42", features = ["bundled", "hooks"] }
 base64 = "0.22"
 thiserror = "1"
-keyring = "2"
+# 3.x 按平台选后端要逐个打开;一个都不开会退回只在内存里的假后端
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 dirs = "5"
 regex = "1"
@@ -44,6 +45,11 @@ encoding_rs_io = "0.1"
 # Redis 值的格式识别:MessagePack 无 schema 解码;gzip / zlib 解压(flate2 已在依赖树里,mysql_async、russh 都用)
 rmpv = { version = "1.3", default-features = false }
 flate2 = "1"
+
+# keyring 在 Linux 上用的 Secret Service 客户端。加密与静态编译在这里打开:写在 keyring 的 features 里
+# 会把用不到的 zbus 4 / zvariant 带进 Cargo.lock(有已公布漏洞,Audit 会报)
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = { version = "4", features = ["crypto-rust", "vendored"] }
 
 [dev-dependencies]
 # 热路径的基准测试(benches/hot_paths.rs):cargo bench -p datum-core
