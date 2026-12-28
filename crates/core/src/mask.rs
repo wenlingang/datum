@@ -876,8 +876,10 @@ struct Rel {
     span: std::ops::Range<usize>,
     /// 表名(小写,带 schema);派生表为 None
     base: Option<String>,
-    /// 能引用的名字(小写):别名,没有别名时是表名
+    /// 能引用的名字(小写):别名,没有别名时是表名;表函数为 None
     name: Option<String>,
+    /// 表函数(`jsonb_each_text(to_jsonb(u))`)的参数范围:它的列来自参数里引用的列
+    args: std::ops::Range<usize>,
 }
 
 /// FROM 子句在这些词处结束(同一层括号内)。
@@ -893,7 +895,7 @@ const NOT_ALIAS: &[&str] = &[
 ];
 
 /// 读一个来源:`[ONLY | LATERAL] [schema.]name [AS] alias`、`(SELECT ...) alias`、`(a JOIN b ...)`。
-/// 表函数(`generate_series(1, 3) n`)不算:它的别名通常就是值本身。
+/// 表函数的别名不当整行引用(`generate_series(1, 3) n` 的 `n` 就是值本身),只记下参数。
 fn relation(toks: &[Tok], mut i: usize, close_of: &BTreeMap<usize, usize>, out: &mut Vec<Rel>) {
     while toks.get(i).is_some_and(|t| t.is("only") || t.is("lateral")) {
         i += 1;
@@ -916,6 +918,8 @@ fn relation(toks: &[Tok], mut i: usize, close_of: &BTreeMap<usize, usize>, out: 
             i += 2;
         }
         if toks.get(i) == Some(&Tok::LParen) {
+            let end = close_of.get(&i).copied().unwrap_or(toks.len());
+            out.push(Rel { span: start..i, base: None, name: None, args: i + 1..end });
             return;
         }
         base = Some(name);
@@ -928,7 +932,7 @@ fn relation(toks: &[Tok], mut i: usize, close_of: &BTreeMap<usize, usize>, out: 
     let name = alias.or_else(|| base.as_deref().and_then(|b| b.rsplit('.').next()).map(str::to_string));
     // 派生表只有别名那几个词是名字,括号里的照常看
     let span = if base.is_some() { start } else { i }..end;
-    out.push(Rel { span, base, name });
+    out.push(Rel { span, base, name, args: 0..0 });
 }
 
 /// 从 `start`(FROM 之后)起读到子句结束:开头、每个同层逗号与 JOIN 之后各是一个来源。
@@ -953,8 +957,16 @@ struct RowRefs {
     spans: Vec<std::ops::Range<usize>>,
 }
 
-/// 能写成 `u.函数名` 的整行函数(PG:等于 `函数名(u)`)。
-const ROW_FUNCTIONS: &[&str] = &["row_to_json", "to_json", "to_jsonb", "json_agg", "jsonb_agg", "array_agg", "concat", "hstore"];
+/// 能写成 `u.函数名`、`(u).函数名` 的整行函数(PG:等于 `函数名(u)`)。
+const ROW_FUNCTIONS: &[&str] = &[
+    "row_to_json", "to_json", "to_jsonb", "json_agg", "jsonb_agg", "json_agg_strict", "jsonb_agg_strict", "array_agg",
+    "any_value", "json_build_array", "jsonb_build_array", "concat", "quote_literal", "quote_nullable", "record_out",
+    "record_send", "hstore",
+];
+
+fn is_row_function(t: Option<&Tok>) -> bool {
+    t.and_then(ident).is_some_and(|n| ROW_FUNCTIONS.iter().any(|f| n.eq_ignore_ascii_case(f)))
+}
 
 impl RowRefs {
     /// `toks[start..end]` 里把一整行当值用:`u`、`row_to_json(u)`、`ROW(u.*)`、`(SELECT * FROM t)`。
@@ -981,12 +993,15 @@ impl RowRefs {
             }
             match toks.get(i + 1) {
                 Some(Tok::LParen) => false,
-                Some(Tok::Dot) => is(Some(i + 2), &|t| ROW_FUNCTIONS.iter().any(|f| t.is(f))),
+                Some(Tok::Dot) => is_row_function(toks.get(i + 2)),
                 next => {
                     let wrapped = is(prev, &|t| *t == Tok::LParen) && next == Some(&Tok::RParen);
                     let counted = is(i.checked_sub(2), &|t| t.is("count"))
                         || (is(prev, &|t| t.is("distinct")) && is(i.checked_sub(3), &|t| t.is("count")));
-                    let field = wrapped && toks.get(i + 2) == Some(&Tok::Dot) && toks.get(i + 3).is_some_and(|t| ident(t).is_some());
+                    let field = wrapped
+                        && toks.get(i + 2) == Some(&Tok::Dot)
+                        && toks.get(i + 3).is_some_and(|t| ident(t).is_some())
+                        && !is_row_function(toks.get(i + 3));
                     !(counted || field)
                 }
             }
@@ -1203,25 +1218,36 @@ fn column_refs_with(sql: &str, columns: &[String], lex: Lex, row_refs: bool) -> 
     if row_refs {
         // CTE / 派生表自己有同名的列(`WITH total AS (SELECT sum(x) AS total ...) SELECT total FROM total`):
         // 引用的是那一列,不是整行
-        let own_column = |r: &Rel, name: &str| {
-            let body = match &r.base {
-                None => r.span.start.checked_sub(1).and_then(|c| open_of.get(&c).copied()),
-                Some(b) => (0..toks.len()).find_map(|i| {
-                    let cte = ident(&toks[i]).is_some_and(|n| n.eq_ignore_ascii_case(b))
-                        && toks.get(i + 1).is_some_and(|t| t.is("as"))
-                        && (i > 0 && (toks[i - 1] == Tok::Comma || toks[i - 1].is("with") || toks[i - 1].is("recursive")));
-                    let mut k = i + 2;
-                    while toks.get(k).is_some_and(|x| x.is("not") || x.is("materialized")) {
-                        k += 1;
-                    }
-                    (cte && toks.get(k) == Some(&Tok::LParen)).then_some(k)
-                }),
-            };
-            let Some(body) = body else { return false };
+        let has_column = |body: usize, name: &str| {
             heads.iter().zip(&spans).find(|((_, g, _), _)| *g == Some(body)).is_some_and(|(_, (items, _))| {
                 let plain = RowRefs { names: vec![], spans: vec![] };
                 items.iter().any(|r| parse_item(&toks, r.start, r.end, &plain).out_name().as_deref() == Some(name))
             })
+        };
+        // 在 `at` 处看得见的同名 CTE 的括号:同一条语句,且 WITH 所在的查询包着 `at`
+        let ctes = |base: &str, at: usize| -> Vec<usize> {
+            (1..toks.len())
+                .filter_map(|i| {
+                    let named = ident(&toks[i]).is_some_and(|n| n.eq_ignore_ascii_case(base))
+                        && toks.get(i + 1).is_some_and(|t| t.is("as"))
+                        && (toks[i - 1] == Tok::Comma || toks[i - 1].is("with") || toks[i - 1].is("recursive"));
+                    let mut k = i + 2;
+                    while toks.get(k).is_some_and(|x| x.is("not") || x.is("materialized")) {
+                        k += 1;
+                    }
+                    let scope = close_of.iter().filter(|(p, q)| **p < i && i < **q).max_by_key(|(p, _)| **p);
+                    let visible = scope.is_none_or(|(p, q)| *p < at && at < *q)
+                        && !toks[i.min(at)..i.max(at)].contains(&Tok::Semi);
+                    (named && toks.get(k) == Some(&Tok::LParen) && visible).then_some(k)
+                })
+                .collect()
+        };
+        let own_column = |r: &Rel, name: &str| match &r.base {
+            None => r.span.start.checked_sub(1).and_then(|c| open_of.get(&c)).is_some_and(|b| has_column(*b, name)),
+            Some(b) => {
+                let bodies = ctes(b, r.span.start);
+                !bodies.is_empty() && bodies.iter().all(|k| has_column(*k, name))
+            }
         };
         for r in &rels {
             if let Some(name) = r.name.clone().filter(|n| !own_column(r, n)) {
@@ -1281,6 +1307,13 @@ fn column_refs_with(sql: &str, columns: &[String], lex: Lex, row_refs: bool) -> 
     }
     // 说不清落在哪一列的引用(子查询的第一支是 `*`,后几支对不上):外层用到的每一列都算上
     let mut stray: Vec<String> = vec![];
+    // 表函数展开出来的列(`key` / `value`、别名、列名清单都可能)来自它的参数
+    for r in rels.iter().filter(|r| !r.args.is_empty()) {
+        expr_refs(&toks[r.args.clone()]).into_iter().for_each(|c| push_unique(&mut stray, c));
+        if rows.whole_row(&toks, r.args.start, r.args.end) {
+            push_unique(&mut stray, UNKNOWN_ORIGIN.to_string());
+        }
+    }
     let mut queries: Vec<_> = lists.iter().map(|l| l.query).collect();
     queries.sort_unstable();
     queries.dedup();
@@ -1684,6 +1717,12 @@ mod tests {
             ("SELECT u::text FROM posts p JOIN users u ON u.id = p.uid", "u"),
             ("SELECT json_agg(u) FROM posts p, users u", "json_agg"),
             ("SELECT u.row_to_json FROM users u", "row_to_json"),
+            ("SELECT u.\"to_jsonb\" FROM users u", "to_jsonb"),
+            ("SELECT (u).to_jsonb FROM users u", "to_jsonb"),
+            ("SELECT e.value FROM users u, jsonb_each_text(to_jsonb(u)) e", "value"),
+            ("SELECT x FROM users u CROSS JOIN LATERAL jsonb_each_text(to_jsonb(u)) AS e(k, x)", "x"),
+            ("SELECT x FROM users, unnest(string_to_array(password, ',')) x", "x"),
+            ("SELECT u FROM users u WHERE 1 = (WITH users AS (SELECT 1 AS u) SELECT max(u) FROM users)", "u"),
             ("SELECT (SELECT row_to_json(x) FROM (SELECT * FROM users) x) AS j", "j"),
             ("SELECT * FROM (SELECT u FROM users u) t", "u"),
             ("SELECT * FROM (SELECT row_to_json(u) FROM users u) t", "row_to_json"),
@@ -1704,6 +1743,7 @@ mod tests {
             ("SELECT (SELECT count(*) FROM posts p WHERE p.uid = u.id) AS n FROM users u", "n"),
             ("SELECT EXISTS (SELECT * FROM posts) AS e", "e"),
             ("SELECT n FROM generate_series(1, 3) n", "n"),
+            ("SELECT x FROM posts, unnest(string_to_array(tags, ',')) x", "x"),
             ("SELECT id AS u FROM users u", "u"),
             ("SELECT extract(year FROM created_at) AS y FROM posts", "y"),
             ("WITH total AS (SELECT sum(amount) AS total FROM orders) SELECT total FROM total", "total"),
