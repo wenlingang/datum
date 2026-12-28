@@ -174,7 +174,7 @@ async fn pg_export_does_not_block_stop_or_metadata() {
             let (st, id) = (st.clone(), id.clone());
             async move { service::query(&st, &kind, &id, sql, None).await }
         };
-        q("CREATE TABLE big AS SELECT i AS id, repeat('x', 200) AS pad FROM generate_series(1, 1000000) i").await.unwrap();
+        q("CREATE TABLE big AS SELECT i AS id, repeat('x', 200) AS pad FROM generate_series(1, 300000) i").await.unwrap();
         q("BEGIN").await.unwrap();
         q("INSERT INTO big VALUES (0, 'uncommitted')").await.unwrap();
         let path = std::env::temp_dir().join(format!("datum-stop-{}.csv", uuid::Uuid::new_v4()));
@@ -189,7 +189,7 @@ async fn pg_export_does_not_block_stop_or_metadata() {
         assert!(!slow.await.unwrap());
         service::table_detail(&st, &kind, &id, "big").await.unwrap();
         assert!(!export.is_finished(), "导出太快,这次没测到「导出期间」({:?})", t.elapsed());
-        assert_eq!(export.await.unwrap(), 1_000_000);
+        assert_eq!(export.await.unwrap(), 300_000);
         q("ROLLBACK").await.unwrap();
         std::fs::remove_file(path).ok();
     })
