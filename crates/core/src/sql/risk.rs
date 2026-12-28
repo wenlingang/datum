@@ -251,7 +251,7 @@ pub(crate) fn split(doc: &str, dialect: super::Dialect) -> Vec<(std::ops::Range<
 static ROUTINE: LazyLock<Regex> =
     LazyLock::new(|| {
         re(concat!(
-            r"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:definer\s*=[^(;]*?\s)?",
+            r"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:definer\s*=[^(;]*?(?:\(\s*\))?[^(;]*?\s)?",
             r"(?:(?:temp|temporary|aggregate|constraint)\s+)*(?:function|procedure|trigger|event)\b"
         ))
     });

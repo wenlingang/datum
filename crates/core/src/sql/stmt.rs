@@ -39,34 +39,12 @@ fn skip_leading_comments(sql: &str) -> &str {
         let rest = if s.starts_with("--") || s.starts_with('#') {
             s.split_once('\n').map_or("", |(_, r)| r)
         } else if s.starts_with("/*") && !s.starts_with("/*!") {
-            after_block_comment(s)
+            s[2..].split_once("*/").map_or("", |(_, r)| r)
         } else {
             return s;
         };
         s = rest.trim_start();
     }
-}
-
-/// `/*` 开头的文本里,这段注释之后的部分(按 PG 的规则可嵌套;配不齐时退回第一个 `*/`)。
-fn after_block_comment(s: &str) -> &str {
-    let (mut depth, mut i, b) = (1, 2, s.as_bytes());
-    while i + 1 < b.len() {
-        match &b[i..i + 2] {
-            b"*/" => {
-                depth -= 1;
-                i += 2;
-                if depth == 0 {
-                    return &s[i..];
-                }
-            }
-            b"/*" => {
-                depth += 1;
-                i += 2;
-            }
-            _ => i += 1,
-        }
-    }
-    s[2..].split_once("*/").map_or("", |(_, r)| r)
 }
 
 /// 返回光标所在的那条语句(已 trim)。单条时即整段。
@@ -110,8 +88,8 @@ mod tests {
         assert!(is_query("PRAGMA table_info(t)"));
         assert!(!is_query("update t set a = 1"));
         assert!(!is_query("selected"));
-        assert!(is_query("/* a /* b */ c */ SELECT 1"));
-        assert!(is_query("/* a /* b */ SELECT 1"));
+        assert!(is_query("/* a */ -- b\n SELECT 1"));
+        assert!(!is_query("/*! DELETE FROM t */"));
     }
 
     #[test]
@@ -163,6 +141,10 @@ mod tests {
         assert_eq!(statements(trg, Dialect::Sqlite).len(), 2);
         let proc = "CREATE DEFINER=`r`@`%` PROCEDURE p() BEGIN IF 1 THEN DELETE FROM a; END IF; BEGIN SELECT 1; END; CASE 1 WHEN 1 THEN SELECT 2; END CASE; END; SELECT 1";
         assert_eq!(statements(proc, Dialect::Mysql).len(), 2);
+        for definer in ["DEFINER=CURRENT_USER()", "DEFINER = CURRENT_USER", "OR REPLACE DEFINER=root@localhost"] {
+            let sql = format!("CREATE {definer} PROCEDURE p() BEGIN SELECT 1; DELETE FROM b; END; SELECT 1");
+            assert_eq!(statements(&sql, Dialect::Mysql).len(), 2, "{sql}");
+        }
         // 叫 event / begin / end 的表和列不是例程
         for sql in [
             "CREATE TABLE event(id INT, begin DATETIME); INSERT INTO event VALUES(1,1); DELETE FROM b WHERE id=1",
