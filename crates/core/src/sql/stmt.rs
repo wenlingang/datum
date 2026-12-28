@@ -39,7 +39,12 @@ fn skip_leading_comments(sql: &str) -> &str {
         let rest = if s.starts_with("--") || s.starts_with('#') {
             s.split_once('\n').map_or("", |(_, r)| r)
         } else if s.starts_with("/*") && !s.starts_with("/*!") {
-            s[2..].split_once("*/").map_or("", |(_, r)| r)
+            match s[2..].split_once("*/") {
+                // 注释里又有 `/*`:PG 会嵌套、另两种不会,不知道方言就不猜,原样返回(按非查询处理)
+                Some((body, _)) if body.contains("/*") => return s,
+                Some((_, r)) => r,
+                None => "",
+            }
         } else {
             return s;
         };
@@ -90,6 +95,7 @@ mod tests {
         assert!(!is_query("selected"));
         assert!(is_query("/* a */ -- b\n SELECT 1"));
         assert!(!is_query("/*! DELETE FROM t */"));
+        assert!(!is_query("/* a /* b */ SELECT 1 */ DELETE FROM t"));
     }
 
     #[test]
