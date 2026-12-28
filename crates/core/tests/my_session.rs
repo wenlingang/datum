@@ -110,14 +110,18 @@ async fn metadata_does_not_wait_for_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
-async fn session_reconnects_after_being_killed() {
+async fn killed_session_works_after_reconnect() {
     let st = state();
     let id = connect(&st).await;
     let thread = scalar(&st, &id, "SELECT CONNECTION_ID()").await;
-    // 从别的连接把会话杀掉:下一条语句报错,再下一条用新会话
+    // 从别的连接把会话杀掉:语句一直报「连接已断开」(不悄悄换会话),重新连接后用新会话
     let other = connect(&st).await;
     service::query_meta(&st, &MY, &other, &format!("KILL {thread}"), None).await.unwrap();
-    let _ = service::query(&st, &MY, &id, "SELECT 1", None).await;
+    for _ in 0..2 {
+        let e = service::query(&st, &MY, &id, "SELECT 1", None).await.unwrap_err();
+        assert_eq!(e.kind, datum_core::error::ErrorKind::ConnectionLost);
+    }
+    service::connect(&st, &MY, &id).await.unwrap();
     assert_eq!(scalar(&st, &id, "SELECT 1").await, "1");
     assert_ne!(scalar(&st, &id, "SELECT CONNECTION_ID()").await, thread);
 }
