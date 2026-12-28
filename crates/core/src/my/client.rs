@@ -620,6 +620,8 @@ impl MyPool {
         if edits.is_empty() && deletes.is_empty() {
             return Ok(0);
         }
+        use crate::pg::edit::{RowKey, check_keys, check_one_row, row_edits};
+        check_keys(edits, deletes)?;
         let pool = self.pool(id).await?;
         let mut conn = pool.get_conn().await.map_err(ederr)?;
         let mut tx = conn
@@ -627,20 +629,28 @@ impl MyPool {
             .await
             .map_err(ederr)?;
         let mut n = 0u64;
-        for e in edits {
+        let where_pk = |pk: &RowKey| pk.iter().map(|(c, _)| format!("`{}` = ?", esc_ident(c))).collect::<Vec<_>>().join(" AND ");
+        for e in row_edits(edits, deletes) {
             // 值走参数绑定:不受 NO_BACKSLASH_ESCAPES 等 sql_mode 影响,反斜杠原样写入
-            let sql = format!(
-                "UPDATE `{}` SET `{}` = ? WHERE `{}` = ?",
-                esc_ident(&e.table),
-                esc_ident(&e.column),
-                esc_ident(&e.pk_col),
-            );
-            tx.exec_drop(&sql, (e.new_value.as_deref(), e.pk_value.as_str())).await.map_err(ederr)?;
-            n += tx.affected_rows();
+            let sets = e.sets.iter().map(|(c, _)| format!("`{}` = ?", esc_ident(c))).collect::<Vec<_>>().join(", ");
+            let sql = format!("UPDATE `{}` SET {sets} WHERE {}", esc_ident(e.table), where_pk(e.pk));
+            let keys = || e.pk.iter().map(|(_, v)| mysql_async::Value::from(v.as_str()));
+            let params: Vec<mysql_async::Value> = e.sets.iter().map(|(_, v)| mysql_async::Value::from(*v)).chain(keys()).collect();
+            tx.exec_drop(&sql, params).await.map_err(ederr)?;
+            let mut hit = tx.affected_rows();
+            // MySQL 报的是「真的变了」的行数:新值与原值相同时为 0,要另查行还在不在
+            if hit == 0 {
+                let sql = format!("SELECT COUNT(*) FROM `{}` WHERE {}", esc_ident(e.table), where_pk(e.pk));
+                hit = tx.exec_first(&sql, keys().collect::<Vec<_>>()).await.map_err(ederr)?.unwrap_or(0);
+            }
+            check_one_row(hit, e.table, e.pk)?;
+            n += hit;
         }
         for d in deletes {
-            let sql = format!("DELETE FROM `{}` WHERE `{}` = ?", esc_ident(&d.table), esc_ident(&d.pk_col));
-            tx.exec_drop(&sql, (d.pk_value.as_str(),)).await.map_err(ederr)?;
+            let sql = format!("DELETE FROM `{}` WHERE {}", esc_ident(&d.table), where_pk(&d.pk));
+            let params: Vec<mysql_async::Value> = d.pk.iter().map(|(_, v)| mysql_async::Value::from(v.as_str())).collect();
+            tx.exec_drop(&sql, params).await.map_err(ederr)?;
+            check_one_row(tx.affected_rows(), &d.table, &d.pk)?;
             n += tx.affected_rows();
         }
         tx.commit().await.map_err(ederr)?;
@@ -729,8 +739,7 @@ mod tests {
 
         let edits = vec![crate::pg::edit::CellEdit {
             table: "my_test".into(),
-            pk_col: "id".into(),
-            pk_value: "2".into(),
+            pk: vec![("id".into(), "2".into())],
             column: "name".into(),
             new_value: Some("Bobby".into()),
         }];

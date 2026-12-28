@@ -108,7 +108,7 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
   const current = () => choices().find((c) => c.id === connId());
   const split = (src: string) => {
     try {
-      return sql.statements(src);
+      return sql.statements(src, current()?.kind ?? "pg");
     } catch {
       return [];
     }

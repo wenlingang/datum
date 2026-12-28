@@ -36,8 +36,7 @@ mod tests {
             .unwrap();
         let dels = vec![RowDelete {
             table: "dtest".into(),
-            pk_col: "id".into(),
-            pk_value: "2".into(),
+            pk: vec![("id".into(), "2".into())],
         }];
         assert_eq!(commit_edits(&p, "t", &[], &dels).unwrap(), 1);
         let r = p.query("t", "SELECT id FROM dtest").unwrap();
@@ -56,15 +55,13 @@ mod tests {
         // 编辑引用不存在的列 → 整批回滚,删除也不生效
         let edits = vec![CellEdit {
             table: "dtest".into(),
-            pk_col: "id".into(),
-            pk_value: "1".into(),
+            pk: vec![("id".into(), "1".into())],
             column: "no_such_col".into(),
             new_value: Some("x".into()),
         }];
         let dels = vec![RowDelete {
             table: "dtest".into(),
-            pk_col: "id".into(),
-            pk_value: "2".into(),
+            pk: vec![("id".into(), "2".into())],
         }];
         assert!(commit_edits(&p, "t", &edits, &dels).is_err());
         let r = p.query("t", "SELECT count(*) FROM dtest").unwrap();
@@ -83,8 +80,7 @@ mod tests {
         p.query("t", "INSERT INTO numtest VALUES (1, 10)").unwrap();
         let edits = vec![CellEdit {
             table: "numtest".into(),
-            pk_col: "id".into(),
-            pk_value: "1".into(),
+            pk: vec![("id".into(), "1".into())],
             column: "qty".into(),
             new_value: Some("42".into()),
         }];

@@ -1,55 +1,21 @@
 //! SQL 文本的语句切分与分类。偏移量一律是 UTF-8 字节偏移,与编辑器光标一致。
 
+use super::Dialect;
+use super::risk::split;
 use std::ops::Range;
 
-/// 把 SQL 文本按顶层 `;` 切分为语句范围,忽略单引号字符串与 `--` 行注释里的分号。
-pub fn split_statements(doc: &str) -> Vec<Range<usize>> {
-    let bytes = doc.as_bytes();
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if in_str {
-            if ch == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2; // 转义的 ''
-                    continue;
-                }
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        match ch {
-            b'\'' => in_str = true,
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b';' => {
-                ranges.push(start..i);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if start < bytes.len() {
-        ranges.push(start..bytes.len());
-    }
-    ranges
+/// 把 SQL 文本按顶层 `;` 切分为语句范围。词法与风险检查共用一套(见 [`super::risk`]),
+/// 检查时当成注释、字符串的内容,执行时也不会被切出来单独跑。
+pub fn split_statements(doc: &str, dialect: Dialect) -> Vec<Range<usize>> {
+    split(doc, dialect).into_iter().map(|(r, _)| r).collect()
 }
 
-/// 切分后去掉空白语句,返回每条语句的文本(已 trim)。
-pub fn statements(doc: &str) -> Vec<String> {
-    split_statements(doc)
+/// 切分后去掉空语句与只有注释的片段,返回每条语句的文本(已 trim)。
+pub fn statements(doc: &str, dialect: Dialect) -> Vec<String> {
+    split(doc, dialect)
         .into_iter()
-        .map(|r| doc[r].trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|(_, blank)| !blank)
+        .map(|(r, _)| doc[r].trim().to_string())
         .collect()
 }
 
@@ -58,8 +24,7 @@ pub fn is_query(sql: &str) -> bool {
     const HEADS: [&str; 9] = [
         "with", "select", "show", "explain", "desc", "describe", "values", "table", "pragma",
     ];
-    let first: String = sql
-        .trim_start()
+    let first: String = skip_leading_comments(sql)
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect::<String>()
@@ -67,9 +32,24 @@ pub fn is_query(sql: &str) -> bool {
     HEADS.contains(&first.as_str())
 }
 
+/// 跳过开头的空白与注释(`--`、`#`、`/* */`);MySQL 的 `/*! */` 会执行,不算注释。
+fn skip_leading_comments(sql: &str) -> &str {
+    let mut s = sql.trim_start();
+    loop {
+        let rest = if s.starts_with("--") || s.starts_with('#') {
+            s.split_once('\n').map_or("", |(_, r)| r)
+        } else if s.starts_with("/*") && !s.starts_with("/*!") {
+            s[2..].split_once("*/").map_or("", |(_, r)| r)
+        } else {
+            return s;
+        };
+        s = rest.trim_start();
+    }
+}
+
 /// 返回光标所在的那条语句(已 trim)。单条时即整段。
-pub fn current_statement(doc: &str, caret: usize) -> String {
-    let ranges = split_statements(doc);
+pub fn current_statement(doc: &str, caret: usize, dialect: Dialect) -> String {
+    let ranges = split_statements(doc, dialect);
     for r in &ranges {
         if caret <= r.end {
             return doc[r.clone()].trim().to_string();
@@ -88,7 +68,7 @@ mod tests {
     #[test]
     fn splits_on_top_level_semicolons() {
         let doc = "select 1; select 'a;b'; -- c;d\nselect 3";
-        let parts: Vec<&str> = split_statements(doc)
+        let parts: Vec<&str> = split_statements(doc, Dialect::Pg)
             .into_iter()
             .map(|r| doc[r].trim())
             .collect();
@@ -98,7 +78,7 @@ mod tests {
     #[test]
     fn escaped_quote_stays_in_string() {
         let doc = "insert into t values ('it''s; fine'); select 1";
-        assert_eq!(statements(doc).len(), 2);
+        assert_eq!(statements(doc, Dialect::Pg).len(), 2);
     }
 
     #[test]
@@ -113,14 +93,56 @@ mod tests {
     #[test]
     fn current_statement_follows_caret() {
         let doc = "select 1;\nselect 2;\nselect 3";
-        assert_eq!(current_statement(doc, 3), "select 1");
-        assert_eq!(current_statement(doc, 12), "select 2");
-        assert_eq!(current_statement(doc, doc.len()), "select 3");
+        assert_eq!(current_statement(doc, 3, Dialect::Pg), "select 1");
+        assert_eq!(current_statement(doc, 12, Dialect::Pg), "select 2");
+        assert_eq!(current_statement(doc, doc.len(), Dialect::Pg), "select 3");
     }
 
     #[test]
     fn multibyte_text_keeps_byte_offsets() {
         let doc = "select '中文;'; select 2";
-        assert_eq!(statements(doc), vec!["select '中文;'", "select 2"]);
+        assert_eq!(statements(doc, Dialect::Pg), vec!["select '中文;'", "select 2"]);
+    }
+
+    #[test]
+    fn comments_are_never_split_into_statements() {
+        let block = "/* 先别跑\nDELETE FROM a;\nDELETE FROM b;\n*/\nSELECT 1;";
+        for d in [Dialect::Pg, Dialect::Mysql, Dialect::Sqlite] {
+            let got = statements(block, d);
+            assert_eq!(got.len(), 1, "{d:?}: {got:?}");
+            assert!(is_query(&got[0]), "{d:?}");
+            assert!(statements("-- 只有注释\n/* a;b */", d).is_empty());
+        }
+        assert_eq!(statements("SELECT 1 # old: ; DELETE FROM b WHERE id > 0", Dialect::Mysql).len(), 1);
+        // PG 的块注释可以嵌套
+        assert_eq!(statements("SELECT 1 /* a /* b; */ c; */; SELECT 2", Dialect::Pg).len(), 2);
+    }
+
+    #[test]
+    fn quoted_identifiers_and_escapes_follow_the_dialect() {
+        assert_eq!(statements(r#"SELECT "a;b"; SELECT 2"#, Dialect::Pg).len(), 2);
+        assert_eq!(statements(r"SELECT 'a\'; b'; SELECT 2", Dialect::Mysql).len(), 2);
+        assert_eq!(statements("SELECT `a;b`; SELECT [c;d]", Dialect::Sqlite).len(), 2);
+    }
+
+    #[test]
+    fn routine_bodies_stay_whole() {
+        let f = "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN DELETE FROM a; DELETE FROM b; END $$; SELECT 1";
+        assert_eq!(statements(f, Dialect::Pg).len(), 2);
+        // 光标在函数体里:取到的是整条建函数语句,不是里面那条 DELETE
+        let caret = f.find("DELETE FROM b").unwrap();
+        assert!(current_statement(f, caret, Dialect::Pg).starts_with("CREATE FUNCTION"));
+        assert_eq!(statements("DO $x$ BEGIN DELETE FROM a; END $x$; SELECT 1", Dialect::Pg).len(), 2);
+        let atomic = "CREATE FUNCTION g() RETURNS int BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 1 END; END; SELECT 1";
+        assert_eq!(statements(atomic, Dialect::Pg).len(), 2);
+        let trg = "CREATE TEMP TRIGGER t AFTER INSERT ON a BEGIN UPDATE a SET x = CASE WHEN 1 THEN 2 END; DELETE FROM b; END; SELECT 1";
+        assert_eq!(statements(trg, Dialect::Sqlite).len(), 2);
+        let proc = "CREATE DEFINER=`r`@`%` PROCEDURE p() BEGIN IF 1 THEN DELETE FROM a; END IF; BEGIN SELECT 1; END; CASE 1 WHEN 1 THEN SELECT 2; END CASE; END; SELECT 1";
+        assert_eq!(statements(proc, Dialect::Mysql).len(), 2);
+        // 事务里的 BEGIN / END 不受影响
+        for d in [Dialect::Pg, Dialect::Mysql, Dialect::Sqlite] {
+            assert_eq!(statements("BEGIN; UPDATE t SET a = 1; COMMIT;", d).len(), 3);
+            assert_eq!(statements("CREATE TABLE t(a int); SELECT 1", d).len(), 2);
+        }
     }
 }

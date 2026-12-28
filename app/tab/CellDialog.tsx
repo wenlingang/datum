@@ -19,6 +19,7 @@ import {
   isJsonDoc,
   stageEdit,
   unstageEdit,
+  viewIxOfKey,
   viewRow,
   type CellDialogState,
   type TabModel,
@@ -88,7 +89,7 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api:
 
   const stage = () => {
     if (!editable || !dirty() || blocked()) return false;
-    stageEdit(props.m, c.viewIx, c.colIx, isNull() ? null : draft());
+    stageEdit(props.m, c.rowKey!, c.column, isNull() ? null : draft());
     base.set(draft());
     baseNull.set(isNull());
     staged.set(true);
@@ -103,8 +104,10 @@ function CellEditor(props: { m: TabModel; cell: CellDialogState; register: (api:
   };
   /** 丢弃这格的暂存修改(连同弹窗里没暂存的输入),编辑器回到库里的值 */
   const revert = () => {
-    unstageEdit(props.m, c.viewIx, c.colIx);
-    const orig = viewRow(props.m, c.viewIx)?.[c.colIx] ?? null;
+    unstageEdit(props.m, c.rowKey!, c.column);
+    // 弹窗开着时可能提交 / 刷新过:按主键找这一行现在的值,不在当前页就用打开时的值
+    const ix = viewIxOfKey(props.m, c.rowKey!);
+    const orig = ix === null ? c.original : (viewRow(props.m, ix)?.[c.colIx] ?? null);
     const text = tryFormatJson(orig ?? "") ?? orig ?? "";
     batch(() => {
       draft.set(text);

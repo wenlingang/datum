@@ -170,10 +170,12 @@ export interface ErdBuildOptions {
   inferred?: boolean;
 }
 
+/** 一行的全部主键列:[列名, 值](联合主键有多项) */
+export type RowKey = [string, string][];
+
 export interface CellEdit {
   table: string;
-  pkCol: string;
-  pkValue: string;
+  pk: RowKey;
   column: string;
   /** 新值;`null` 写成 SQL NULL */
   newValue: string | null;
@@ -181,8 +183,7 @@ export interface CellEdit {
 
 export interface RowDelete {
   table: string;
-  pkCol: string;
-  pkValue: string;
+  pk: RowKey;
 }
 
 export interface RiskFinding {

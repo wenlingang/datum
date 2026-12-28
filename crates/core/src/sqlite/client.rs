@@ -353,7 +353,7 @@ fn run_capped(
 
 impl SqlitePool {
     /// 在一个事务里批量执行编辑与删除(全成功或全回滚)。返回受影响行数。
-    /// new_value / pk_value 作为绑定参数传入,SQLite 依列亲和性自动转换标量类型;
+    /// 新值与主键值作为绑定参数传入,SQLite 依列亲和性自动转换标量类型;
     /// 标识符用双引号转义。先 UPDATE 后 DELETE。
     pub fn with_txn(
         &self,
@@ -361,40 +361,34 @@ impl SqlitePool {
         edits: &[crate::sqlite::edit::CellEdit],
         deletes: &[crate::sqlite::edit::RowDelete],
     ) -> AppResult<u64> {
+        use crate::pg::edit::{RowKey, check_keys, check_one_row, row_edits};
+        check_keys(edits, deletes)?;
         self.with_conn_mut(id, |conn| {
             let tx = conn.transaction().map_err(|e| {
                 AppError::new(ErrorKind::Edit, t!("core.err.begin_tx_failed"))
                     .with_detail(e.to_string())
             })?;
             let mut n = 0u64;
-            for e in edits {
-                let sql = format!(
-                    "UPDATE \"{}\" SET \"{}\" = ? WHERE \"{}\" = ?",
-                    e.table.replace('"', "\"\""),
-                    e.column.replace('"', "\"\""),
-                    e.pk_col.replace('"', "\"\"")
-                );
-                let affected = tx
-                    .execute(&sql, rusqlite::params![e.new_value, e.pk_value])
-                    .map_err(|err| {
-                        AppError::new(ErrorKind::Edit, t!("core.err.update_failed"))
-                            .with_detail(err.to_string())
-                    })?;
-                n += affected as u64;
+            let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+            let where_pk = |pk: &RowKey| pk.iter().map(|(c, _)| format!("{} = ?", quote(c))).collect::<Vec<_>>().join(" AND ");
+            for e in row_edits(edits, deletes) {
+                let sets = e.sets.iter().map(|(c, _)| format!("{} = ?", quote(c))).collect::<Vec<_>>().join(", ");
+                let sql = format!("UPDATE {} SET {sets} WHERE {}", quote(e.table), where_pk(e.pk));
+                let params = e.sets.iter().map(|(_, v)| *v).chain(e.pk.iter().map(|(_, v)| Some(v.as_str())));
+                let affected = tx.execute(&sql, rusqlite::params_from_iter(params)).map_err(|err| {
+                    AppError::new(ErrorKind::Edit, t!("core.err.update_failed")).with_detail(err.to_string())
+                })? as u64;
+                check_one_row(affected, e.table, e.pk)?;
+                n += affected;
             }
             for d in deletes {
-                let sql = format!(
-                    "DELETE FROM \"{}\" WHERE \"{}\" = ?",
-                    d.table.replace('"', "\"\""),
-                    d.pk_col.replace('"', "\"\"")
-                );
-                let affected = tx
-                    .execute(&sql, rusqlite::params![d.pk_value])
-                    .map_err(|err| {
-                        AppError::new(ErrorKind::Edit, t!("core.err.delete_failed"))
-                            .with_detail(err.to_string())
-                    })?;
-                n += affected as u64;
+                let sql = format!("DELETE FROM {} WHERE {}", quote(&d.table), where_pk(&d.pk));
+                let params = d.pk.iter().map(|(_, v)| v.as_str());
+                let affected = tx.execute(&sql, rusqlite::params_from_iter(params)).map_err(|err| {
+                    AppError::new(ErrorKind::Edit, t!("core.err.delete_failed")).with_detail(err.to_string())
+                })? as u64;
+                check_one_row(affected, &d.table, &d.pk)?;
+                n += affected;
             }
             tx.commit().map_err(|e| {
                 AppError::new(ErrorKind::Edit, t!("core.err.commit_tx_failed"))
@@ -514,8 +508,7 @@ mod tests {
             .unwrap();
         let edits = vec![CellEdit {
             table: "users".into(),
-            pk_col: "id".into(),
-            pk_value: "1".into(),
+            pk: vec![("id".into(), "1".into())],
             column: "name".into(),
             new_value: Some("Bobby".into()),
         }];
@@ -538,15 +531,13 @@ mod tests {
         let bad = vec![
             CellEdit {
                 table: "users".into(),
-                pk_col: "id".into(),
-                pk_value: "1".into(),
+                pk: vec![("id".into(), "1".into())],
                 column: "name".into(),
                 new_value: Some("Changed".into()),
             },
             CellEdit {
                 table: "users".into(),
-                pk_col: "id".into(),
-                pk_value: "1".into(),
+                pk: vec![("id".into(), "1".into())],
                 column: "no_such_col".into(),
                 new_value: Some("x".into()),
             },

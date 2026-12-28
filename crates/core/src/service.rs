@@ -6,7 +6,7 @@ use crate::core::connection::DbKind;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::pg::browse::TableDetail;
 use crate::pg::client::QueryResult;
-use crate::pg::edit::{CellEdit, RowDelete};
+use crate::pg::edit::{CellEdit, RowDelete, RowKey, row_edits};
 use crate::rds::client::{KeyDetail, KeyValue};
 use crate::schema::{self, ColumnsByTable, ErdSchema};
 use crate::sql::build::{build_insert_row, ident};
@@ -482,7 +482,7 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
     let mut per_statement: Vec<Vec<String>> = Vec::new();
     let mut snapshots = Vec::new();
     let mut rows = 0usize;
-    for stmt in crate::sql::stmt::statements(sql) {
+    for stmt in crate::sql::stmt::statements(sql, dialect) {
         if crate::sql::risk::is_read_only(&stmt) {
             continue;
         }
@@ -690,22 +690,20 @@ pub fn grid_statements(kind: &DbKind, edits: &[CellEdit], deletes: &[RowDelete])
     let Some(d) = Dialect::from_kind(kind) else {
         return vec![];
     };
-    let mut out: Vec<String> = edits
+    let where_pk = |pk: &RowKey| pk.iter().map(|(c, v)| format!("{} = {}", ident(c, d), literal(v, d))).collect::<Vec<_>>().join(" AND ");
+    let mut out: Vec<String> = row_edits(edits, deletes)
         .iter()
         .map(|e| {
-            format!(
-                "UPDATE {} SET {} = {} WHERE {} = {}",
-                ident(&e.table, d),
-                ident(&e.column, d),
-                e.new_value.as_deref().map_or_else(|| "NULL".to_string(), |v| literal(v, d)),
-                ident(&e.pk_col, d),
-                literal(&e.pk_value, d)
-            )
+            let sets = e
+                .sets
+                .iter()
+                .map(|(c, v)| format!("{} = {}", ident(c, d), v.map_or_else(|| "NULL".to_string(), |v| literal(v, d))))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("UPDATE {} SET {sets} WHERE {}", ident(e.table, d), where_pk(e.pk))
         })
         .collect();
-    out.extend(deletes.iter().map(|x| {
-        format!("DELETE FROM {} WHERE {} = {}", ident(&x.table, d), ident(&x.pk_col, d), literal(&x.pk_value, d))
-    }));
+    out.extend(deletes.iter().map(|x| format!("DELETE FROM {} WHERE {}", ident(&x.table, d), where_pk(&x.pk))));
     out
 }
 
@@ -1541,8 +1539,7 @@ mod tests {
     fn edit(new_value: Option<&str>) -> CellEdit {
         CellEdit {
             table: "t".into(),
-            pk_col: "id".into(),
-            pk_value: "1".into(),
+            pk: vec![("id".into(), "1".into())],
             column: "c".into(),
             new_value: new_value.map(Into::into),
         }
@@ -1564,12 +1561,12 @@ mod tests {
     #[test]
     fn cell_edit_null_round_trips_json() {
         let e: CellEdit = serde_json::from_str(
-            r#"{"table":"t","pkCol":"id","pkValue":"1","column":"c","newValue":null}"#,
+            r#"{"table":"t","pk":[["id","1"]],"column":"c","newValue":null}"#,
         )
         .unwrap();
         assert_eq!(e.new_value, None);
         let e: CellEdit = serde_json::from_str(
-            r#"{"table":"t","pkCol":"id","pkValue":"1","column":"c","newValue":"x"}"#,
+            r#"{"table":"t","pk":[["id","1"]],"column":"c","newValue":"x"}"#,
         )
         .unwrap();
         assert_eq!(e.new_value.as_deref(), Some("x"));

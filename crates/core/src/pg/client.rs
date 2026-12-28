@@ -326,6 +326,8 @@ impl PgPool {
         edits: &[crate::pg::edit::CellEdit],
         deletes: &[crate::pg::edit::RowDelete],
     ) -> AppResult<u64> {
+        use crate::pg::edit::{check_keys, check_one_row, row_edits};
+        check_keys(edits, deletes)?;
         let conn = self.get(id)?;
         let mut client = conn.session().await?;
         let r = async {
@@ -336,35 +338,40 @@ impl PgPool {
             // (类型名取自系统目录,不来自用户输入);标识符双引号转义。
             let mut types: HashMap<(String, String), String> = HashMap::new();
             let mut n = 0u64;
-            for e in edits {
-                let col_ty = column_type(&txn, &mut types, &e.table, &e.column).await?;
-                let pk_ty = column_type(&txn, &mut types, &e.table, &e.pk_col).await?;
-                let sql = format!(
-                    "UPDATE {} SET {} = $1::text::{col_ty} WHERE {} = $2::text::{pk_ty}",
-                    quote_ident(&e.table),
-                    quote_ident(&e.column),
-                    quote_ident(&e.pk_col),
-                );
-                let affected = txn
-                    .execute(&sql, &[&e.new_value, &e.pk_value])
-                    .await
-                    .map_err(|err| {
-                        AppError::new(ErrorKind::Edit, t!("core.err.update_failed"))
-                            .with_detail(describe(&err))
-                    })?;
+            for e in row_edits(edits, deletes) {
+                let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+                let mut sets = Vec::new();
+                for (col, value) in &e.sets {
+                    params.push(value);
+                    let ty = column_type(&txn, &mut types, e.table, col).await?;
+                    sets.push(format!("{} = ${}::text::{ty}", quote_ident(col), params.len()));
+                }
+                let mut keys = Vec::new();
+                for (col, value) in e.pk {
+                    params.push(value);
+                    let ty = column_type(&txn, &mut types, e.table, col).await?;
+                    keys.push(format!("{} = ${}::text::{ty}", quote_ident(col), params.len()));
+                }
+                let sql = format!("UPDATE {} SET {} WHERE {}", quote_ident(e.table), sets.join(", "), keys.join(" AND "));
+                let affected = txn.execute(&sql, &params).await.map_err(|err| {
+                    AppError::new(ErrorKind::Edit, t!("core.err.update_failed")).with_detail(describe(&err))
+                })?;
+                check_one_row(affected, e.table, e.pk)?;
                 n += affected;
             }
             for d in deletes {
-                let pk_ty = column_type(&txn, &mut types, &d.table, &d.pk_col).await?;
-                let sql = format!(
-                    "DELETE FROM {} WHERE {} = $1::text::{pk_ty}",
-                    quote_ident(&d.table),
-                    quote_ident(&d.pk_col),
-                );
-                let affected = txn.execute(&sql, &[&d.pk_value]).await.map_err(|err| {
-                    AppError::new(ErrorKind::Edit, t!("core.err.delete_failed"))
-                        .with_detail(describe(&err))
+                let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+                let mut keys = Vec::new();
+                for (col, value) in &d.pk {
+                    params.push(value);
+                    let ty = column_type(&txn, &mut types, &d.table, col).await?;
+                    keys.push(format!("{} = ${}::text::{ty}", quote_ident(col), params.len()));
+                }
+                let sql = format!("DELETE FROM {} WHERE {}", quote_ident(&d.table), keys.join(" AND "));
+                let affected = txn.execute(&sql, &params).await.map_err(|err| {
+                    AppError::new(ErrorKind::Edit, t!("core.err.delete_failed")).with_detail(describe(&err))
                 })?;
+                check_one_row(affected, &d.table, &d.pk)?;
                 n += affected;
             }
             txn.commit().await.map_err(|e| {
