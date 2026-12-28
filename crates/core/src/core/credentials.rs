@@ -143,7 +143,7 @@ impl SecretBackend for KeyringBackend {
         }
     }
     fn delete(&self, service: &str, account: &str) -> AppResult<()> {
-        match keyring::Entry::new(service, account).and_then(|e| e.delete_password()) {
+        match keyring::Entry::new(service, account).and_then(|e| e.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(AppError::new(
                 ErrorKind::Credential,
