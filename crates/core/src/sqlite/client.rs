@@ -62,6 +62,14 @@ pub fn test_connect(path: &str) -> AppResult<()> {
     })
 }
 
+fn no_txn(conn: &SqliteConn) -> AppResult<()> {
+    if conn.is_autocommit() {
+        Ok(())
+    } else {
+        Err(AppError::new(ErrorKind::Query, t!("core.err.sqlite_txn_open")))
+    }
+}
+
 impl SqlitePool {
     /// 打开(或创建)指定路径的 SQLite 文件并缓存到 id。
     pub fn connect(&self, id: &str, path: &str) -> AppResult<()> {
@@ -116,6 +124,14 @@ impl SqlitePool {
     /// 断开并移除缓存的连接(不存在时静默)。删库前强制断开残留连接用。
     pub fn disconnect(&self, id: &str) {
         self.conns.lock().unwrap().remove(id);
+    }
+
+    /// 把 `from` 名下的连接挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        let mut conns = self.conns.lock().unwrap();
+        if let Some(c) = conns.remove(from) {
+            conns.insert(to.to_string(), c);
+        }
     }
 
     /// 持有连接锁执行一段同步操作(读结构 + 执行要在同一把锁里完成,中间插不进别的请求)。
@@ -213,6 +229,19 @@ impl SqlitePool {
         max_rows: Option<u32>,
     ) -> AppResult<QueryResult> {
         self.with_conn(id, |conn| run_capped(conn, sql, max_rows))
+    }
+
+    /// 用户开着的事务还没提交时报错:MCP 的写入和用户共用这条连接,混进去会跟着用户的回滚一起消失。
+    pub fn ensure_no_txn(&self, id: &str) -> AppResult<()> {
+        self.with_conn(id, no_txn)
+    }
+
+    /// 同 [`Self::query_capped`],连接停在事务里时不执行、报错(检查与执行在同一把锁里)。
+    pub fn query_no_txn(&self, id: &str, sql: &str, max_rows: Option<u32>) -> AppResult<QueryResult> {
+        self.with_conn(id, |conn| {
+            no_txn(conn)?;
+            run_capped(conn, sql, max_rows)
+        })
     }
 
     /// 只读执行:query_only 开启、执行、关闭三步在同一把锁里完成,
