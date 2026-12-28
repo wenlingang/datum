@@ -66,8 +66,10 @@ fn lost_from(e: AppError) -> AppError {
 
 #[derive(Default)]
 pub struct MyPool {
-    pools: Mutex<HashMap<String, Pool>>,
+    pools: std::sync::Mutex<HashMap<String, Pool>>,
     sessions: std::sync::Mutex<HashMap<String, Arc<Session>>>,
+    /// 建连时所在的运行时:保存连接配置(同步调用)时要在后台关掉旧连接
+    rt: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
 /// 在给定连接上只读执行。`guard`:切成只读会话,由服务器拒绝写入(事务进行中时做不到,传 false)。
@@ -78,6 +80,7 @@ async fn read_only_on(
     max_rows: Option<u32>,
     timeout_ms: Option<u32>,
     guard: bool,
+    stop: Option<&Pool>,
     holder: Option<&exec::Holder>,
 ) -> AppResult<QueryResult> {
     let prepared = match guard {
@@ -90,7 +93,7 @@ async fn read_only_on(
     };
     // 只有语句本身可以被停止,前后切换与恢复会话设置的语句不接受取消
     let result = match prepared {
-        Ok(()) => exec::stoppable(holder, MyPool::run_capped(conn, sql, max_rows)).await,
+        Ok(()) => exec::stoppable(holder, MyPool::run_stoppable(conn, sql, max_rows, stop)).await,
         Err(e) => Err(e),
     };
     let mut restore = vec![];
@@ -132,7 +135,7 @@ fn connerr(e: impl std::fmt::Display) -> AppError {
     )
     .with_detail(e.to_string())
 }
-fn qerr(e: impl std::fmt::Display) -> AppError {
+pub(super) fn qerr(e: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(e.to_string())
 }
 fn ederr(e: impl std::fmt::Display) -> AppError {
@@ -309,31 +312,49 @@ impl MyPool {
         ssl: SslMode,
     ) -> AppResult<()> {
         let pool = open_pool(target, user, pass, db, ssl).await?;
+        let _ = self.rt.set(tokio::runtime::Handle::current());
         // 换掉旧的会话与连接池(重新连接后从干净的会话开始),旧的在后台关掉
-        let old_session = self.sessions.lock().unwrap().remove(id);
-        let old_pool = self.pools.lock().await.insert(id.to_string(), pool);
-        tokio::spawn(async move {
-            if let Some(s) = old_session {
+        self.detach(id);
+        self.pools.lock().unwrap().insert(id.to_string(), pool);
+        Ok(())
+    }
+
+    /// 把 `from` 名下的连接池挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        let pool = self.pools.lock().unwrap().remove(from);
+        if let Some(pool) = pool {
+            self.detach(to);
+            self.pools.lock().unwrap().insert(to.to_string(), pool);
+        }
+    }
+
+    /// 立即移除会话与连接池,在后台关掉,不等手上的语句:之后的请求都报「未连接」。
+    pub(crate) fn detach(&self, id: &str) {
+        let pool = self.pools.lock().unwrap().remove(id);
+        let session = self.sessions.lock().unwrap().remove(id);
+        // 连过才有运行时;没连过就没有要关的
+        let Some(rt) = self.rt.get() else { return };
+        rt.spawn(async move {
+            if let Some(s) = session {
                 if let Some(conn) = s.conn.lock().await.take() {
                     let _ = conn.disconnect().await;
                 }
             }
-            if let Some(p) = old_pool {
+            if let Some(p) = pool {
                 let _ = p.disconnect().await;
             }
         });
-        Ok(())
     }
 
     /// 该连接是否已建立(在池里)。
     pub async fn is_connected(&self, id: &str) -> bool {
-        self.pools.lock().await.contains_key(id)
+        self.pools.lock().unwrap().contains_key(id)
     }
 
     async fn pool(&self, id: &str) -> AppResult<Pool> {
         self.pools
             .lock()
-            .await
+            .unwrap()
             .get(id)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.not_connected")))
@@ -348,7 +369,7 @@ impl MyPool {
     /// 服务器侧会话随之结束 —— 删库前强制断开残留连接用。
     pub async fn disconnect(&self, id: &str) {
         let session = self.sessions.lock().unwrap().remove(id);
-        let pool = self.pools.lock().await.remove(id);
+        let pool = self.pools.lock().unwrap().remove(id);
         // 等手上的语句结束;会话连接随之关闭(不归还连接池,池马上也要断开),再关连接池(它要等借出的连接都还回来)。
         // 在后台任务里做,这里最多等 DISCONNECT_WAIT:半开连接上挂住的查询不能把断开也一起挂住,超时就让它在后台收尾
         let closing = tokio::spawn(async move {
@@ -468,6 +489,7 @@ impl MyPool {
         timeout_ms: Option<u32>,
     ) -> AppResult<QueryResult> {
         let mut guard = self.session(id).await?;
+        let stop = self.pool(id).await?;
         let session = guard.session.clone();
         // 切只读与恢复期间不接受停止(见 read_only_on)
         exec::release(&session.holder).await;
@@ -488,11 +510,11 @@ impl MyPool {
             // 事务里改不了只读属性:放进保存点执行,结束后回到保存点 ——
             // 语句看得到事务里未提交的改动,而它自己造成的写入(如视图里调用的写函数)被撤销
             conn.query_drop("SAVEPOINT datum_ro").await.map_err(qerr)?;
-            let r = read_only_on(conn, sql, max_rows, timeout_ms, false, Some(&session.holder)).await;
+            let r = read_only_on(conn, sql, max_rows, timeout_ms, false, Some(&stop), Some(&session.holder)).await;
             let _ = restore_all(conn, &["ROLLBACK TO SAVEPOINT datum_ro", "RELEASE SAVEPOINT datum_ro"]).await;
             r
         } else {
-            read_only_on(conn, sql, max_rows, timeout_ms, true, Some(&session.holder)).await
+            read_only_on(conn, sql, max_rows, timeout_ms, true, Some(&stop), Some(&session.holder)).await
         };
         match result {
             Err(e) if Self::drop_if_dead(&mut guard).await => Err(lost_from(e)),
@@ -510,7 +532,7 @@ impl MyPool {
     ) -> AppResult<QueryResult> {
         let pool = self.pool(id).await?;
         let mut conn = pool.get_conn().await.map_err(qerr)?;
-        read_only_on(&mut conn, sql, max_rows, timeout_ms, true, None).await
+        read_only_on(&mut conn, sql, max_rows, timeout_ms, true, None, None).await
     }
 
     /// 从连接池取一条连接独占使用(数据迁移);调用方用完应 `disconnect`,
@@ -550,7 +572,7 @@ impl MyPool {
 
     /// 在会话上执行(编辑器):结果行数不超过 max_rows(None = 不限)。
     /// 逐行流式读取:上限之内才转换存储,之后的行读完即丢(排空结果集保持协议干净、
-    /// affected_rows 可靠),峰值内存 O(max_rows)。
+    /// affected_rows 可靠),峰值内存 O(max_rows)。确定只读的单条查询读满上限后提前结束(见 `my::row_cap`)。
     pub async fn query_capped(
         &self,
         id: &str,
@@ -558,7 +580,8 @@ impl MyPool {
         max_rows: Option<u32>,
     ) -> AppResult<QueryResult> {
         let mut guard = self.session(id).await?;
-        let result = Self::run_capped(guard.as_mut().expect("会话已建立"), sql, max_rows).await;
+        let stop = self.pool(id).await?;
+        let result = Self::run_stoppable(guard.as_mut().expect("会话已建立"), sql, max_rows, Some(&stop)).await;
         match result {
             Err(e) if Self::drop_if_dead(&mut guard).await => Err(lost_from(e)),
             r => r,
@@ -580,6 +603,19 @@ impl MyPool {
         let mut conn = pool.get_conn().await.map_err(qerr)?;
         // 1094 Unknown thread id:语句刚好结束、连接已关闭
         Ok(conn.query_drop(format!("KILL QUERY {thread}")).await.is_ok())
+    }
+
+    /// 执行一条语句;`stop` 给定且语句确定只读时,读满上限就提前结束(另取连接结束它)。
+    async fn run_stoppable(
+        conn: &mut mysql_async::Conn,
+        sql: &str,
+        max_rows: Option<u32>,
+        stop: Option<&Pool>,
+    ) -> AppResult<QueryResult> {
+        match stop.zip(max_rows).filter(|_| crate::sql::row_cap::can_stop_early(sql)) {
+            Some((pool, cap)) => super::row_cap::run_killing(conn, pool, sql, cap).await,
+            None => Self::run_capped(conn, sql, max_rows).await,
+        }
     }
 
     /// 停止某一次执行:只在它正占着会话时 `KILL QUERY`,别的执行占着时什么都不做。

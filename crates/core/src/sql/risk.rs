@@ -5,6 +5,7 @@
 
 use regex::Regex;
 use rust_i18n::t;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,13 +532,15 @@ pub fn analyze_sql_mysql(doc: &str, strict: bool) -> Vec<MysqlFinding> {
             (at, MysqlFinding { finding: f, schema_change, assess_only: false })
         })
         .collect();
+    let mut seen: std::collections::HashSet<String> = found.iter().map(|(_, g)| g.finding.sql.clone()).collect();
     for l in lex(doc, Rules::MySql) {
         let raw = doc[l.range.clone()].trim();
-        if raw.is_empty() || found.iter().any(|(_, g)| g.finding.sql == raw) {
+        if raw.is_empty() || seen.contains(raw) {
             continue;
         }
         if let Some((kind, table)) = super::alter::schema_change(raw) {
             let finding = RiskFinding { sql: raw.to_string(), level: RiskLevel::Warning, kind: kind.into(), object: Some(table) };
+            seen.insert(raw.to_string());
             found.push((l.range.start, MysqlFinding { finding, schema_change: true, assess_only: true }));
         }
     }
@@ -550,9 +553,31 @@ fn analyze_with(doc: &str, strict: bool) -> Vec<RiskFinding> {
     analyze_positions(doc, strict, &[Rules::Pg, Rules::Sqlite]).into_iter().map(|(_, f)| f).collect()
 }
 
+/// 已列出的语句在原文里占的范围(起点 → 终点),互不相交:相交的合并成一段,查重叠只看一段。
+#[derive(Default)]
+struct Covered(BTreeMap<usize, usize>);
+
+impl Covered {
+    fn overlaps(&self, r: &std::ops::Range<usize>) -> bool {
+        self.0.range(..r.end).next_back().is_some_and(|(_, &end)| r.start < end)
+    }
+
+    fn add(&mut self, r: std::ops::Range<usize>) {
+        let (mut start, mut end) = (r.start, r.end);
+        while let Some((&s, &e)) = self.0.range(..end).next_back().filter(|(_, &e)| start < e) {
+            self.0.remove(&s);
+            start = start.min(s);
+            end = end.max(e);
+        }
+        self.0.insert(start, end);
+    }
+}
+
 /// 全部命中及其在原文中的起始位置(已按位置排好)。
 fn analyze_positions(doc: &str, strict: bool, fallback_rules: &[Rules]) -> Vec<(usize, RiskFinding)> {
     let mut found: Vec<(usize, RiskFinding)> = Vec::new();
+    // 已列出的(语句, 类型)。用集合查重:导入上万条语句时逐条比对会按平方增长
+    let mut seen: HashSet<(&str, String)> = HashSet::new();
     for rules in ALL_RULES {
         for l in lex(doc, rules) {
             let raw = doc[l.range.clone()].trim();
@@ -561,17 +586,8 @@ fn analyze_positions(doc: &str, strict: bool, fallback_rules: &[Rules]) -> Vec<(
             }
             let hit = classify(&l.clean).or_else(|| strict.then(|| classify_guarded_write(&l.clean)).flatten());
             if let Some((level, kind, object)) = hit {
-                let f = RiskFinding {
-                    sql: raw.to_string(),
-                    level,
-                    kind,
-                    object,
-                };
-                if !found
-                    .iter()
-                    .any(|(_, g)| g.sql == f.sql && g.kind == f.kind)
-                {
-                    found.push((l.range.start, f));
+                if seen.insert((raw, kind.clone())) {
+                    found.push((l.range.start, RiskFinding { sql: raw.to_string(), level, kind, object }));
                 }
             }
         }
@@ -579,22 +595,19 @@ fn analyze_positions(doc: &str, strict: bool, fallback_rules: &[Rules]) -> Vec<(
     // prod:其余不能判定为只读的语句也要确认。只按连接所用数据库的词法切分,
     // 别的词法切出的残片(MySQL 的 \' 、PG 的 $$ 函数体)不当成语句;整段只读就不必逐条看
     if strict && !is_single_read(doc) && !is_read_only(doc) {
-        let mut covered: Vec<std::ops::Range<usize>> = found
-            .iter()
-            .map(|(at, f)| {
-                let from = at + doc[*at..].find(f.sql.as_str()).unwrap_or(0);
-                from..from + f.sql.len()
-            })
-            .collect();
+        let mut covered = Covered::default();
+        for (at, f) in &found {
+            let from = at + doc[*at..].find(f.sql.as_str()).unwrap_or(0);
+            covered.add(from..from + f.sql.len());
+        }
         for &rules in fallback_rules {
             for l in lex(doc, rules) {
                 let raw = doc[l.range.clone()].trim();
-                let overlaps = covered.iter().any(|r| r.start < l.range.end && l.range.start < r.end);
-                if raw.is_empty() || overlaps {
+                if raw.is_empty() || covered.overlaps(&l.range) {
                     continue;
                 }
                 if let Some((level, kind, object)) = classify_not_read(&l.clean) {
-                    covered.push(l.range.clone());
+                    covered.add(l.range.clone());
                     found.push((l.range.start, RiskFinding { sql: raw.to_string(), level, kind, object }));
                 }
             }
@@ -604,10 +617,9 @@ fn analyze_positions(doc: &str, strict: bool, fallback_rules: &[Rules]) -> Vec<(
     // 就不再重复列出它的「带 WHERE」命中
     if strict {
         let guarded = [t!("core.risk.delete_where").to_string(), t!("core.risk.update_where").to_string()];
-        let snapshot: Vec<(String, String)> = found.iter().map(|(_, f)| (f.sql.clone(), f.kind.clone())).collect();
-        found.retain(|(_, f)| {
-            !guarded.contains(&f.kind) || !snapshot.iter().any(|(sql, kind)| *sql == f.sql && !guarded.contains(kind))
-        });
+        let dangerous: HashSet<String> =
+            found.iter().filter(|(_, f)| !guarded.contains(&f.kind)).map(|(_, f)| f.sql.clone()).collect();
+        found.retain(|(_, f)| !guarded.contains(&f.kind) || !dangerous.contains(&f.sql));
     }
     found.sort_by_key(|(start, _)| *start);
     found
@@ -1093,6 +1105,8 @@ pub fn analyze_redis(cmd: &str, strict: bool) -> Vec<RiskFinding> {
     static LITERAL_CONCAT: LazyLock<Regex> = LazyLock::new(|| re(r#"\\?['"]\s*\.\.\s*\\?['"]"#));
     // 取到 redis.call / pcall 的地方(含 redis['call']),与紧跟其后的一个完整字面量命令名
     static CALL_REF: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\bredis\s*(?:\.\s*|\[\s*\\?['"])p?call\b"#));
+    // 把 redis 整个另存(`local r = redis`):之后从别名调用,看不出会执行什么
+    static REDIS_ALIAS: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)=\s*redis\s*(?:$|[^\s.\[\w])|=\s*redis\s+\w"));
     static LITERAL_NAME: LazyLock<Regex> = LazyLock::new(|| {
         re(r#"^\s*(?:\(\s*(?:\\?['"][\w.-]*\\?['"]|\[=*\[[\w.-]*\]=*\])\s*[,)]|(?:\\?['"][\w.-]*\\?['"]|\[=*\[[\w.-]*\]=*\]))"#)
     });
@@ -1120,7 +1134,7 @@ pub fn analyze_redis(cmd: &str, strict: bool) -> Vec<RiskFinding> {
         if let Some(m) = SCRIPT_DANGER.captures(script) {
             return finding(RiskLevel::Danger, format!("EVAL {}", m[1].to_ascii_uppercase()));
         }
-        if DYNAMIC_CALL.is_match(script) || CALL_REF.find_iter(script).any(|m| !LITERAL_NAME.is_match(&script[m.end()..])) {
+        if DYNAMIC_CALL.is_match(script) || REDIS_ALIAS.is_match(script) || CALL_REF.find_iter(script).any(|m| !LITERAL_NAME.is_match(&script[m.end()..])) {
             return finding(RiskLevel::Warning, "EVAL".into());
         }
     }
@@ -1148,6 +1162,122 @@ mod statement_count_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 改成集合 / 区间查找之前的逐条比对写法,只作对照。
+    fn analyze_positions_naive(doc: &str, strict: bool, fallback_rules: &[Rules]) -> Vec<(usize, RiskFinding)> {
+        let mut found: Vec<(usize, RiskFinding)> = Vec::new();
+        for rules in ALL_RULES {
+            for l in lex(doc, rules) {
+                let raw = doc[l.range.clone()].trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let hit = classify(&l.clean).or_else(|| strict.then(|| classify_guarded_write(&l.clean)).flatten());
+                if let Some((level, kind, object)) = hit {
+                    let f = RiskFinding {
+                        sql: raw.to_string(),
+                        level,
+                        kind,
+                        object,
+                    };
+                    if !found
+                        .iter()
+                        .any(|(_, g)| g.sql == f.sql && g.kind == f.kind)
+                    {
+                        found.push((l.range.start, f));
+                    }
+                }
+            }
+        }
+        // prod:其余不能判定为只读的语句也要确认。只按连接所用数据库的词法切分,
+        // 别的词法切出的残片(MySQL 的 \' 、PG 的 $$ 函数体)不当成语句;整段只读就不必逐条看
+        if strict && !is_single_read(doc) && !is_read_only(doc) {
+            let mut covered: Vec<std::ops::Range<usize>> = found
+                .iter()
+                .map(|(at, f)| {
+                    let from = at + doc[*at..].find(f.sql.as_str()).unwrap_or(0);
+                    from..from + f.sql.len()
+                })
+                .collect();
+            for &rules in fallback_rules {
+                for l in lex(doc, rules) {
+                    let raw = doc[l.range.clone()].trim();
+                    let overlaps = covered.iter().any(|r| r.start < l.range.end && l.range.start < r.end);
+                    if raw.is_empty() || overlaps {
+                        continue;
+                    }
+                    if let Some((level, kind, object)) = classify_not_read(&l.clean) {
+                        covered.push(l.range.clone());
+                        found.push((l.range.start, RiskFinding { sql: raw.to_string(), level, kind, object }));
+                    }
+                }
+            }
+        }
+        // 同一条语句在某种词法规则下已判为危险(如 WHERE 只出现在另一种规则的字符串里),
+        // 就不再重复列出它的「带 WHERE」命中
+        if strict {
+            let guarded = [t!("core.risk.delete_where").to_string(), t!("core.risk.update_where").to_string()];
+            let snapshot: Vec<(String, String)> = found.iter().map(|(_, f)| (f.sql.clone(), f.kind.clone())).collect();
+            found.retain(|(_, f)| {
+                !guarded.contains(&f.kind) || !snapshot.iter().any(|(sql, kind)| *sql == f.sql && !guarded.contains(kind))
+            });
+        }
+        found.sort_by_key(|(start, _)| *start);
+        found
+    }
+
+    /// 去重与重叠判断的结果必须和逐条比对的写法完全一致(随机拼接各种语句与词法边界写法)。
+    #[test]
+    fn analyze_positions_matches_naive() {
+        const PARTS: &[&str] = &[
+            "DELETE FROM a", "DELETE FROM a WHERE id = 1", "UPDATE t SET v = 1", "UPDATE t SET v = 'x' WHERE id = 2",
+            "DROP TABLE a", "SELECT 1", "SELECT f(1)", "INSERT INTO t VALUES (1)", "MERGE INTO t USING s ON 1=1", "CALL p()",
+            "TRUNCATE a", "BEGIN", "COMMIT", ";", ";", ";\n", ";;", "  ", "\n", "'", "\"", "`", "\\'", "$$", "$f$", "/*", "*/",
+            "/*!", "--", "-- ", "#", "[", "]", "' WHERE '", "WHERE id = 3", "中文", "CREATE FUNCTION g() AS",
+        ];
+        let mut seed = 88172645463325252u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for round in 0..400 {
+            let mut doc = String::new();
+            for _ in 0..next(25) + 1 {
+                doc.push_str(PARTS[next(PARTS.len())]);
+                doc.push_str(["", " ", "; "][next(3)]);
+            }
+            for strict in [false, true] {
+                for fallback in [&[Rules::Pg, Rules::Sqlite][..], &[Rules::MySql][..]] {
+                    assert_eq!(
+                        analyze_positions(&doc, strict, fallback),
+                        analyze_positions_naive(&doc, strict, fallback),
+                        "round {round} strict {strict}: {doc}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 修前后耗时对照(手动跑):cargo test -p datum-core --lib analyze_positions_timing -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn analyze_positions_timing() {
+        for n in [3_000usize, 12_000] {
+            let doc: String = (0..n)
+                .map(|i| format!("UPDATE t SET name = 'name {i}', v = 'some text value' WHERE id = {i};\n"))
+                .collect();
+            let fallback = [Rules::Pg, Rules::Sqlite];
+            let t = std::time::Instant::now();
+            let new = analyze_positions(&doc, true, &fallback);
+            let new_time = t.elapsed();
+            let t = std::time::Instant::now();
+            let old = analyze_positions_naive(&doc, true, &fallback);
+            println!("{n} 条:原写法 {:?},现在 {new_time:?}", t.elapsed());
+            assert_eq!(new, old);
+        }
+    }
 
     #[test]
     fn single_read_allows_quoted_identifiers() {
@@ -1440,6 +1570,8 @@ mod tests {
             "EVAL \"redis.call('\\\\70LUSHALL')\" 0",
             "EVAL \"local c = redis.call; c(ARGV[1])\" 0 flushall",
             "EVAL \"redis['call'](ARGV[1])\" 0 flushall",
+            "EVAL \"local r=redis; r.call('FLUSH'..ARGV[1])\" 0 ALL",
+            "EVAL \"local r = redis r.call('FLUSH'..ARGV[1])\" 0 ALL",
         ] {
             let f = analyze_redis(cmd, false);
             assert_eq!((f.len(), f.first().map(|f| f.kind.as_str())), (1, Some("EVAL")), "{cmd}");
@@ -1454,6 +1586,7 @@ mod tests {
             "FCALL f 1 user:script",
             "SET a 1",
             "EVAL \"return redis.call('SET', 'recall', 'x'..ARGV[1])\" 0 a",
+            "EVAL \"local v = redis.call('GET', KEYS[1]) return v\" 1 redis",
             "EVAL \"redis.call 'PING' return redis.pcall(\\\"INFO\\\")\" 0",
         ] {
             assert!(analyze_redis(cmd, false).is_empty(), "{cmd}");

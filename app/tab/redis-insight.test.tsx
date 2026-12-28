@@ -86,6 +86,11 @@ async function fill(app: App, field: string, text: string) {
   await app.type(`id:rkey-field:${field}`, text);
 }
 
+/** 等右下角的提示消失:它会盖住编辑区底部的按钮(错误提示 6 秒)。 */
+async function toastGone(app: App, text: string) {
+  await app.waitUntil(() => !has(app, text), { timeout: 10_000 });
+}
+
 async function submitForm(app: App) {
   await app.press("id:rkey-form-ok");
   await app.waitUntil(() => !app.shows("id:rkey-form"), { timeout: 5000 });
@@ -239,6 +244,7 @@ test("字符串有未保存的草稿时刷新到别人写的值:先提示,保存
   await app.press("id:rkey-string-save");
   await app.waitUntil(() => has(app, "has changed since you started editing, so nothing was saved"), { timeout: 5000 });
   expect(await r("GET cas")).toBe("theirs");
+  await toastGone(app, "has changed since you started editing, so nothing was saved");
   await app.press("id:rkey-editor >> text:Revert");
   await app.waitFor("id:rkey-string-conflict", { state: "gone", timeout: 5000 });
   await app.type("id:rkey-string", "new ");

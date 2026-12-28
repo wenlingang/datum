@@ -7,7 +7,7 @@ import { cleanup, computed, effect, signal, Text, View, type Signal } from "nsh"
 import { Editor, Progress } from "nsh/base";
 import { t } from "nsh/i18n";
 import { db, dialogsNative, errorText, sql, store } from "../lib/native";
-import { supportsSql, type SqlImportProgress } from "../lib/types";
+import { supportsSql, type RiskFinding, type SqlImportProgress } from "../lib/types";
 import { askNotifyPermission } from "../lib/notify";
 import { conns, refreshTables } from "../store/conns";
 import { notifyTaskDone } from "../store/taskDone";
@@ -114,6 +114,8 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onUnsaved
   cleanup(() => (alive = false));
 
   const running = () => props.running();
+  /** 正在后台审查脚本(目标是 prod) */
+  const reviewing = signal(false);
   const choices = () => conns.list().filter((c) => supportsSql(c.kind));
   const current = () => choices().find((c) => c.id === connId());
   const split = (src: string) => {
@@ -161,14 +163,28 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onUnsaved
   }
 
   /** 开始导入:目标是 prod 连接时先过风险审查(与编辑器同一套),确认后才执行。 */
-  function run() {
+  async function run() {
     const conn = current();
     const src = text();
     // 用最新的文本(停顿还没到 300ms 时缓存可能是旧的)
     const stmts = settled() === src ? statements() : split(src);
-    if (!conn || stmts.length === 0 || running()) return;
+    if (!conn || stmts.length === 0 || running() || reviewing()) return;
     // prod 从严:带 WHERE 的 UPDATE / DELETE 与其他写语句也列出
-    const all = conn.env !== "prod" ? [] : conn.kind === "mysql" ? sql.analyzeMysql(src, true) : sql.analyze(src, true);
+    let all: RiskFinding[] = [];
+    if (conn.env === "prod") {
+      reviewing.set(true);
+      try {
+        all = await sql.reviewScript(src, conn.kind);
+      } catch (e) {
+        // 审查不了就不执行
+        if (alive) report.set({ ok: false, text: errorText(e) });
+        return;
+      } finally {
+        reviewing.set(false);
+      }
+      // 审查期间改了文本、换了目标或关了弹窗:结果对不上,不执行
+      if (!alive || running() || text() !== src || current()?.id !== conn.id || current()?.env !== conn.env) return;
+    }
     if (all.length === 0) {
       void execute(conn.id, stmts);
       return;
@@ -375,10 +391,10 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onUnsaved
         <Btn
           testID="import-run"
           variant="primary"
-          loading={running()}
+          loading={running() || reviewing()}
           label={running() ? t("import.importing") : t("import.start")}
           disabled={!current() || (settled() === text() ? count() === 0 : !text().trim())}
-          onPress={run}
+          onPress={() => void run()}
         />
       </View>
       <RiskGateDialog

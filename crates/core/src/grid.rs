@@ -9,36 +9,86 @@ pub type Cell = Option<String>;
 
 // ---------------------------------------------------------------- 排序
 
-/// 单元格比较:两边都能解析为数字时按数值,其余按字符串。NULL 由调用方单独处理。
-pub fn compare_cells(a: &str, b: &str) -> Ordering {
-    let (ta, tb) = (a.trim(), b.trim());
-    if !ta.is_empty() && !tb.is_empty() {
-        if let (Ok(na), Ok(nb)) = (ta.parse::<f64>(), tb.parse::<f64>()) {
-            return na.partial_cmp(&nb).unwrap_or(Ordering::Equal);
-        }
-    }
-    a.cmp(b)
+/// 单元格按数字解析;空白、文本与 NaN 为 None(NaN 和谁都比不出大小,只能当文本)。
+fn cell_number(v: &str) -> Option<f64> {
+    v.trim().parse::<f64>().ok().filter(|n| !n.is_nan())
 }
 
-/// 按某列排序后的行下标(稳定排序)。NULL 始终排在最后,与方向无关。
+/// 数字文本的精确形式:(数量级, 去掉首尾零的有效数字)。零为 None 数量级;`inf` 比任何有限值都大。
+fn exact_magnitude(v: &str) -> (Option<i64>, String) {
+    let t = v.trim().trim_start_matches(['+', '-']);
+    if !t.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return (Some(i64::MAX), String::new());
+    }
+    let (mantissa, exp) = t.split_once(['e', 'E']).unwrap_or((t, "0"));
+    let exp = exp.parse::<i64>().unwrap_or(if exp.starts_with('-') { i64::MIN / 2 } else { i64::MAX / 2 });
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{int}{frac}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return (None, String::new());
+    }
+    let leading_zeros = digits.len() - significant.len();
+    let magnitude = (int.len() as i64 - leading_zeros as i64).saturating_add(exp);
+    (Some(magnitude), significant.trim_end_matches('0').to_string())
+}
+
+/// 数字比较:先比 f64;相等时再按原文精确比(超过 2^53 的相邻整数转成 f64 后分不出大小)。
+fn compare_numbers(a: &str, na: f64, b: &str, nb: f64) -> Ordering {
+    na.partial_cmp(&nb).unwrap_or(Ordering::Equal).then_with(|| {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let (ea, eb) = (exact_magnitude(a), exact_magnitude(b));
+        if ea.0.is_none() && eb.0.is_none() {
+            return Ordering::Equal;
+        }
+        // 溢出成 ±inf、下溢成 ±0 时 f64 看不出符号的差别,以原文为准
+        let negative = |v: &str, e: &(Option<i64>, String)| e.0.is_some() && v.trim().starts_with('-');
+        match (negative(a, &ea), negative(b, &eb)) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (true, true) => eb.cmp(&ea),
+            (false, false) => ea.cmp(&eb),
+        }
+    })
+}
+
+/// 单元格比较(筛选用):两边都能解析为数字时按数值,其余按字符串。NULL 由调用方单独处理。
+/// 数字与文本混排时它不是全序(`10` < `9a`、`9` < `10`、`9a` > `9`……会成环),排序用 [`sort_order`]。
+pub fn compare_cells(a: &str, b: &str) -> Ordering {
+    match (cell_number(a), cell_number(b)) {
+        (Some(na), Some(nb)) => compare_numbers(a, na, b, nb),
+        _ => a.cmp(b),
+    }
+}
+
+/// 排序用的比较:数字按数值、统一排在文本前,是全序。`na` / `nb` 为预先解析好的数值。
+fn compare_for_sort(a: &str, na: Option<f64>, b: &str, nb: Option<f64>) -> Ordering {
+    match (na, nb) {
+        (Some(na), Some(nb)) => compare_numbers(a, na, b, nb),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
+/// 给一组值排序:数字按数值、排在文本前。
+pub fn sort_values(values: &mut [String]) {
+    values.sort_by(|a, b| compare_for_sort(a, cell_number(a), b, cell_number(b)));
+}
+
+/// 按某列排序后的行下标(稳定排序)。数字按数值、统一排在文本前;NULL 始终排在最后,与方向无关。
 pub fn sort_order(rows: &[Vec<Cell>], col_ix: usize, descending: bool) -> Vec<usize> {
-    // 每行的数值先解析一次(规则同 compare_cells):以前每次比较都解析两边,10 万行要解析几百万次
-    let nums: Vec<Option<f64>> = rows
-        .iter()
-        .map(|r| {
-            r[col_ix].as_deref().map(str::trim).filter(|t| !t.is_empty()).and_then(|t| t.parse::<f64>().ok())
-        })
-        .collect();
+    // 每行的数值先解析一次:以前每次比较都解析两边,10 万行要解析几百万次
+    let nums: Vec<Option<f64>> = rows.iter().map(|r| r[col_ix].as_deref().and_then(cell_number)).collect();
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by(|&ia, &ib| match (&rows[ia][col_ix], &rows[ib][col_ix]) {
         (None, None) => Ordering::Equal,
         (None, _) => Ordering::Greater,
         (_, None) => Ordering::Less,
         (Some(a), Some(b)) => {
-            let o = match (nums[ia], nums[ib]) {
-                (Some(na), Some(nb)) => na.partial_cmp(&nb).unwrap_or(Ordering::Equal),
-                _ => a.cmp(b),
-            };
+            let o = compare_for_sort(a, nums[ia], b, nums[ib]);
             if descending {
                 o.reverse()
             } else {
@@ -604,24 +654,64 @@ pub fn classify_cell(value: Option<&str>, data_type: Option<&str>) -> CellStyle 
 mod tests {
     use super::*;
 
-    /// 预解析数值的排序与逐对 compare_cells 的结果一致(数字、文本、空白、NULL 混在一起)。
+    fn col(vals: &[&str]) -> Vec<Vec<Cell>> {
+        vals.iter().map(|v| vec![Some(v.to_string())]).collect()
+    }
+
+    fn sorted(vals: &[&str], descending: bool) -> Vec<String> {
+        sort_rows(&col(vals), 0, descending).into_iter().map(|r| r[0].clone().unwrap()).collect()
+    }
+
+    /// 数字与文本混排:数字统一在前。以前的规则会成环,标准库排序直接 panic。
     #[test]
-    fn sort_order_matches_pairwise_compare() {
+    fn sort_mixed_numbers_and_text_is_total_order() {
+        assert_eq!(sorted(&["9a", "10", "abc", "9", ""], false), ["9", "10", "", "9a", "abc"]);
+        assert_eq!(sorted(&["9a", "10", "abc", "9"], true), ["abc", "9a", "10", "9"]);
+        let mut seed = 12345u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200 {
+            let rows: Vec<Vec<Cell>> = (0..500)
+                .map(|_| {
+                    let x = next() % 2000;
+                    vec![Some(match next() % 5 {
+                        0 => format!("{x}a"),
+                        1 => ["NaN", "inf", "-inf", "1e400", "-0", " 7 ", "1e-400"][(x % 7) as usize].into(),
+                        _ => x.to_string(),
+                    })]
+                })
+                .collect();
+            assert_eq!(sort_order(&rows, 0, false).len(), 500);
+        }
+    }
+
+    /// 超过 2^53 的相邻大整数按原文精确比较;写法不同但数值相同的仍算相等。
+    #[test]
+    fn sort_large_adjacent_integers_exactly() {
+        assert_eq!(
+            sorted(&["9007199254740993", "9007199254740992", "9007199254740994", "-9007199254740993", "-9007199254740992"], false),
+            ["-9007199254740993", "-9007199254740992", "9007199254740992", "9007199254740993", "9007199254740994"]
+        );
+        assert_eq!(compare_cells("9007199254740993", "9007199254740993.0"), Ordering::Equal);
+        assert_eq!(compare_cells("9007199254740993", "9.007199254740992e15"), Ordering::Greater);
+        for (a, b) in [("1.0", "1"), ("100", "1e2"), ("0.5", ".50"), ("-0", "0"), ("0012", "12"), ("+3", "3")] {
+            assert_eq!(compare_cells(a, b), Ordering::Equal, "{a} {b}");
+        }
+        assert_eq!(compare_cells("0.10000000000000000001", "0.1"), Ordering::Greater);
+        assert_eq!(compare_cells("1e400", "inf"), Ordering::Less);
+    }
+
+    /// 数字(含前后空白、科学计数)按数值排在前,文本与 NaN 按字典序在后,NULL 最后。
+    #[test]
+    fn sort_order_groups_numbers_text_null() {
         let vals = ["10", " 2 ", "abc", "", "1e3", "-5", "0010", "b", "  ", "3.5", "NaN", "Ab"];
         let rows: Vec<Vec<Cell>> = vals.iter().map(|v| vec![Some(v.to_string())]).chain([vec![None]]).collect();
-        for desc in [false, true] {
-            let mut expected: Vec<usize> = (0..rows.len()).collect();
-            expected.sort_by(|&a, &b| match (&rows[a][0], &rows[b][0]) {
-                (None, None) => Ordering::Equal,
-                (None, _) => Ordering::Greater,
-                (_, None) => Ordering::Less,
-                (Some(x), Some(y)) => {
-                    let o = compare_cells(x, y);
-                    if desc { o.reverse() } else { o }
-                }
-            });
-            assert_eq!(sort_order(&rows, 0, desc), expected, "desc={desc}");
-        }
+        assert_eq!(sort_order(&rows, 0, false), [5, 1, 9, 0, 6, 4, 3, 8, 11, 10, 2, 7, 12]);
+        assert_eq!(sort_order(&rows, 0, true), [7, 2, 10, 11, 8, 3, 4, 0, 6, 9, 1, 5, 12]);
     }
 
     fn s(v: &str) -> Cell {

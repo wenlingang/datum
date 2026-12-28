@@ -4,6 +4,7 @@ use crate::exec::{self, Run};
 use rust_i18n::t;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -83,6 +84,10 @@ async fn column_type(
 /// 连接表只在查找时短暂加锁(同步锁、不跨 await),一条连接上的慢查询不挡别的连接。
 pub struct PgConn {
     session: Mutex<Client>,
+    /// 用户会话的服务器进程号:读满行数上限时在辅助会话上核对并取消它的语句(见 `pg::row_cap`)
+    pub(super) session_pid: i32,
+    /// 用户会话可能停在事务里(跑过带 BEGIN / START 的语句):带行数上限的查询执行前才去问一次服务器
+    maybe_txn: AtomicBool,
     /// 用户会话的取消令牌:停止时按协议另开一条短连接发取消,不占任何会话
     cancel: CancelToken,
     /// 最近一次占着用户会话的执行(见 [`crate::exec`]);停止时持着它发取消,换人要等取消送达
@@ -256,10 +261,13 @@ impl PgPool {
         let client = dial(config, target, ssl).await.map_err(|e| {
             AppError::new(ErrorKind::Connection, t!("core.err.connect_failed", db = "PostgreSQL")).with_detail(e)
         })?;
+        let session_pid = backend_pid(&client).await?;
         let conn = PgConn {
             cancel: client.cancel_token(),
             holder: Mutex::new(None),
             session: Mutex::new(client),
+            session_pid,
+            maybe_txn: AtomicBool::new(false),
             aux: Mutex::new(None),
             config: config.clone(),
             ssl,
@@ -307,6 +315,19 @@ impl PgPool {
 
     pub async fn is_connected(&self, id: &str) -> bool {
         self.conns.lock().unwrap().contains_key(id)
+    }
+
+    /// 把 `from` 名下的会话挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        let mut conns = self.conns.lock().unwrap();
+        if let Some(c) = conns.remove(from) {
+            conns.insert(to.to_string(), c);
+        }
+    }
+
+    /// 立即移除连接,不等手上的语句:之后的请求都报「未连接」。
+    pub(crate) fn detach(&self, id: &str) {
+        self.conns.lock().unwrap().remove(id);
     }
 
     /// 断开并移除缓存的连接(不存在时静默)。两条会话的 Client 随最后一个引用释放,
@@ -435,7 +456,7 @@ impl PgPool {
 
     /// 同 query,但结果行数不超过 max_rows(None = 不限)。
     /// 用 simple_query_raw 流式消费:超出上限的行原样丢弃,峰值内存 O(max_rows)。
-    /// (简单协议服务器仍会发送全部行,网络传输不可省;省的是物化与转换。)
+    /// 确定只读的单条查询读满上限后提前结束,不收完整张表(见 `pg::row_cap`);其余语句照旧读完。
     pub async fn query_capped(
         &self,
         id: &str,
@@ -445,7 +466,7 @@ impl PgPool {
         let conn = self.get(id)?;
         let client = conn.session().await?;
         let r = async {
-            run_capped(&client, sql, max_rows).await
+            conn.run_user_query(&client, sql, max_rows).await
         }
         .await;
         lost_if_closed(&client, r)
@@ -478,7 +499,7 @@ impl PgPool {
         let conn = self.get(id)?;
         let client = conn.session().await?;
         let r = async {
-            run_read_only(&client, sql, max_rows, timeout_ms, Some(&conn.holder)).await
+            run_read_only(&client, sql, max_rows, timeout_ms, Some(&conn)).await
         }
         .await;
         lost_if_closed(&client, r)
@@ -584,6 +605,34 @@ impl PgPool {
 }
 
 impl PgConn {
+    /// 用户会话上执行编辑器的语句(调用方持有会话锁)。
+    async fn run_user_query(&self, client: &Client, sql: &str, max_rows: Option<u32>) -> AppResult<QueryResult> {
+        if let Some(cap) = max_rows.filter(|_| crate::sql::row_cap::can_stop_early(sql)) {
+            let in_txn = if self.maybe_txn.load(Ordering::Relaxed) {
+                match in_transaction(client).await {
+                    Ok(v) => {
+                        self.maybe_txn.store(v, Ordering::Relaxed);
+                        v
+                    }
+                    // 事务已出错:照常执行,由服务器报错
+                    Err(_) => return run_capped(client, sql, max_rows).await,
+                }
+            } else {
+                false
+            };
+            return if in_txn {
+                super::row_cap::run_cursor(self, client, sql, cap).await
+            } else {
+                super::row_cap::run_cancelling(self, client, sql, cap).await
+            };
+        }
+        let lower = sql.to_ascii_lowercase();
+        if lower.contains("begin") || lower.contains("start") {
+            self.maybe_txn.store(true, Ordering::Relaxed);
+        }
+        run_capped(client, sql, max_rows).await
+    }
+
     /// 拿到用户会话(持有锁);已断开时直接报「连接已断开」—— 不悄悄换新会话,事务、临时表丢了用户要知道。
     async fn session(&self) -> AppResult<tokio::sync::MutexGuard<'_, Client>> {
         let run = exec::current();
@@ -622,7 +671,7 @@ impl PgConn {
     }
 
     /// 拿到辅助会话(没建或已断开时先建),返回时持有它的锁,保证 Some。
-    async fn aux(&self) -> AppResult<tokio::sync::MutexGuard<'_, Option<Client>>> {
+    pub(super) async fn aux(&self) -> AppResult<tokio::sync::MutexGuard<'_, Option<Client>>> {
         let mut aux = self.aux.lock().await;
         if aux.as_ref().is_none_or(|c| c.is_closed()) {
             let client = dial(&self.config, &self.target, self.ssl).await.map_err(|e| {
@@ -676,6 +725,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SharedStream<S> {
     }
 }
 
+async fn backend_pid(client: &Client) -> AppResult<i32> {
+    let r = run_capped(client, "SELECT pg_backend_pid()", Some(1)).await?;
+    r.rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.as_deref())
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.connect_failed", db = "PostgreSQL")))
+}
+
 /// 会话当前是否处在事务块里(`BEGIN` 之后、提交 / 回滚之前)。
 /// 事务块里的语句,其开始时间晚于事务开始时间;不在事务块时每条语句自成事务,两者相等。
 /// 事务已出错时这条查询本身会失败,报「先 ROLLBACK」。
@@ -705,8 +764,11 @@ async fn run_read_only(
     sql: &str,
     max_rows: Option<u32>,
     timeout_ms: Option<u32>,
-    holder: Option<&exec::Holder>,
+    user: Option<&PgConn>,
 ) -> AppResult<QueryResult> {
+    // 用户会话上确定只读的单条查询,读满上限就提前结束(见 `pg::row_cap`)
+    let early = user.zip(max_rows).filter(|_| crate::sql::row_cap::can_stop_early(sql));
+    let holder = user.map(|c| &c.holder);
     // 切只读与恢复期间不接受停止:取消打在这些语句上会让会话留在只读、或让用户的事务进入出错状态
     if let Some(h) = holder {
         exec::release(h).await;
@@ -722,7 +784,13 @@ async fn run_read_only(
             None,
         )
         .await?;
-        let result = exec::stoppable(holder, run_capped(client, sql, max_rows)).await;
+        let result = exec::stoppable(holder, async {
+            match early {
+                Some((conn, cap)) => super::row_cap::run_cursor(conn, client, sql, cap).await,
+                None => run_capped(client, sql, max_rows).await,
+            }
+        })
+        .await;
         // 语句出错时保存点之后的部分已中止,回到保存点即恢复;语句里若结束了事务,保存点已不在,
         // 这一步会失败,再单独恢复会话设置
         let restored = client
@@ -734,7 +802,13 @@ async fn run_read_only(
         return result;
     }
     run_capped(client, &format!("SET default_transaction_read_only = on{timeout}"), None).await?;
-    let result = exec::stoppable(holder, run_capped(client, sql, max_rows)).await;
+    let result = exec::stoppable(holder, async {
+        match early {
+            Some((conn, cap)) => super::row_cap::run_cancelling(conn, client, sql, cap).await,
+            None => run_capped(client, sql, max_rows).await,
+        }
+    })
+    .await;
     // 语句可能留下中止或未结束的事务(如以 BEGIN 开头),先回滚再恢复,否则 RESET 会因事务已中止而失败
     let _ = client.batch_execute("ROLLBACK").await;
     reset_session(client, timeout_ms.is_some()).await?;
@@ -763,52 +837,71 @@ fn lost_if_closed<T>(client: &Client, r: AppResult<T>) -> AppResult<T> {
     }
 }
 
+/// 收集简单协议的返回:行数超过上限的部分只计数、不存。
+pub(super) struct Capped {
+    cap: usize,
+    seen: usize,
+    columns: Vec<String>,
+    rows: Vec<Vec<Option<String>>>,
+    affected: Option<u64>,
+}
+
+impl Capped {
+    pub(super) fn new(max_rows: Option<u32>) -> Self {
+        let cap = max_rows.map(|n| n as usize).unwrap_or(usize::MAX);
+        Self { cap, seen: 0, columns: vec![], rows: vec![], affected: None }
+    }
+
+    pub(super) fn push(&mut self, m: SimpleQueryMessage) {
+        match m {
+            // 列名以 RowDescription 为准:0 行结果也有它,空表才能渲染出表头
+            SimpleQueryMessage::RowDescription(cols) => {
+                if self.columns.is_empty() {
+                    self.columns = cols.iter().map(|c| c.name().to_string()).collect();
+                }
+            }
+            SimpleQueryMessage::Row(r) => {
+                if self.columns.is_empty() {
+                    self.columns = r.columns().iter().map(|c| c.name().to_string()).collect();
+                }
+                self.seen += 1;
+                if self.rows.len() < self.cap {
+                    self.rows.push((0..r.len()).map(|i| r.get(i).map(|s| s.to_string())).collect());
+                }
+            }
+            SimpleQueryMessage::CommandComplete(n) => self.affected = Some(n),
+            _ => {}
+        }
+    }
+
+    /// 服务器给的行已经超过上限。
+    pub(super) fn exceeded(&self) -> bool {
+        self.seen > self.cap
+    }
+
+    pub(super) fn finish(self) -> QueryResult {
+        QueryResult { columns: self.columns, rows: self.rows, affected: self.affected }
+    }
+
+    /// 中途停下:总行数不知道。
+    pub(super) fn stopped(self) -> QueryResult {
+        QueryResult { affected: None, ..self.finish() }
+    }
+}
+
 /// 在已拿到的连接上执行 SQL(调用方持有连接锁)。
 pub(crate) async fn run_capped(client: &Client, sql: &str, max_rows: Option<u32>) -> AppResult<QueryResult> {
     use futures_util::StreamExt;
-    {
-        let stream = client.simple_query_raw(sql).await.map_err(|e| {
-            AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(describe(&e))
-        })?;
-        let mut stream = std::pin::pin!(stream);
-
-        let cap = max_rows.map(|n| n as usize).unwrap_or(usize::MAX);
-        let mut columns: Vec<String> = vec![];
-        let mut rows: Vec<Vec<Option<String>>> = vec![];
-        let mut affected: Option<u64> = None;
-        while let Some(m) = stream.next().await {
-            let m = m.map_err(|e| {
-                AppError::new(ErrorKind::Query, t!("core.err.query_failed"))
-                    .with_detail(describe(&e))
-            })?;
-            match m {
-                // 列名以 RowDescription 为准:0 行结果也有它,空表才能渲染出表头
-                SimpleQueryMessage::RowDescription(cols) => {
-                    if columns.is_empty() {
-                        columns = cols.iter().map(|c| c.name().to_string()).collect();
-                    }
-                }
-                SimpleQueryMessage::Row(r) => {
-                    if columns.is_empty() {
-                        columns = r.columns().iter().map(|c| c.name().to_string()).collect();
-                    }
-                    if rows.len() < cap {
-                        let row = (0..r.len())
-                            .map(|i| r.get(i).map(|s| s.to_string()))
-                            .collect();
-                        rows.push(row);
-                    }
-                }
-                SimpleQueryMessage::CommandComplete(n) => affected = Some(n),
-                _ => {}
-            }
-        }
-        Ok(QueryResult {
-            columns,
-            rows,
-            affected,
-        })
+    let failed = |e: tokio_postgres::Error| {
+        AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(describe(&e))
+    };
+    let stream = client.simple_query_raw(sql).await.map_err(failed)?;
+    let mut stream = std::pin::pin!(stream);
+    let mut out = Capped::new(max_rows);
+    while let Some(m) = stream.next().await {
+        out.push(m.map_err(failed)?);
     }
+    Ok(out.finish())
 }
 
 #[cfg(test)]
@@ -961,11 +1054,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn empty_password_respects_dbname() {
+        let port = test_config().get_ports().first().copied().unwrap_or(5432);
         let admin = PgPool::default();
         let mut admin_cfg = Config::new();
         admin_cfg
             .host("127.0.0.1")
-            .port(5432)
+            .port(port)
             .user("postgres")
             .dbname("postgres")
             .password("");
@@ -985,7 +1079,7 @@ mod tests {
         let pool = PgPool::default();
         let mut cfg = Config::new();
         cfg.host("127.0.0.1")
-            .port(5432)
+            .port(port)
             .user("postgres")
             .dbname("dbstudio_dbname_test")
             .password("");

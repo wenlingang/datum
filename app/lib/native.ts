@@ -121,7 +121,7 @@ async function withHostTrust<T>(run: () => Promise<T>): Promise<T> {
 export const store = {
   connections: () => Store.connections() as Connection[],
   saveConnection: (conn: Connection, password: string | null) =>
-    Store.saveConnection(conn, password) as Connection,
+    Store.saveConnection(conn, password) as Connection & { sessionChanged: boolean },
   deleteConnection: (id: string) => Store.deleteConnection(id),
   switchDatabase: (id: string, database: string) => Store.switchDatabase(id, database) as Connection,
   testConnection: (conn: Connection, password: string | null) =>
@@ -335,6 +335,8 @@ export const sql = {
   analyze: (doc: string, strict = false) => Sql.analyze(doc, strict) as RiskFinding[],
   /** MySQL:另把改表结构的语句列出(带 schemaChange / assessOnly),执行前评估锁表与重建风险 */
   analyzeMysql: (doc: string, strict = false) => Sql.analyzeMysql(doc, strict) as RiskFinding[],
+  /** 整份脚本从严审查(导入到 prod 前),后台线程上算,不冻界面 */
+  reviewScript: async (doc: string, kind: DbKind) => (await Sql.reviewScript(doc, kind === "mysql")) as RiskFinding[],
   analyzeRedis: (cmd: string, strict: boolean) => Sql.analyzeRedis(cmd, strict) as RiskFinding[],
   analyzeLua: (script: string) => Sql.analyzeLua(script) as TabTypes.LuaAnalysis,
   keySlots: (keys: string[]) => Sql.keySlots(keys) as TabTypes.LuaSlotCheck,
@@ -505,6 +507,30 @@ type GridCell = string | null;
 const sentSchemas = new Map<string, { tables: string[]; columns: ColumnsByTable | null; fks: ForeignKey[] | null; rev: number }>();
 let schemaRev = 0;
 
+/** 各份列结构的表名(小写 + 是否只含字母数字下划线),按引用缓存。 */
+const tableNames = new WeakMap<ColumnsByTable, { name: string; lower: string; plain: boolean }[]>();
+
+/** 只留语句里提到过名字的表。取值 / JSON 键名位置只会用到语句引用的表,
+ *  不必每敲一个字都把整库列结构传给原生侧再解析一遍。 */
+export function mentionedTables(text: string, columns: ColumnsByTable): ColumnsByTable {
+  let names = tableNames.get(columns);
+  if (!names) {
+    names = Object.keys(columns).map((name) => {
+      const lower = name.toLowerCase();
+      return { name, lower, plain: /^[a-z0-9_]+$/.test(lower) };
+    });
+    tableNames.set(columns, names);
+  }
+  // 名字里的引号在 SQL 里写成两个
+  const lowerText = text.toLowerCase().replaceAll('""', '"').replaceAll("``", "`");
+  const words = new Set(lowerText.match(/[a-z0-9_]+/g) ?? []);
+  const out: ColumnsByTable = {};
+  for (const { name, lower, plain } of names) {
+    if (plain ? words.has(lower) : lowerText.includes(lower)) out[name] = columns[name];
+  }
+  return out;
+}
+
 export const grid = {
   classifyCell: (value: GridCell, dataType: string | null) =>
     Grid.classifyCell(value, dataType) as TabTypes.CellStyle,
@@ -556,10 +582,13 @@ export const grid = {
   ) => Grid.filteredPageSql(table, page, pageSize, kind, sortCol, desc, filters, conj, types) as string,
   /** 光标是否在某列的取值位置(`col = '…`、`col IN (…`)。 */
   valueContext: (text: string, caret: number, columns: ColumnsByTable | null) =>
-    Grid.valueContext(text, caret, columns) as ValueContext | null,
+    Grid.valueContext(text, caret, columns && mentionedTables(text, columns)) as ValueContext | null,
   /** 光标是否在 JSON 列的键名位置(`col->'…`)。 */
   jsonKeyContext: (text: string, caret: number, columns: ColumnsByTable | null) =>
-    Grid.jsonKeyContext(text, caret, columns) as TabTypes.JsonKeyContext | null,
+    // 没有 `->` 就不可能在键名位置
+    (columns && text.includes("->")
+      ? Grid.jsonKeyContext(text, caret, mentionedTables(text, columns))
+      : null) as TabTypes.JsonKeyContext | null,
   /** 无损解析 JSON(保留键顺序与数字原文);失败给出位置与原因。 */
   jsonParse: (text: string) => Grid.jsonParse(text) as TabTypes.JsonParse,
   /** 以 `{` / `[` 开头且能解析:没有列类型时据此判断是否 JSON 文档。 */

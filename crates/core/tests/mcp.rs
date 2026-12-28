@@ -348,3 +348,31 @@ fn mcp_end_to_end_over_http() {
     rt.shutdown_background();
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// SQLite 只有一条连接:用户开着事务时 MCP 不写入(否则会跟着用户的回滚一起消失);事务结束后照常。
+#[test]
+fn sqlite_write_is_refused_while_user_transaction_is_open() {
+    let dir = temp_dir();
+    let st = Arc::new(AppState::new(dir.clone()));
+    let c = sqlite(&dir, "dev", Env::Local, McpAccess::AutoWrite);
+    let id = c.id.clone();
+    commands::save_connection(&st, c, Some(String::new())).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let port = free_port();
+    start(&rt, &st, port, Arc::new(Scripted { answer: true, seen: Mutex::default() }));
+    let mut client = handshake(port);
+    let user = |sql: &str| rt.block_on(datum_core::service::query(&st, &DbKind::Sqlite, &id, sql, None)).unwrap();
+    let insert = json!({ "connection": "dev", "sql": "INSERT INTO beans VALUES (3,'kona',1)" });
+
+    rt.block_on(datum_core::service::connect(&st, &DbKind::Sqlite, &id)).unwrap();
+    user("BEGIN");
+    let (err, text) = client.call("execute_sql", insert.clone());
+    assert!(err && text.contains("open transaction"), "{text}");
+    user("ROLLBACK");
+    assert!(commands::journal_list(&st, &id, &JournalFilter::default()).is_empty());
+    let (err, text) = client.call("execute_sql", insert);
+    assert!(!err, "{text}");
+    assert_eq!(user("SELECT count(*) FROM beans").rows[0][0].as_deref(), Some("3"));
+    rt.shutdown_background();
+    std::fs::remove_dir_all(dir).ok();
+}

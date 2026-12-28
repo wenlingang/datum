@@ -108,6 +108,69 @@ async fn long_query_does_not_block_runtime_or_other_databases() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// 慢查询占着连接时,表清单、表结构、列信息不用等它结束;停在事务里时看得到没提交的表。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_does_not_wait_for_slow_query() {
+    let (dir, st) = state();
+    let id = connect(&st, &dir, "a");
+    service::connect(&st, &LITE, &id).await.unwrap();
+    let running = {
+        let (st, id) = (st.clone(), id.clone());
+        tokio::spawn(async move { service::query(&st, &LITE, &id, ENDLESS, None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t0 = Instant::now();
+    let meta = async {
+        assert_eq!(service::list_objects(&st, &LITE, &id).await.unwrap(), ["t"]);
+        assert_eq!(service::table_detail(&st, &LITE, &id, "t").await.unwrap().columns.len(), 1);
+        assert!(service::fetch_columns(&st, &LITE, &id).await.unwrap().contains_key("t"));
+    };
+    let done = tokio::time::timeout(Duration::from_secs(5), meta).await;
+    println!("慢查询期间读元数据 {:?}", t0.elapsed());
+    assert!(service::cancel_query(&st, &LITE, &id).await.unwrap());
+    assert!(running.await.unwrap().is_err());
+    done.expect("元数据在等慢查询");
+
+    for sql in ["BEGIN", "CREATE TABLE fresh (a INTEGER, b TEXT)"] {
+        service::query(&st, &LITE, &id, sql, None).await.unwrap();
+    }
+    let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000) SELECT count(*) FROM c";
+    let (slow, detail) = tokio::join!(service::query(&st, &LITE, &id, slow, None), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        service::table_detail(&st, &LITE, &id, "fresh").await
+    });
+    slow.unwrap();
+    assert_eq!(detail.unwrap().columns.len(), 2, "事务里建的表要看得到");
+    service::query(&st, &LITE, &id, "COMMIT", None).await.unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// 慢查询占着连接时给临时表的删除做撤销准备:另开的连接看不到临时表,列要在用户会话上查,BLOB 才能原样插回。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undo_of_temp_table_keeps_blob_while_busy() {
+    let (dir, st) = state();
+    let id = connect(&st, &dir, "a");
+    let run = |sql: &'static str| service::query(&st, &LITE, &id, sql, None);
+    service::connect(&st, &LITE, &id).await.unwrap();
+    run("CREATE TEMP TABLE tmp (id INTEGER PRIMARY KEY, b BLOB)").await.unwrap();
+    run("INSERT INTO tmp VALUES (1, x'ff00fe')").await.unwrap();
+    let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000) SELECT count(*) FROM c";
+    let (slow, undo) = tokio::join!(run(slow), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        service::undo_prepare(&st, &LITE, &id, "DELETE FROM tmp WHERE id = 1").await
+    });
+    slow.unwrap();
+    let undo = undo.unwrap();
+    assert_eq!(undo.reason, None);
+    run("DELETE FROM tmp WHERE id = 1").await.unwrap();
+    for s in &undo.statements {
+        service::query(&st, &LITE, &id, s, None).await.unwrap();
+    }
+    let r = run("SELECT hex(b) FROM tmp").await.unwrap();
+    assert_eq!(r.rows, [[Some("FF00FE".to_string())]]);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// 同一个库上 A 在跑、B 在排队:停 B 立即结束且不执行,A 不受影响;停 A 照常中断。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_only_its_own_run() {

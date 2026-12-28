@@ -3,13 +3,14 @@
 
 use datum_core::ai::agent::{self, AgentEvent, ToolRunner};
 use datum_core::ai::chat::ChatMessage;
-use datum_core::ai::commands::{nl_samples, render_history, WireMessage, WirePart};
+use datum_core::ai::commands::{nl_samples, render_history, WireError, WireMessage, WirePart};
 use datum_core::ai::db_tools::{self, DbTools};
 use datum_core::ai::nl_filter::ColumnInfo;
 use datum_core::ai::provider;
 use datum_core::ai::settings::{Protocol, ProviderConfig};
 use datum_core::commands::{self, AppState};
 use datum_core::core::connection::{Connection, DbKind, Env, SslMode};
+use datum_core::core::repository::ConnectionRepo;
 use datum_core::mask::{ConnMask, MaskRepo, MaskSettings, Override};
 use datum_core::service;
 use std::sync::{Arc, Mutex};
@@ -225,7 +226,7 @@ async fn history_tables_are_masked_in_core() {
             role: "user".into(),
             content: String::new(),
             parts: vec![
-                WirePart::Text { text: "Executed:".into() },
+                WirePart::Text { text: "Executed:".into(), errors: vec![] },
                 table_part(vec![vec![Some(EMAIL.into()), Some("active".into())], vec![None, Some("vip".into())]]),
             ],
         },
@@ -240,18 +241,24 @@ async fn history_tables_are_masked_in_core() {
     assert_eq!(render_history(&st, None, wire)[1].content, "Executed:");
 }
 
+/// 把连接改成生产环境。直接改配置文件:走 `save_connection` 会把密码搬进系统钥匙串,
+/// 几个测试并行写同一个条目会撞上「已存在」。
+fn set_prod(st: &AppState) {
+    let repo = ConnectionRepo::new(&st.config_dir);
+    let mut all = repo.load().unwrap();
+    all[0].env = Env::Prod;
+    repo.save(&all).unwrap();
+}
+
 /// 生产库未允许发数据:历史里的结果表整段不发(与界面侧的判断一致,core 再兜一层)。
 #[tokio::test]
 async fn history_tables_dropped_for_prod_without_permission() {
     let st = state(None).await;
-    let mut conns = commands::list_connections(&st).unwrap();
-    let mut c = conns.remove(0);
-    c.env = Env::Prod;
-    commands::save_connection(&st, c, None).unwrap();
+    set_prod(&st);
     let wire = vec![WireMessage {
         role: "user".into(),
         content: String::new(),
-        parts: vec![WirePart::Text { text: "r".into() }, table_part(vec![vec![Some(EMAIL.into()), None]])],
+        parts: vec![WirePart::Text { text: "r".into(), errors: vec![] }, table_part(vec![vec![Some(EMAIL.into()), None]])],
     }];
     assert_eq!(render_history(&st, Some("crm"), wire)[0].content, "r");
 }
@@ -278,4 +285,38 @@ async fn distinct_values_skip_sensitive_columns() {
     let st2 = state(Some(false)).await;
     let email = service::distinct_values(&st2, &DbKind::Sqlite, "crm", "customers", "email", "TEXT").await.unwrap();
     assert_eq!(email.map(|v| v.len()), Some(2));
+}
+
+/// UNION 后一支是 `*`:结果列名来自第一支,看不出敏感,原值不能给模型。
+#[tokio::test]
+async fn union_star_branch_is_masked() {
+    let st = state(Some(true)).await;
+    let sql = "SELECT 0 AS a, 'x' AS b, 'x' AS c, 'x' AS d, 'x' AS e, 'x' AS f UNION ALL SELECT * FROM customers";
+    let out = runner(&st).run(db_tools::RUN_QUERY, &serde_json::json!({ "sql": sql })).await;
+    assert!(out.ok, "{}", out.for_model);
+    for raw in [EMAIL, PHONE, PASSWORD] {
+        assert!(!out.for_model.contains(raw), "模型看到了原值 {raw}:{}", out.for_model);
+    }
+}
+
+/// 进了对话的执行报错(卡片执行失败、「让 AI 修复」):遮罩开着、或生产库不允许发数据时去掉其中的值。
+#[tokio::test]
+async fn history_errors_are_redacted_in_core() {
+    let sql = "SELECT CAST(email AS integer) FROM customers";
+    let err = format!("invalid input syntax for type integer: \"{EMAIL}\"");
+    let wire: Vec<WireMessage> = serde_json::from_value(serde_json::json!([{
+        "role": "user",
+        "content": "",
+        "parts": [{ "text": format!("[executed] {sql}\nresult: ✗ failed: {err}"), "errors": [{ "text": err, "sql": sql }] }],
+    }]))
+    .unwrap();
+    let sent = |st: &AppState| render_history(st, Some("crm"), wire.clone())[0].content.clone();
+    let st = state(Some(true)).await;
+    assert_eq!(sent(&st), format!("[executed] {sql}\nresult: ✗ failed: invalid input syntax for type integer: \"…\""));
+    // 遮罩关着的本地库照常发原文
+    let off = state(Some(false)).await;
+    assert!(sent(&off).contains(EMAIL));
+    // 生产库没允许发数据:遮罩关着也去掉
+    set_prod(&off);
+    assert!(!sent(&off).contains(EMAIL));
 }

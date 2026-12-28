@@ -5,7 +5,7 @@
 
 use crate::ai::agent::ToolRunner;
 use crate::ai::db_tools::{self, DbTools};
-use crate::core::connection::{Connection, McpAccess};
+use crate::core::connection::{Connection, DbKind, McpAccess};
 use crate::core::journal::JournalEntry;
 use crate::service;
 use crate::sql::risk::{analyze_sql, changes_session_state, is_single_read, statement_count, RiskLevel};
@@ -302,6 +302,13 @@ impl Tools<'_> {
         if let Err(e) = self.ensure_connected(conn).await {
             return e;
         }
+        // SQLite 只有一条连接:用户的事务没结束时写入会混进去,先于确认就拒绝
+        if conn.kind == DbKind::Sqlite {
+            let id = conn.id.clone();
+            if let Err(e) = self.state.sqlite_pool.blocking(move |p| p.ensure_no_txn(&id)).await {
+                return err(e.display());
+            }
+        }
         let risks: Vec<RiskItem> = analyze_sql(&stmt)
             .into_iter()
             .map(|f| RiskItem { level: if f.level == RiskLevel::Danger { "danger" } else { "warning" }, kind: f.kind })
@@ -334,7 +341,12 @@ impl Tools<'_> {
             return e;
         }
         let started = std::time::Instant::now();
-        let result = service::query_meta(self.state, &conn.kind, &conn.id, &stmt, Some(WRITE_ROWS)).await;
+        let result = if conn.kind == DbKind::Sqlite {
+            let (id, sql) = (conn.id.clone(), stmt.clone());
+            self.state.sqlite_pool.blocking(move |p| p.query_no_txn(&id, &sql, Some(WRITE_ROWS))).await
+        } else {
+            service::query_meta(self.state, &conn.kind, &conn.id, &stmt, Some(WRITE_ROWS)).await
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let mut entry = JournalEntry {
             conn_id: conn.id.clone(),

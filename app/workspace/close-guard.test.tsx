@@ -1,6 +1,7 @@
 // 关闭 tab / 退出应用 / 删除连接前的确认:语句还在执行、有未提交的暂存修改。
 // 夹具同 task-notify.test.tsx(连接 c-s 是真实的 SQLite,有一张表 t)。
 
+import { Store } from "datum/native";
 import { expect, open, test, type App } from "nsh/test";
 
 const desktop = { platform: "macos", width: 1280, height: 800, locale: "en-US" } as const;
@@ -9,6 +10,8 @@ const T = { timeout: 15_000 };
 const SLOW_SQL = "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 60000000) SELECT count(*) FROM r";
 
 async function openQuery(sql: string): Promise<App> {
+  // 之前的测试留下的标签页会在启动时恢复:先清掉,只剩这里新开的一个
+  Store.saveSession({ version: 1, tabs: [], active: {}, activeConn: null });
   const app = await open("../App.tsx", desktop);
   await app.press("id:rail-c-s");
   await app.waitFor("id:table-list >> label:t", T);

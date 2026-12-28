@@ -5,6 +5,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::Connection as SqliteConn;
 use rust_i18n::t;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,9 @@ use std::time::{Duration, Instant};
 /// 另存一个可跨线程使用的中断句柄,停止查询时不用拿连接锁。
 struct Entry {
     conn: Mutex<SqliteConn>,
+    path: String,
+    /// 连接上次用完时停在用户开的事务里:别的连接看不到没提交的改动
+    in_txn: AtomicBool,
     interrupt: rusqlite::InterruptHandle,
     /// 最近一次占着连接的执行(见 [`crate::exec`]);停止时持着它发中断,换人要等中断发完
     holder: Mutex<Option<Arc<Run>>>,
@@ -80,6 +84,14 @@ pub fn test_connect(path: &str) -> AppResult<()> {
     })
 }
 
+fn no_txn(conn: &SqliteConn) -> AppResult<()> {
+    if conn.is_autocommit() {
+        Ok(())
+    } else {
+        Err(AppError::new(ErrorKind::Query, t!("core.err.sqlite_txn_open")))
+    }
+}
+
 impl SqlitePool {
     /// 打开(或创建)指定路径的 SQLite 文件并缓存到 id。
     pub fn connect(&self, id: &str, path: &str) -> AppResult<()> {
@@ -91,7 +103,16 @@ impl SqlitePool {
         self.conns
             .lock()
             .unwrap()
-            .insert(id.to_string(), Arc::new(Entry { conn: Mutex::new(conn), interrupt, holder: Mutex::new(None) }));
+            .insert(
+                id.to_string(),
+                Arc::new(Entry {
+                    conn: Mutex::new(conn),
+                    path: path.to_string(),
+                    in_txn: AtomicBool::new(false),
+                    interrupt,
+                    holder: Mutex::new(None),
+                }),
+            );
         Ok(())
     }
 
@@ -177,17 +198,57 @@ impl SqlitePool {
         self.conns.lock().unwrap().remove(id);
     }
 
+    /// 把 `from` 名下的连接挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        let mut conns = self.conns.lock().unwrap();
+        if let Some(c) = conns.remove(from) {
+            conns.insert(to.to_string(), c);
+        }
+    }
+
     /// 持有连接锁执行一段同步操作(读结构 + 执行要在同一把锁里完成,中间插不进别的请求)。
     pub fn with_conn<R>(&self, id: &str, f: impl FnOnce(&SqliteConn) -> AppResult<R>) -> AppResult<R> {
         let entry = self.entry(id)?;
         let conn = entry.lock()?;
-        f(&conn)
+        let r = f(&conn);
+        entry.in_txn.store(!conn.is_autocommit(), Ordering::Relaxed);
+        r
     }
 
     pub(crate) fn with_conn_mut<R>(&self, id: &str, f: impl FnOnce(&mut SqliteConn) -> AppResult<R>) -> AppResult<R> {
         let entry = self.entry(id)?;
         let mut conn = entry.lock()?;
-        f(&mut conn)
+        let r = f(&mut conn);
+        entry.in_txn.store(!conn.is_autocommit(), Ordering::Relaxed);
+        r
+    }
+
+    /// 读元数据(表清单、表结构、补全取样):连接空闲就用它;正忙着跑别的语句时另开一条只读连接去读,
+    /// 不排在慢查询后面。停在事务里、另开的连接读不了(内存库、文件被独占、临时表……)时照旧等连接空出来。
+    fn with_meta<R>(&self, id: &str, f: impl Fn(&mut SqliteConn) -> AppResult<R>) -> AppResult<R> {
+        let entry = self.entry(id)?;
+        let busy = matches!(entry.conn.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        if busy && !entry.in_txn.load(Ordering::Relaxed) && std::path::Path::new(&entry.path).is_file() {
+            use rusqlite::OpenFlags;
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            if let Ok(mut meta) = SqliteConn::open_with_flags(&entry.path, flags) {
+                let _ = meta.busy_timeout(META_BUSY_WAIT);
+                if let Ok(r) = f(&mut meta) {
+                    return Ok(r);
+                }
+            }
+        }
+        self.with_conn_mut(id, f)
+    }
+
+    /// 元数据查询,见 [`Self::with_meta`]。
+    pub fn query_meta(&self, id: &str, sql: &str) -> AppResult<QueryResult> {
+        self.with_meta(id, |conn| run_capped(conn, sql, None))
+    }
+
+    /// 同 [`Self::query_meta`],只读 + 限时(补全取样)。
+    pub fn query_meta_read_only(&self, id: &str, sql: &str, max_rows: Option<u32>, timeout_ms: Option<u32>) -> AppResult<QueryResult> {
+        self.with_meta(id, |conn| read_only(conn, sql, max_rows, timeout_ms))
     }
 
     /// 连接上会被脚本改动、需要在出错后恢复的设置(编辑器多语句执行前记下)。
@@ -279,6 +340,19 @@ impl SqlitePool {
         self.with_conn(id, |conn| run_capped(conn, sql, max_rows))
     }
 
+    /// 用户开着的事务还没提交时报错:MCP 的写入和用户共用这条连接,混进去会跟着用户的回滚一起消失。
+    pub fn ensure_no_txn(&self, id: &str) -> AppResult<()> {
+        self.with_conn(id, no_txn)
+    }
+
+    /// 同 [`Self::query_capped`],连接停在事务里时不执行、报错(检查与执行在同一把锁里)。
+    pub fn query_no_txn(&self, id: &str, sql: &str, max_rows: Option<u32>) -> AppResult<QueryResult> {
+        self.with_conn(id, |conn| {
+            no_txn(conn)?;
+            run_capped(conn, sql, max_rows)
+        })
+    }
+
     /// 只读执行:query_only 开启、执行、关闭三步在同一把锁里完成,
     /// 期间同一连接上的其他请求插不进来。
     pub fn query_read_only(
@@ -325,6 +399,9 @@ impl SqlitePool {
         })
     }
 }
+
+/// 另开的元数据连接遇到文件被锁时最多等多久,之后退回去等主连接。
+const META_BUSY_WAIT: Duration = Duration::from_millis(100);
 
 /// 进度回调的检查间隔(虚拟机指令数):足够细,超时后很快停下;又不至于拖慢查询。
 const PROGRESS_OPS: i32 = 10_000;

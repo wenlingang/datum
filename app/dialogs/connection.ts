@@ -29,7 +29,13 @@ export interface ConnDraft {
   sshProxyJump: string;
   /** MCP 访问档位 */
   mcpAccess: McpAccess;
+  /** 切换类型时记下离开的那个类型填的值,切回来原样恢复 */
+  memo?: Partial<Record<DbKind, KindFields>>;
+  /** 切到 SQLite(只能是本地)之前选的环境 */
+  netEnv?: Env;
 }
+
+type KindFields = Pick<ConnDraft, "port" | "user" | "database">;
 
 const NO_SSH = {
   ssh: false,
@@ -122,12 +128,37 @@ export function kindDefaults(kind: DbKind): { port: string; user: string; databa
   return kind === "sqlite" ? { port: "", user: "", database: "" } : KIND_DEFAULTS[kind];
 }
 
-/** 切换类型:按类型填入惯用默认值(SQLite 只能是本地)。Redis 保留已填的用户名。 */
+/** 切换类型:切回填过的类型时恢复原来的值;没填过的按类型填惯用默认值,用户改过的端口、用户、库名保留
+ *  (SQLite 只能是本地,切走再切回来环境也恢复)。Redis 保留已填的用户名,库名只认数字。 */
 export function withKind(d: ConnDraft, kind: DbKind): ConnDraft {
-  if (kind === "sqlite") return { ...d, kind, env: "local" };
+  if (kind === d.kind) return d;
+  const memo = { ...d.memo, [d.kind]: { port: d.port, user: d.user, database: d.database } };
+  if (kind === "sqlite") return { ...d, kind, env: "local", memo, netEnv: d.env };
+  const env = d.kind === "sqlite" ? (d.netEnv ?? d.env) : d.env;
+  const back = memo[kind];
+  if (back) return { ...d, kind, env, memo, ...back };
   const def = KIND_DEFAULTS[kind];
-  return { ...d, kind, port: def.port, user: kind === "redis" ? d.user : def.user, database: def.database };
+  const pick = (f: keyof KindFields) =>
+    d[f].trim() === "" || Object.values(KIND_DEFAULTS).some((x) => x[f] === d[f]) ? def[f] : d[f];
+  const keepDb = kind === "redis" ? /^\d+$/.test(d.database.trim()) : d.kind !== "redis";
+  return {
+    ...d,
+    kind,
+    env,
+    memo,
+    port: pick("port"),
+    user: kind === "redis" ? d.user : pick("user"),
+    database: keepDb ? pick("database") : def.database,
+  };
 }
+
+/** 影响「能不能连上」的字段:改了其中任何一个,之前的测试结果就作废。 */
+const TESTED: readonly (keyof ConnDraft)[] = [
+  "kind", "ssl", "host", "port", "user", "password", "database", "filePath",
+  "ssh", "sshHost", "sshPort", "sshUser", "sshAuth", "sshKeyPath", "sshSecret", "sshProxyJump",
+];
+
+export const testOutdated = (prev: ConnDraft, next: ConnDraft): boolean => TESTED.some((k) => prev[k] !== next[k]);
 
 /** 端口文本 → 端口号;留空 = 0(按类型默认端口),非法也是 0 —— 保存前由 [`fieldErrors`] 拦下。 */
 const parsePort = (v: string): number => {
