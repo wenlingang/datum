@@ -137,11 +137,12 @@ function DbMenuItems(props: { kind: DbKind; db: string }) {
 
 /** 连接竖轨:每个连接一个中性方块 + 放大的数据库标志(靠标志轮廓认类型,不按库上色),
  *  右下角环境色点(环境色与状态色是两组色相);断开时标志调暗、右上角加 circle-alert 图标;跟在后面的「+」新建连接。
- *  连接多了只滚图标列表,「+」在滚动区外面,不会被滚走。 */
+ *  连接多了只滚图标列表,「+」在滚动区外面,不会被滚走。
+ *  滚动内容底部留 4px:色点伸出图标 3px,不留就会被滚动区裁掉半个。 */
 function Rail() {
   return (
     <View class="w-12 shrink-0 items-center bg-rail" testID="conn-rail">
-      <Scroll class="min-h-0 shrink self-stretch" contentClass="items-center gap-1.5 pt-2">
+      <Scroll class="min-h-0 shrink self-stretch" contentClass="items-center gap-1.5 pt-2 pb-1">
         <Each of={conns.list()} key={(c) => c.id}>
           {(c) => {
             const active = () => conns.activeId() === c().id;

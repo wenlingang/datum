@@ -5,7 +5,7 @@
 //   mkdir -p testing/demo/out
 //   DATUM_CONFIG_DIR="$D" nsh test testing/demo/screenshots.test.tsx --target macos
 //   testing/demo/publish.sh        # 原图在 testing/demo/out/,缩放 / 裁剪后放进 docs/screenshots/
-// 窗口取 1440×922(1600×1025 的同比例):真机窗口不能超出屏幕,1600×1025 在 14 寸 MacBook 上会被截掉。
+// 窗口取 1200×800:nsh 0.10.1 的真实窗口不按 width / height 开,总是 1200×800,publish.sh 的裁剪坐标按它量。
 // 只用 make-demo.sh 生成的临时配置目录:演示库是临时的 roastery.db,PG / MySQL / Redis 连接指向
 // 本机不常用的端口,由 make-demo-servers.sh 在这些端口上起演示库(不起时连不上,前五张截图不受影响);
 // 不配置 AI 服务商,不会调用真实 AI。每张新截图最好用新的配置目录单独跑(--filter),免得恢复出别的标签。
@@ -21,8 +21,8 @@ const T = { timeout: 20_000 };
 async function start(scheme: "light" | "dark"): Promise<App> {
   const app = await open("../../App.tsx", {
     platform: "macos",
-    width: 1440,
-    height: 922,
+    width: 1200,
+    height: 800,
     colorScheme: scheme,
     locale: "en-US",
   });
