@@ -36,8 +36,6 @@ pub struct AppState {
     pub transfers: crate::transfer::run::Jobs,
     /// 已连接的 SSH 隧道(按连接 id)
     pub tunnels: crate::ssh::TunnelPool,
-    /// 各连接最近一次加载的整库列信息(遮罩用,见 [`crate::mask::Policy::tables`])
-    pub(crate) columns: Mutex<std::collections::HashMap<String, std::sync::Arc<crate::schema::ColumnsByTable>>>,
     /// 各连接的配置版本:影响会话的配置一改就 +1,按旧配置建的会话不再采用(见 [`crate::service::connect`])
     pub(crate) conn_epochs: Mutex<std::collections::HashMap<String, u64>>,
 }
@@ -62,7 +60,6 @@ impl AppState {
             transfers: Default::default(),
             tunnels: Default::default(),
             conn_epochs: Default::default(),
-            columns: Default::default(),
         }
     }
 
@@ -96,7 +93,6 @@ impl AppState {
         let mut epochs = self.conn_epochs.lock().unwrap();
         *epochs.entry(id.to_string()).or_default() += 1;
         crate::service::detach(self, id);
-        self.columns.lock().unwrap().remove(id);
     }
 
     fn repo(&self) -> ConnectionRepo {

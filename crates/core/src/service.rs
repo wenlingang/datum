@@ -1109,15 +1109,8 @@ pub async fn create_table_ddl(
 /// 整库列速览(补全与 AI 上下文用)。
 pub async fn fetch_columns(state: &AppState, kind: &DbKind, id: &str) -> AppResult<ColumnsByTable> {
     let dialect = Dialect::from_kind(kind).ok_or_else(unsupported)?;
-    let epoch = state.conn_epoch(id);
     let r = query_schema(state, kind, id, schema::columns_sql(dialect)).await?;
-    let map = schema::rows_to_column_map(&r.rows);
-    // 留一份给遮罩用(展开 UNION 里的 `*`);期间改了连接配置的不留
-    let epochs = state.conn_epochs.lock().unwrap();
-    if epochs.get(id).copied().unwrap_or(0) == epoch {
-        state.columns.lock().unwrap().insert(id.to_string(), std::sync::Arc::new(map.clone()));
-    }
-    Ok(map)
+    Ok(schema::rows_to_column_map(&r.rows))
 }
 
 /// 整库外键 + 主键(ER 图用)。
