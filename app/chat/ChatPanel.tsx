@@ -27,6 +27,7 @@ import {
   removeConversation,
   restoreDraft,
   sendText,
+  boundOf,
   target,
 } from "./actions";
 import { bindWhileFocused } from "../lib/keys";
@@ -510,7 +511,7 @@ export function ChatPanel(props: { wide?: boolean } = {}) {
   const key = () => convoKey();
   const convo = () => aiStore.convo(key());
   const messages = () => convo()?.messages ?? [];
-  const bound = () => convo()?.bound ?? null;
+  const bound = () => boundOf(key());
   const streaming = () => aiStore.streamingKey() !== null && aiStore.streamingKey() === key();
   const busyElsewhere = () => aiStore.streamingKey() !== null && aiStore.streamingKey() !== key();
   const status = () => aiStore.status();
