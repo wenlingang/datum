@@ -9,7 +9,7 @@
 //!   不依赖界面。
 
 use crate::commands::AppState;
-use crate::core::connection::Env;
+use crate::core::connection::{DbKind, Env};
 use crate::grid::Cell;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -452,6 +452,8 @@ pub struct Policy {
     pub auto_detect: bool,
     pub demo: bool,
     pub overrides: BTreeMap<String, Override>,
+    /// 表名 / 表别名能当值用(PG 的整行引用 `SELECT u FROM users u`);不知道是什么库时按能用处理
+    pub row_refs: bool,
 }
 
 impl Policy {
@@ -463,12 +465,13 @@ impl Policy {
             auto_detect: c.auto_detect,
             demo: settings.demo_mode,
             overrides: c.overrides,
+            row_refs: true,
         }
     }
 
     /// 不遮罩任何列。
     pub fn off() -> Policy {
-        Policy { enabled: false, auto_detect: false, demo: false, overrides: BTreeMap::new() }
+        Policy { enabled: false, auto_detect: false, demo: false, overrides: BTreeMap::new(), row_refs: true }
     }
 
     /// 这一列的手动覆盖。`table` 未知(查询结果)时:「强制遮罩」按列名匹配任意表,
@@ -541,19 +544,20 @@ impl Policy {
     ///
     /// - 这样认出来的列一律整体遮罩(Secret):`substr(phone, 4)` 之类的派生值套用按格式的遮罩会露出原本遮住的部分;
     /// - 结果列名上的「永不遮罩」不放行来源是敏感列的值(别名可以随便起),来源列上的「永不遮罩」照常生效;
-    /// - 来源不明的列(CTE / 派生表列名清单对到 `*`)也整体遮罩。
+    /// - 来源不明的列(CTE / 派生表列名清单对到 `*`、整行引用 `row_to_json(u)`、UNION 后几支的 `*`)也整体遮罩。
     pub fn plan_sql(&self, sql: Option<&str>, table: Option<&str>, columns: &[String], rows: &[Vec<Cell>]) -> Vec<Option<MaskKind>> {
         let mut plan = self.plan(table, columns, rows);
         let Some(sql) = sql.filter(|_| self.enabled) else {
             return plan;
         };
-        let refs = column_refs(sql, columns);
+        let refs = column_refs(sql, columns, self.row_refs);
+        let unknown = self.auto_detect || self.overrides.values().any(|o| *o == Override::Mask);
         for (i, k) in plan.iter_mut().enumerate() {
             if k.is_some() {
                 continue;
             }
             let sensitive = refs[i].iter().any(|c| {
-                (c == UNKNOWN_ORIGIN && self.auto_detect) || self.column_kind(table, c, std::iter::empty()).is_some()
+                (c == UNKNOWN_ORIGIN && unknown) || self.column_kind(table, c, std::iter::empty()).is_some()
             });
             if sensitive {
                 *k = Some(MaskKind::Secret);
@@ -572,7 +576,7 @@ impl Policy {
 
 // ---------------------------------------------------------------- 来源列
 
-/// 来源不明(列名清单对到 `*`)的占位引用。
+/// 来源不明(列名清单对到 `*`、整行引用等)的占位引用。
 const UNKNOWN_ORIGIN: &str = "\u{0}unknown";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -783,6 +787,8 @@ struct Item {
     alias: Option<String>,
     /// `*` 或 `t.*`
     star: bool,
+    /// 没起别名的表达式在 PG 里的列名:函数名,或 `?column?`(小写)
+    auto_name: Option<String>,
 }
 
 impl Item {
@@ -791,6 +797,14 @@ impl Item {
         match (&self.alias, self.refs.as_slice()) {
             (Some(a), _) => Some(a.to_lowercase()),
             (None, [one]) => Some(one.to_lowercase()),
+            _ => self.out_name_if_row(),
+        }
+    }
+
+    /// 整行引用没起别名时的列名就是表名 / 别名(`SELECT u FROM users u`)。
+    fn out_name_if_row(&self) -> Option<String> {
+        match self.refs.as_slice() {
+            [one, row] if row == UNKNOWN_ORIGIN => Some(one.to_lowercase()),
             _ => None,
         }
     }
@@ -826,31 +840,164 @@ fn expr_refs(toks: &[Tok]) -> Vec<String> {
     out
 }
 
-fn parse_item(toks: &[Tok]) -> Item {
-    let star = matches!(toks, [Tok::Star]) || matches!(toks, [.., Tok::Dot, Tok::Star]);
-    let n = toks.len();
+/// `rows`:整行引用的判断,给出这一项在整句里的起点。
+fn parse_item(toks: &[Tok], start: usize, end: usize, rows: &RowRefs) -> Item {
+    let body_all = &toks[start..end];
+    let star = matches!(body_all, [Tok::Star]) || matches!(body_all, [.., Tok::Dot, Tok::Star]);
+    let n = body_all.len();
     let mut alias = None;
-    let mut body = toks;
+    let mut body = body_all;
     if n >= 2 {
-        let last = ident(&toks[n - 1]);
-        let explicit = toks[n - 2].is("as");
+        let last = ident(&body_all[n - 1]);
+        let explicit = body_all[n - 2].is("as");
         // 隐式别名:最后一个词前面是值(列、字面量、右括号),不是运算符 / 点 / 左括号
-        let implicit = (matches!(toks[n - 1], Tok::Quoted(_))
-            || matches!(&toks[n - 1], Tok::Word(w) if !is_keyword(w)))
-            && matches!(toks[n - 2], Tok::Word(_) | Tok::Quoted(_) | Tok::Lit | Tok::RParen | Tok::RBracket);
+        let implicit = (matches!(body_all[n - 1], Tok::Quoted(_))
+            || matches!(&body_all[n - 1], Tok::Word(w) if !is_keyword(w)))
+            && matches!(body_all[n - 2], Tok::Word(_) | Tok::Quoted(_) | Tok::Lit | Tok::RParen | Tok::RBracket);
         if last.is_some() && (explicit || implicit) {
             alias = last;
-            body = &toks[..if explicit { n - 2 } else { n - 1 }];
+            body = &body_all[..if explicit { n - 2 } else { n - 1 }];
         }
     }
-    Item { refs: expr_refs(body), alias, star }
+    let mut refs = expr_refs(body);
+    let auto_name = (alias.is_none() && !star && refs.len() + 1 < body.len().max(2)).then(|| match body {
+        [f, Tok::LParen, ..] => ident(f).unwrap_or_default().to_lowercase(),
+        _ => "?column?".to_string(),
+    });
+    if !star && rows.whole_row(toks, start, start + body.len()) {
+        refs.push(UNKNOWN_ORIGIN.to_string());
+    }
+    Item { refs, alias, star, auto_name }
 }
 
-/// 从 `start`(SELECT 之后)起读一份选择列表。
-fn select_list(toks: &[Tok], start: usize) -> Vec<Item> {
+/// FROM 里的一个来源(表、CTE、派生表)。
+struct Rel {
+    /// 在 FROM 里写着名字的那几个词(不是引用)
+    span: std::ops::Range<usize>,
+    /// 表名(小写,带 schema);派生表为 None
+    base: Option<String>,
+    /// 能引用的名字(小写):别名,没有别名时是表名
+    name: Option<String>,
+}
+
+/// FROM 子句在这些词处结束(同一层括号内)。
+const FROM_END: &[&str] = &[
+    "where", "group", "having", "order", "limit", "offset", "fetch", "window", "union", "intersect", "except", "for",
+    "returning", "set", "values", "select", "into",
+];
+
+/// 表名后面跟着这些词时不是别名。
+const NOT_ALIAS: &[&str] = &[
+    "join", "left", "right", "inner", "outer", "full", "cross", "natural", "straight_join", "on", "using", "as",
+    "tablesample", "partition", "use", "force", "ignore", "default", "indexed", "not",
+];
+
+/// 读一个来源:`[ONLY | LATERAL] [schema.]name [AS] alias`、`(SELECT ...) alias`、`(a JOIN b ...)`。
+/// 表函数(`generate_series(1, 3) n`)不算:它的别名通常就是值本身。
+fn relation(toks: &[Tok], mut i: usize, close_of: &BTreeMap<usize, usize>, out: &mut Vec<Rel>) {
+    while toks.get(i).is_some_and(|t| t.is("only") || t.is("lateral")) {
+        i += 1;
+    }
+    let start = i;
+    let mut base = None;
+    if toks.get(i) == Some(&Tok::LParen) {
+        let Some(&q) = close_of.get(&i) else { return };
+        if !toks[i + 1..q].iter().find(|t| **t != Tok::LParen).is_some_and(|t| t.is("select") || t.is("with") || t.is("table") || t.is("values")) {
+            from_clause(toks, i + 1, close_of, out);
+        }
+        i = q + 1;
+    } else {
+        let Some(first) = toks.get(i).and_then(ident) else { return };
+        let mut name = first.to_lowercase();
+        i += 1;
+        while toks.get(i) == Some(&Tok::Dot) {
+            let Some(n) = toks.get(i + 1).and_then(ident) else { break };
+            name = format!("{name}.{}", n.to_lowercase());
+            i += 2;
+        }
+        if toks.get(i) == Some(&Tok::LParen) {
+            return;
+        }
+        base = Some(name);
+    }
+    let explicit = toks.get(i).is_some_and(|t| t.is("as"));
+    let at = if explicit { i + 1 } else { i };
+    let ends = |t: &Tok| matches!(t, Tok::Word(w) if NOT_ALIAS.iter().chain(FROM_END).any(|k| k.eq_ignore_ascii_case(w)));
+    let alias = toks.get(at).filter(|t| explicit || !ends(t)).and_then(ident).map(|a| a.to_lowercase());
+    let end = if alias.is_some() { at + 1 } else { i };
+    let name = alias.or_else(|| base.as_deref().and_then(|b| b.rsplit('.').next()).map(str::to_string));
+    // 派生表只有别名那几个词是名字,括号里的照常看
+    let span = if base.is_some() { start } else { i }..end;
+    out.push(Rel { span, base, name });
+}
+
+/// 从 `start`(FROM 之后)起读到子句结束:开头、每个同层逗号与 JOIN 之后各是一个来源。
+fn from_clause(toks: &[Tok], start: usize, close_of: &BTreeMap<usize, usize>, out: &mut Vec<Rel>) {
+    relation(toks, start, close_of, out);
+    let mut i = start;
+    while i < toks.len() {
+        match &toks[i] {
+            Tok::RParen | Tok::Semi => break,
+            Tok::LParen => i = close_of.get(&i).copied().unwrap_or(toks.len()),
+            t @ Tok::Word(_) if FROM_END.iter().any(|k| t.is(k)) => break,
+            t if *t == Tok::Comma || t.is("join") || t.is("straight_join") => relation(toks, i + 1, close_of, out),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// 整句里能当整行引用的名字,以及它们在 FROM 里的位置。
+struct RowRefs {
+    names: Vec<String>,
+    spans: Vec<std::ops::Range<usize>>,
+}
+
+/// 能写成 `u.函数名` 的整行函数(PG:等于 `函数名(u)`)。
+const ROW_FUNCTIONS: &[&str] = &["row_to_json", "to_json", "to_jsonb", "json_agg", "jsonb_agg", "array_agg", "concat", "hstore"];
+
+impl RowRefs {
+    /// `toks[start..end]` 里把一整行当值用:`u`、`row_to_json(u)`、`ROW(u.*)`、`(SELECT * FROM t)`。
+    /// `count(u)`、`(u).id` 不算。
+    fn whole_row(&self, toks: &[Tok], start: usize, end: usize) -> bool {
+        let is = |i: Option<usize>, f: &dyn Fn(&Tok) -> bool| i.and_then(|i| toks.get(i)).is_some_and(f);
+        (start..end).any(|i| {
+            let prev = i.checked_sub(1);
+            if toks[i] == Tok::Star {
+                // `u.*` 当参数;标量子查询里的 `*`(EXISTS 里的不算)
+                if is(prev, &|t| *t == Tok::Dot) {
+                    return !(is(i.checked_sub(3), &|t| *t == Tok::LParen) && is(i.checked_sub(4), &|t| t.is("count")));
+                }
+                return i > start
+                    && is(prev, &|t| t.is("select") || t.is("distinct") || t.is("all"))
+                    && !toks[start..i].iter().rev().take(4).any(|t| t.is("exists"));
+            }
+            let Some(name) = ident(&toks[i]) else { return false };
+            if is(prev, &|t| *t == Tok::Dot) || self.spans.iter().any(|s| s.contains(&i)) {
+                return false;
+            }
+            if !self.names.contains(&name.to_lowercase()) {
+                return false;
+            }
+            match toks.get(i + 1) {
+                Some(Tok::LParen) => false,
+                Some(Tok::Dot) => is(Some(i + 2), &|t| ROW_FUNCTIONS.iter().any(|f| t.is(f))),
+                next => {
+                    let wrapped = is(prev, &|t| *t == Tok::LParen) && next == Some(&Tok::RParen);
+                    let counted = is(i.checked_sub(2), &|t| t.is("count"))
+                        || (is(prev, &|t| t.is("distinct")) && is(i.checked_sub(3), &|t| t.is("count")));
+                    let field = wrapped && toks.get(i + 2) == Some(&Tok::Dot) && toks.get(i + 3).is_some_and(|t| ident(t).is_some());
+                    !(counted || field)
+                }
+            }
+        })
+    }
+}
+
+/// 从 `start`(SELECT 之后)起读一份选择列表:各项的范围与列表结束处。
+fn select_list(toks: &[Tok], start: usize) -> (Vec<std::ops::Range<usize>>, usize) {
     let mut items = vec![];
     let mut depth = 0i32;
-    let mut cur: Vec<Tok> = vec![];
     let mut i = start;
     // 跳过 DISTINCT / ALL / DISTINCT ON (...) / TOP n
     loop {
@@ -878,6 +1025,7 @@ fn select_list(toks: &[Tok], start: usize) -> Vec<Item> {
             _ => break,
         }
     }
+    let mut from = i;
     while i < toks.len() {
         let t = &toks[i];
         match t {
@@ -888,10 +1036,8 @@ fn select_list(toks: &[Tok], start: usize) -> Vec<Item> {
             Tok::RParen | Tok::RBracket => depth -= 1,
             Tok::Semi if depth == 0 => break,
             Tok::Comma if depth == 0 => {
-                items.push(parse_item(&cur));
-                cur.clear();
-                i += 1;
-                continue;
+                items.push(from..i);
+                from = i + 1;
             }
             // `a IS DISTINCT FROM b` 的 FROM 不是列表结尾
             Tok::Word(_)
@@ -903,21 +1049,21 @@ fn select_list(toks: &[Tok], start: usize) -> Vec<Item> {
             }
             _ => {}
         }
-        cur.push(t.clone());
         i += 1;
     }
-    if !cur.is_empty() {
-        items.push(parse_item(&cur));
+    let end = i.min(toks.len());
+    if from < end {
+        items.push(from..end);
     }
-    items
+    (items, end)
 }
 
 /// 结果每一列(与 `columns` 对应)可能来自的列名:选择列表里该位置引用的列、各层子查询别名展开后的列,
 /// 以及结果列名本身当表达式解析出的列(MySQL / SQLite 的计算列名就是表达式原文)。
-fn column_refs(sql: &str, columns: &[String]) -> Vec<Vec<String>> {
+fn column_refs(sql: &str, columns: &[String], row_refs: bool) -> Vec<Vec<String>> {
     let mut all: Vec<Vec<String>> = vec![vec![]; columns.len()];
     for lex in LEXES {
-        for (x, y) in all.iter_mut().zip(column_refs_with(sql, columns, lex)) {
+        for (x, y) in all.iter_mut().zip(column_refs_with(sql, columns, lex, row_refs)) {
             for c in y {
                 push_unique(x, c);
             }
@@ -946,24 +1092,48 @@ fn item_at(items: &[Item], i: usize, n: usize) -> Option<&Item> {
     }
 }
 
-/// 一份选择列表:所在的括号(`(` 的下标,顶层为 None)与选择项。
+/// 一份选择列表。
 struct List {
-    group: Option<usize>,
+    /// 属于哪个查询:第几条语句、所在的括号(`(` 的下标,顶层为 None)、是不是 RETURNING。
+    /// UNION 的各支(包括各自带括号的)属于同一个查询
+    query: (usize, Option<usize>, bool),
     items: Vec<Item>,
+    /// 各项是 `*` 时它来自哪张表;不是 `*` 为 None,是 `*` 但说不准来源为 Some(None)
+    stars: Vec<Option<Option<String>>>,
 }
 
-fn column_refs_with(sql: &str, columns: &[String], lex: Lex) -> Vec<Vec<String>> {
+impl List {
+    fn has_star(&self) -> bool {
+        self.stars.iter().any(Option::is_some)
+    }
+
+    /// 两支的选择项能按位置对上:没有 `*`,或者 `*` 的位置与来源表都一样。
+    fn aligned(&self, other: &List) -> bool {
+        (!self.has_star() && !other.has_star()) || (self.stars == other.stars && !self.stars.contains(&Some(None)))
+    }
+}
+
+fn column_refs_with(sql: &str, columns: &[String], lex: Lex, row_refs: bool) -> Vec<Vec<String>> {
     let toks = tokenize(sql, lex);
-    // 括号配对
+    // 括号配对;parent:每个 `(` 外面那层括号
     let mut close_of: BTreeMap<usize, usize> = BTreeMap::new();
     let mut open_of: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut parent: BTreeMap<usize, Option<usize>> = BTreeMap::new();
     let mut stack: Vec<usize> = vec![];
-    let mut paren_depth: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut lists: Vec<List> = vec![];
+    // 各 SELECT / RETURNING / TABLE 的位置、所在括号、第几条语句
+    let mut heads: Vec<(usize, Option<usize>, usize)> = vec![];
+    let mut stmt = 0;
+    let set_op = |t: &Tok| ["union", "intersect", "except"].iter().any(|k| t.is(k));
+    // 前面是集合运算:`UNION [ALL | DISTINCT]`
+    let after_set_op = |i: usize| {
+        let prev = |n: usize| i.checked_sub(n).map(|b| &toks[b]);
+        prev(1).is_some_and(set_op)
+            || (prev(1).is_some_and(|t| t.is("all") || t.is("distinct")) && prev(2).is_some_and(set_op))
+    };
     for (i, t) in toks.iter().enumerate() {
         match t {
             Tok::LParen => {
-                paren_depth.insert(i, stack.len());
+                parent.insert(i, stack.last().copied());
                 stack.push(i);
             }
             Tok::RParen => {
@@ -972,14 +1142,121 @@ fn column_refs_with(sql: &str, columns: &[String], lex: Lex) -> Vec<Vec<String>>
                     open_of.insert(i, o);
                 }
             }
+            Tok::Semi => stmt += 1,
             // RETURNING 带回的列同样是结果
-            _ if t.is("select") || t.is("returning") => {
-                lists.push(List { group: stack.last().copied(), items: select_list(&toks, i + 1) })
+            _ if t.is("select") || t.is("returning") => heads.push((i, stack.last().copied(), stmt)),
+            // PG / MySQL 的 `TABLE t` 等于 `SELECT * FROM t`
+            _ if t.is("table")
+                && (i == 0 || matches!(toks[i - 1], Tok::LParen | Tok::Semi | Tok::RParen) || after_set_op(i))
+                && toks.get(i + 1).is_some_and(|n| ident(n).is_some()) =>
+            {
+                heads.push((i, stack.last().copied(), stmt))
             }
             _ => {}
         }
     }
-    let in_group = |g: Option<usize>| lists.iter().filter(move |l| l.group == g);
+    // 括号只是把整个查询或 UNION 的一支包起来时,算外面那层查询的
+    let query_group = |mut g: Option<usize>| -> Option<usize> {
+        while let Some(p) = g {
+            let wraps = match p.checked_sub(1).map(|b| &toks[b]) {
+                None | Some(Tok::Semi) | Some(Tok::LParen) => true,
+                // `WITH t AS (...) (SELECT ...)`
+                Some(Tok::RParen) => parent[&p].is_none(),
+                _ => after_set_op(p),
+            };
+            if !wraps {
+                break;
+            }
+            g = parent[&p];
+        }
+        g
+    };
+
+    // 先认出各层 FROM 里的来源,再看选择项引用了什么
+    let mut rels: Vec<Rel> = vec![];
+    let mut spans = vec![];
+    for &(i, _, _) in &heads {
+        let first = rels.len();
+        let items = if toks[i].is("table") {
+            relation(&toks, i + 1, &close_of, &mut rels);
+            vec![]
+        } else {
+            let (items, end) = select_list(&toks, i + 1);
+            if toks.get(end).is_some_and(|t| t.is("from")) {
+                from_clause(&toks, end + 1, &close_of, &mut rels);
+            }
+            items
+        };
+        spans.push((items, first..rels.len()));
+    }
+    // 写语句的目标表:RETURNING 里能引用
+    for i in 0..toks.len() {
+        let prev = i.checked_sub(1).map(|b| &toks[b]);
+        if (toks[i].is("update") && !prev.is_some_and(|t| t.is("for")))
+            || (toks[i].is("into") && prev.is_some_and(|t| t.is("insert") || t.is("merge")))
+            || (toks[i].is("from") && prev.is_some_and(|t| t.is("delete")))
+        {
+            relation(&toks, i + 1, &close_of, &mut rels);
+        }
+    }
+    let mut rows = RowRefs { names: vec![], spans: rels.iter().map(|r| r.span.clone()).collect() };
+    if row_refs {
+        // CTE / 派生表自己有同名的列(`WITH total AS (SELECT sum(x) AS total ...) SELECT total FROM total`):
+        // 引用的是那一列,不是整行
+        let own_column = |r: &Rel, name: &str| {
+            let body = match &r.base {
+                None => r.span.start.checked_sub(1).and_then(|c| open_of.get(&c).copied()),
+                Some(b) => (0..toks.len()).find_map(|i| {
+                    let cte = ident(&toks[i]).is_some_and(|n| n.eq_ignore_ascii_case(b))
+                        && toks.get(i + 1).is_some_and(|t| t.is("as"))
+                        && (i > 0 && (toks[i - 1] == Tok::Comma || toks[i - 1].is("with") || toks[i - 1].is("recursive")));
+                    let mut k = i + 2;
+                    while toks.get(k).is_some_and(|x| x.is("not") || x.is("materialized")) {
+                        k += 1;
+                    }
+                    (cte && toks.get(k) == Some(&Tok::LParen)).then_some(k)
+                }),
+            };
+            let Some(body) = body else { return false };
+            heads.iter().zip(&spans).find(|((_, g, _), _)| *g == Some(body)).is_some_and(|(_, (items, _))| {
+                let plain = RowRefs { names: vec![], spans: vec![] };
+                items.iter().any(|r| parse_item(&toks, r.start, r.end, &plain).out_name().as_deref() == Some(name))
+            })
+        };
+        for r in &rels {
+            if let Some(name) = r.name.clone().filter(|n| !own_column(r, n)) {
+                rows.names.push(name);
+            }
+        }
+    }
+    let lists: Vec<List> = heads
+        .iter()
+        .zip(&spans)
+        .map(|(&(i, group, stmt), (items, own))| {
+            let own = &rels[own.clone()];
+            let base_of = |r: Option<&Rel>| Some(r.and_then(|r| r.base.clone()));
+            let single = || if let [one] = own { base_of(Some(one)) } else { Some(None) };
+            let query = (stmt, query_group(group), toks[i].is("returning"));
+            if toks[i].is("table") {
+                let star = Item { refs: vec![], alias: None, star: true, auto_name: None };
+                return List { query, items: vec![star], stars: vec![single()] };
+            }
+            let stars = items
+                .iter()
+                .map(|r| match &toks[r.clone()] {
+                    [Tok::Star] => single(),
+                    [q, Tok::Dot, Tok::Star] => {
+                        let q = ident(q).map(|q| q.to_lowercase());
+                        base_of(own.iter().find(|r| r.name == q))
+                    }
+                    [.., Tok::Dot, Tok::Star] => Some(None),
+                    _ => None,
+                })
+                .collect();
+            List { query, items: items.iter().map(|r| parse_item(&toks, r.start, r.end, &rows)).collect(), stars }
+        })
+        .collect();
+    let in_group = |g: Option<usize>| lists.iter().filter(move |l| g.is_some() && l.query.1 == g);
 
     // 名字 → 引用的列(小写键)。来源:各层的别名;UNION 后几支按位置并到第一支的列名上;
     // CTE / 派生表的列名清单(`t(a, b)`)按位置对到括号里的选择列表。
@@ -994,20 +1271,38 @@ fn column_refs_with(sql: &str, columns: &[String], lex: Lex) -> Vec<Vec<String>>
         for it in &l.items {
             if let Some(a) = &it.alias {
                 add(a.to_lowercase(), &it.refs);
+            } else if l.query.1.is_some() {
+                // 子查询里没起别名的表达式:外层按 PG 自动取的列名引用
+                if let Some(a) = it.auto_name.clone().or_else(|| it.out_name_if_row()) {
+                    add(a, &it.refs);
+                }
             }
         }
     }
-    let mut groups: Vec<Option<usize>> = lists.iter().map(|l| l.group).collect();
-    groups.dedup();
-    for g in &groups {
-        let branches: Vec<&List> = in_group(*g).collect();
-        if let [first, rest @ ..] = branches.as_slice() {
+    // 说不清落在哪一列的引用(子查询的第一支是 `*`,后几支对不上):外层用到的每一列都算上
+    let mut stray: Vec<String> = vec![];
+    let mut queries: Vec<_> = lists.iter().map(|l| l.query).collect();
+    queries.sort_unstable();
+    queries.dedup();
+    for q in queries {
+        let branches: Vec<&List> = lists.iter().filter(|l| l.query == q).collect();
+        let [first, rest @ ..] = branches.as_slice() else { continue };
+        for b in rest {
+            let aligned = first.aligned(b);
             for (j, it) in first.items.iter().enumerate() {
                 let Some(name) = it.out_name() else { continue };
-                for b in rest {
-                    if let Some(other) = b.items.get(j) {
-                        add(name.clone(), &other.refs);
-                    }
+                match b.items.get(j) {
+                    Some(other) if aligned => add(name, &other.refs),
+                    _ if b.has_star() => add(name, &[UNKNOWN_ORIGIN.to_string()]),
+                    Some(_) if first.has_star() => b.items.iter().for_each(|o| add(name.clone(), &o.refs)),
+                    Some(other) => add(name, &other.refs),
+                    None => {}
+                }
+            }
+            if !aligned && first.has_star() && q.1.is_some() {
+                b.items.iter().flat_map(|o| &o.refs).for_each(|r| push_unique(&mut stray, r.clone()));
+                if b.has_star() {
+                    push_unique(&mut stray, UNKNOWN_ORIGIN.to_string());
                 }
             }
         }
@@ -1071,23 +1366,11 @@ fn column_refs_with(sql: &str, columns: &[String], lex: Lex) -> Vec<Vec<String>>
         }
         out
     };
-    // 顶层的选择列表:不在括号里的,以及整句或 UNION 一支被括号包起来的 `(SELECT ...) UNION (SELECT ...)`
-    let top: Vec<&List> = lists
+    // 顶层的选择列表;`first` 为同一个查询的第一支(结果的列名来自它)
+    let top: Vec<(&List, &List)> = lists
         .iter()
-        .filter(|l| match l.group {
-            None => true,
-            Some(p) => {
-                let before = p.checked_sub(1).map(|b| &toks[b]);
-                let after = close_of.get(&p).and_then(|q| toks.get(q + 1));
-                paren_depth.get(&p) == Some(&0)
-                    && (before.is_none_or(|b| {
-                        *b == Tok::Semi || ["union", "intersect", "except", "all", "distinct"].iter().any(|k| b.is(k))
-                    }) && after.is_none_or(|a| {
-                        *a == Tok::Semi
-                            || ["union", "intersect", "except", "order", "limit", "offset"].iter().any(|k| a.is(k))
-                    }))
-            }
-        })
+        .filter(|l| l.query.1.is_none())
+        .filter_map(|l| Some((l, lists.iter().find(|f| f.query == l.query)?)))
         .collect();
     columns
         .iter()
@@ -1095,9 +1378,16 @@ fn column_refs_with(sql: &str, columns: &[String], lex: Lex) -> Vec<Vec<String>>
         .map(|(i, col)| {
             let mut seed = vec![col.clone()];
             seed.extend(expr_refs(&tokenize(col, lex)));
-            for list in &top {
-                if let Some(it) = item_at(&list.items, i, columns.len()) {
+            for (list, first) in &top {
+                let it = item_at(&list.items, i, columns.len());
+                if let Some(it) = it {
                     seed.extend(it.refs.iter().cloned());
+                } else if !std::ptr::eq(*list, *first) && list.has_star() && !first.aligned(list) {
+                    // UNION 后几支的 `*`:按位置并进来,看不出是哪一列
+                    seed.push(UNKNOWN_ORIGIN.to_string());
+                }
+                if it.is_none_or(|it| !it.refs.is_empty()) {
+                    seed.extend(stray.iter().cloned());
                 }
             }
             let mut out = expand(seed);
@@ -1128,11 +1418,13 @@ pub fn apply_plan(plan: &[Option<MaskKind>], rows: &mut [Vec<Cell>]) -> bool {
 /// 读出连接 `conn_id` 当前生效的规则(连接与遮罩设置都现读)。读不到连接时按非本地处理(遮罩)。
 pub fn policy(state: &AppState, conn_id: &str) -> Policy {
     let settings = MaskRepo::new(&state.config_dir).load();
-    let env = crate::core::repository::ConnectionRepo::new(&state.config_dir)
+    let conn = crate::core::repository::ConnectionRepo::new(&state.config_dir)
         .load()
         .ok()
-        .and_then(|cs| cs.into_iter().find(|c| c.id == conn_id).map(|c| c.env));
-    Policy::from_settings(&settings, conn_id, env)
+        .and_then(|cs| cs.into_iter().find(|c| c.id == conn_id));
+    let mut p = Policy::from_settings(&settings, conn_id, conn.as_ref().map(|c| c.env));
+    p.row_refs = conn.is_none_or(|c| c.kind == DbKind::Pg);
+    p
 }
 
 /// 查询语句的来源表(手动覆盖按 `表.列` 匹配用):只认单表查询,带 JOIN 的不猜。
@@ -1377,6 +1669,90 @@ mod tests {
         assert_eq!(sql_plan("SELECT 1 ] AS x, password AS p FROM users", &["x", "p"])[1], Some(Secret));
         // IS DISTINCT FROM 不结束选择列表
         assert_eq!(sql_plan("SELECT a IS DISTINCT FROM b AS x, password AS p FROM users", &["x", "p"])[1], Some(Secret));
+    }
+
+    #[test]
+    fn plan_masks_whole_row_references() {
+        use MaskKind::*;
+        for (sql, col) in [
+            ("SELECT row_to_json(u) FROM users u", "row_to_json"),
+            ("SELECT to_jsonb(u)->>'password' FROM users u", "?column?"),
+            ("SELECT to_jsonb(u.*) AS j FROM users u", "j"),
+            ("SELECT u FROM users u", "u"),
+            ("SELECT users FROM users", "users"),
+            ("SELECT U FROM public.users AS u", "u"),
+            ("SELECT u::text FROM posts p JOIN users u ON u.id = p.uid", "u"),
+            ("SELECT json_agg(u) FROM posts p, users u", "json_agg"),
+            ("SELECT u.row_to_json FROM users u", "row_to_json"),
+            ("SELECT (SELECT row_to_json(x) FROM (SELECT * FROM users) x) AS j", "j"),
+            ("SELECT * FROM (SELECT u FROM users u) t", "u"),
+            ("SELECT * FROM (SELECT row_to_json(u) FROM users u) t", "row_to_json"),
+            ("SELECT * FROM (SELECT upper(password) FROM users) t", "upper"),
+            ("WITH t AS (SELECT u AS r FROM users u) SELECT r FROM t", "r"),
+            ("DELETE FROM users u RETURNING row_to_json(u)", "row_to_json"),
+            ("UPDATE users SET x = 1 RETURNING users", "users"),
+        ] {
+            assert_eq!(sql_plan(sql, &[col]), vec![Some(Secret)], "{sql}");
+        }
+        // 不是整行:计数、取一个字段、标量子查询的来源表、表函数的别名、同名的列
+        for (sql, col) in [
+            ("SELECT count(u) FROM users u", "count"),
+            ("SELECT count(DISTINCT u) FROM users u", "count"),
+            ("SELECT count(u.*) FROM users u", "count"),
+            ("SELECT (u).id FROM users u", "id"),
+            ("SELECT u.id FROM users u", "id"),
+            ("SELECT (SELECT count(*) FROM posts p WHERE p.uid = u.id) AS n FROM users u", "n"),
+            ("SELECT EXISTS (SELECT * FROM posts) AS e", "e"),
+            ("SELECT n FROM generate_series(1, 3) n", "n"),
+            ("SELECT id AS u FROM users u", "u"),
+            ("SELECT extract(year FROM created_at) AS y FROM posts", "y"),
+            ("WITH total AS (SELECT sum(amount) AS total FROM orders) SELECT total FROM total", "total"),
+            ("SELECT cnt FROM (SELECT count(*) AS cnt FROM orders) cnt", "cnt"),
+        ] {
+            assert_eq!(sql_plan(sql, &[col]), vec![None], "{sql}");
+        }
+        // MySQL / SQLite 没有整行引用:和表同名的列照常显示
+        let mut p = policy_with(Some(true), None, &[], false);
+        p.row_refs = false;
+        assert_eq!(p.plan_sql(Some("SELECT tag FROM tag"), Some("tag"), &s(&["tag"]), &[]), vec![None]);
+        // 关了自动识别但手动标过敏感列:整行里可能有它
+        let mut p = policy_with(Some(true), None, &[("users.notes", Override::Mask)], false);
+        p.auto_detect = false;
+        assert_eq!(p.plan_sql(Some("SELECT u FROM users u"), Some("users"), &s(&["u"]), &[]), vec![Some(Secret)]);
+    }
+
+    #[test]
+    fn plan_masks_union_branches_with_star() {
+        use MaskKind::*;
+        let masked = vec![Some(Secret); 2];
+        for sql in [
+            "SELECT 0 AS a, 'x' AS b UNION ALL SELECT * FROM users",
+            "SELECT 0 AS a, 'x' AS b UNION SELECT u.* FROM users u",
+            "SELECT 0 AS a, 'x' AS b UNION ALL TABLE users",
+            "SELECT 0 AS a, 'x' AS b UNION ALL ((SELECT * FROM users))",
+            "(SELECT 0 AS a, 'x' AS b) UNION ALL (SELECT * FROM users)",
+            "SELECT * FROM posts UNION ALL SELECT * FROM users",
+            "SELECT * FROM (SELECT 0 AS a, 'x' AS b UNION ALL SELECT * FROM users) t",
+            "SELECT a, b FROM (SELECT * FROM posts UNION ALL SELECT * FROM users) t",
+            "WITH t(a, b) AS (TABLE users) SELECT a, b FROM t",
+        ] {
+            assert_eq!(sql_plan(sql, &["a", "b"]), masked, "{sql}");
+        }
+        assert_eq!(
+            sql_plan("SELECT * FROM (SELECT * FROM posts UNION ALL SELECT id, password FROM users) t", &["a", "b"]),
+            masked
+        );
+        // 来源对得上的不受影响
+        for sql in [
+            "SELECT * FROM posts WHERE id = 1 UNION ALL SELECT * FROM posts WHERE id = 2",
+            "WITH RECURSIVE t AS (SELECT * FROM org WHERE pid IS NULL UNION ALL SELECT o.* FROM org o JOIN t ON o.pid = t.a) SELECT * FROM t",
+            "SELECT * FROM posts",
+            "SELECT 1; SELECT * FROM posts",
+            "INSERT INTO posts SELECT x, y FROM drafts RETURNING *",
+            "SELECT p.*, 1 AS b FROM posts p",
+        ] {
+            assert_eq!(sql_plan(sql, &["a", "b"]), vec![None, None], "{sql}");
+        }
     }
 
     #[test]

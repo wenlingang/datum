@@ -31,6 +31,14 @@ export interface AiMessage {
   readonly stopped?: boolean;
   /** 执行结果回灌(隐藏消息)附带的查询结果,在对话里直接显示成表 */
   readonly table?: ToolDetail;
+  /** 正文里原样带着的数据库报错(可能含数据值):发给 AI 时由原生侧去掉其中的值 */
+  readonly errors?: readonly SqlError[];
+}
+
+/** 一条执行报错与产生它的 SQL。 */
+export interface SqlError {
+  readonly text: string;
+  readonly sql: string;
 }
 
 /** 一次工具调用(列表、看表结构、只读查询)。 */
@@ -219,6 +227,17 @@ export function bindConvo(key: string, bound: BoundConn) {
   updateConvo(key, (c) => ({ ...c, bound }));
 }
 
+/** 最近进过对话的执行报错。用户消息里原样出现它们时要做标记(见 [`AiMessage.errors`]);
+ *  记在这里而不是随调用传:重新生成、发送失败放回输入框再发,走的都是纯文字。 */
+let knownErrors: readonly SqlError[] = [];
+const MAX_KNOWN_ERRORS = 50;
+
+/** 要把一条执行报错写进对话前先登记。 */
+export function noteSqlError(text: string, sql: string) {
+  if (!text) return;
+  knownErrors = [...knownErrors.filter((e) => e.text !== text || e.sql !== sql), { text, sql }].slice(-MAX_KNOWN_ERRORS);
+}
+
 export function setPendingRef(sql: string | null) {
   pendingRef.set(sql);
 }
@@ -232,9 +251,10 @@ export function appendMessage(
   extra?: Partial<Pick<AiMessage, "model" | "startedAt" | "table">>,
 ): number {
   const id = nextId++;
+  const errors = role === "user" ? knownErrors.filter((e) => content.includes(e.text)) : [];
   updateConvo(key, (c) => ({
     ...c,
-    messages: [...c.messages, { id, role, content, hidden, ...extra }],
+    messages: [...c.messages, { id, role, content, hidden, ...(errors.length ? { errors } : {}), ...extra }],
     title: c.title || (role === "user" && !hidden ? titleOf(content) : c.title),
     updatedAt: Date.now(),
   }));
@@ -269,6 +289,7 @@ export function takeLastUserTurn(key: string): string | null {
   while (i >= 0 && !(msgs[i].role === "user" && !msgs[i].hidden)) i--;
   if (i < 0) return null;
   const text = msgs[i].content;
+  for (const e of msgs[i].errors ?? []) noteSqlError(e.text, e.sql);
   updateConvo(key, (c) => ({ ...c, messages: c.messages.slice(0, i) }));
   return text;
 }
@@ -299,7 +320,7 @@ const HISTORY_ROWS = 10;
 
 /** 发给原生侧的一段:文字,或一份结果表(由 core 渲染成文本:不允许发数据时丢掉,允许时先遮罩敏感列)。 */
 export type WirePart =
-  | { text: string }
+  | { text: string; errors?: readonly SqlError[] }
   | { columns: string[]; rows: (string | null)[][]; more: number; sql: string | null };
 
 /** 结果 → 历史里的结果表(只带前几行)。 */
@@ -328,9 +349,11 @@ export function stepParts(s: ToolStep, withData = true): WirePart[] {
  *  原生侧把各段用换行拼起来,空文字段即空行。 */
 function historyParts(m: AiMessage, withData: boolean): WirePart[] | null {
   // 用户在卡片上执行的查询:把前几行也带给 AI,追问时它知道结果(不允许发数据时只带正文)
-  if (m.table) {
+  if (m.table || m.errors) {
     const table = withData ? tablePart(m.table) : null;
-    return table ? [{ text: m.content }, table] : null;
+    if (!table && !m.errors) return null;
+    const text: WirePart = m.errors ? { text: m.content, errors: m.errors } : { text: m.content };
+    return table ? [text, table] : [text];
   }
   if (!m.parts) return null;
   const out: WirePart[] = [];
