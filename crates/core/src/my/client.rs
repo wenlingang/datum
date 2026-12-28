@@ -1,5 +1,6 @@
 use crate::core::connection::SslMode;
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::exec::{self, Run};
 use crate::pg::client::QueryResult;
 use crate::ssh::Target;
 use mysql_async::prelude::Queryable;
@@ -17,6 +18,8 @@ struct Session {
     conn: Arc<Mutex<Option<mysql_async::Conn>>>,
     /// 会话连接的服务器线程号(「停止」时 KILL QUERY 它,不用拿会话锁)
     thread: std::sync::atomic::AtomicU32,
+    /// 最近一次占着会话的执行(见 [`crate::exec`]);停止时持着它发 KILL QUERY,换人要等 KILL 发完
+    holder: Mutex<Option<Arc<Run>>>,
     /// 会话已断开:之后一直报「连接已断开」,直到重新连接(不悄悄从池里换一条,免得事务、变量、临时表无声丢失)
     lost: std::sync::atomic::AtomicBool,
 }
@@ -348,7 +351,8 @@ impl MyPool {
         if session.lost.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(AppError::connection_lost("connection closed"));
         }
-        let mut guard = SessionGuard::lock(session).await;
+        let run = exec::current();
+        let mut guard = exec::wait(&run, SessionGuard::lock(session)).await?;
         // 排队等锁期间前一条语句可能已发现会话断了(在持锁时置上标记):不能拿一条新连接接着执行
         if guard.session.lost.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(AppError::connection_lost("connection closed"));
@@ -358,6 +362,10 @@ impl MyPool {
             guard.session.thread.store(conn.id(), std::sync::atomic::Ordering::Relaxed);
             *guard = Some(conn);
         }
+        let mut holder = guard.session.holder.lock().await;
+        exec::check(&run)?;
+        *holder = run;
+        drop(holder);
         Ok(guard)
     }
 
@@ -548,6 +556,18 @@ impl MyPool {
         let mut conn = pool.get_conn().await.map_err(qerr)?;
         // 1094 Unknown thread id:语句刚好结束、连接已关闭
         Ok(conn.query_drop(format!("KILL QUERY {thread}")).await.is_ok())
+    }
+
+    /// 停止某一次执行:只在它正占着会话时 `KILL QUERY`,别的执行占着时什么都不做。
+    pub async fn cancel_run(&self, id: &str, run: &Arc<Run>) -> AppResult<bool> {
+        let Some(session) = self.sessions.lock().unwrap().get(id).cloned() else {
+            return Ok(false);
+        };
+        let holder = session.holder.lock().await;
+        if !exec::holds(&holder, run) {
+            return Ok(false);
+        }
+        self.cancel(id).await
     }
 
     async fn run_capped(

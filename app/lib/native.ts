@@ -155,14 +155,16 @@ export const db = {
   /** 补全用的整库结构:列与外键一次取齐(列只查一遍) */
   completionSchema: async (kind: DbKind, id: string) =>
     (await Db.completionSchema(kind, id)) as { columns: ColumnsByTable; foreignKeys: ForeignKey[] },
-  query: async (kind: DbKind, id: string, sql: string, maxRows: number | null) =>
-    (await Db.query(kind, id, sql, maxRows)) as QueryResult,
-  queryReadOnly: async (kind: DbKind, id: string, sql: string, maxRows: number | null) =>
-    (await Db.queryReadOnly(kind, id, sql, maxRows)) as QueryResult,
-  /** 停止该连接上编辑器正在执行的语句(PG / MySQL);返回是否发出了有效的取消 */
-  cancelQuery: (kind: DbKind, id: string) => Db.cancelQuery(kind, id) as Promise<boolean>,
+  /** `run` 是这次执行的 id(见 cancelQuery),不需要能停止的不用给 */
+  query: async (kind: DbKind, id: string, sql: string, maxRows: number | null, run: string | null = null) =>
+    (await Db.query(kind, id, sql, maxRows, run)) as QueryResult,
+  queryReadOnly: async (kind: DbKind, id: string, sql: string, maxRows: number | null, run: string | null = null) =>
+    (await Db.queryReadOnly(kind, id, sql, maxRows, run)) as QueryResult,
+  /** 停止 `run` 这次执行:在跑就中止,在排队就不再执行;同一连接上别的执行不受影响 */
+  cancelQuery: (kind: DbKind, id: string, run: string) => Db.cancelQuery(kind, id, run) as Promise<boolean>,
   /** 执行写语句前的撤销准备(抓快照、生成反向语句) */
-  undoPrepare: async (kind: DbKind, id: string, sql: string) => (await Db.undoPrepare(kind, id, sql)) as UndoPrep,
+  undoPrepare: async (kind: DbKind, id: string, sql: string, run: string | null = null) =>
+    (await Db.undoPrepare(kind, id, sql, run)) as UndoPrep,
   /** 表格提交前的撤销准备:暂存的改动写成等价 SQL 抓快照。 */
   gridUndoPrepare: async (kind: DbKind, id: string, edits: CellEdit[], deletes: RowDelete[]) =>
     (await Db.gridUndoPrepare(kind, id, edits, deletes)) as { statements: string[]; undo: UndoPrep },
@@ -276,8 +278,8 @@ export const db = {
   transferProgress: (job: string) => Db.transferProgress(job) as TransferProgress | null,
   transferCancel: (job: string) => Db.transferCancel(job) as void,
   /** 执行计划(树 + 原始输出);`analyze` 会真正执行,只接受只读语句。 */
-  explainPlan: async (kind: DbKind, id: string, sql: string, analyze: boolean) =>
-    (await Db.explainPlan(kind, id, sql, analyze)) as Plan,
+  explainPlan: async (kind: DbKind, id: string, sql: string, analyze: boolean, run: string | null = null) =>
+    (await Db.explainPlan(kind, id, sql, analyze, run)) as Plan,
   /** 索引建议:规则候选(`withAi` 时再请 AI 补充)并验证;只读 / 回滚,不建任何东西。 */
   indexAdvise: async (kind: DbKind, id: string, sql: string, withAi: boolean) =>
     (await Db.indexAdvise(kind, id, sql, withAi)) as IndexAdvice,

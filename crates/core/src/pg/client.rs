@@ -1,12 +1,16 @@
 use crate::core::connection::SslMode;
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::exec::{self, Run};
 use rust_i18n::t;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode as PgSslMode;
-use tokio_postgres::{Client, Config, SimpleQueryMessage};
+use tokio_postgres::{CancelToken, Client, Config, SimpleQueryMessage};
 use crate::ssh::Target;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -79,9 +83,10 @@ async fn column_type(
 /// 连接表只在查找时短暂加锁(同步锁、不跨 await),一条连接上的慢查询不挡别的连接。
 pub struct PgConn {
     session: Mutex<Client>,
-    /// 用户会话的服务器进程号:取消查询时在辅助会话上 `pg_cancel_backend` 它
-    /// (走已有的辅助会话,SSH 隧道与 TLS 下都一样可用)
-    session_pid: i32,
+    /// 用户会话的取消令牌:停止时按协议另开一条短连接发取消,不占任何会话
+    cancel: CancelToken,
+    /// 最近一次占着用户会话的执行(见 [`crate::exec`]);停止时持着它发取消,换人要等取消送达
+    holder: Mutex<Option<Arc<Run>>>,
     aux: Mutex<Option<Client>>,
     config: Config,
     ssl: SslMode,
@@ -251,10 +256,10 @@ impl PgPool {
         let client = dial(config, target, ssl).await.map_err(|e| {
             AppError::new(ErrorKind::Connection, t!("core.err.connect_failed", db = "PostgreSQL")).with_detail(e)
         })?;
-        let session_pid = backend_pid(&client).await?;
         let conn = PgConn {
+            cancel: client.cancel_token(),
+            holder: Mutex::new(None),
             session: Mutex::new(client),
-            session_pid,
             aux: Mutex::new(None),
             config: config.clone(),
             ssl,
@@ -472,24 +477,31 @@ impl PgPool {
         lost_if_closed(&client, r)
     }
 
-    /// 取消用户会话上正在执行的语句(编辑器的「停止」)。返回服务器是否接受了取消请求;
+    /// 取消用户会话上正在执行的语句,不管是谁的(编辑器的「停止」用 [`Self::cancel_run`])。
     /// 会话空闲时请求被忽略,不影响之后的语句。语句在用户开的事务里时,事务随之进入出错状态,
     /// 与 psql 里按 Ctrl+C 一样需要用户 ROLLBACK。
     pub async fn cancel(&self, id: &str) -> AppResult<bool> {
         let conn = self.get(id)?;
-        let sql = format!("SELECT pg_cancel_backend({})", conn.session_pid);
-        let mut aux = conn.aux().await?;
-        let client = aux.as_mut().expect("aux 已建立");
-        let r = run_capped(client, &sql, Some(1)).await?;
-        Ok(r.rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref()) == Some("t"))
+        conn.send_cancel().await?;
+        Ok(true)
     }
 
-    /// 逐行把结果交给 `sink`(整表 / 整库导出,辅助会话):不收集全部行,不挡用户会话。
-    pub async fn stream_meta(&self, id: &str, sql: &str, sink: &mut dyn crate::export::RowSink) -> AppResult<()> {
-        use futures_util::StreamExt;
+    /// 停止某一次执行:只在它正占着用户会话时取消,别的执行占着时什么都不做。
+    pub async fn cancel_run(&self, id: &str, run: &Arc<Run>) -> AppResult<bool> {
         let conn = self.get(id)?;
-        let mut aux = conn.aux().await?;
-        let client = aux.as_mut().expect("aux 已建立");
+        let holder = conn.holder.lock().await;
+        if !exec::holds(&holder, run) {
+            return Ok(false);
+        }
+        conn.send_cancel().await?;
+        Ok(true)
+    }
+
+    /// 逐行把结果交给 `sink`(整表 / 整库导出,每次另开一条会话):不收集全部行,
+    /// 导出再久也不挡用户会话与辅助会话。看到的是已提交的数据,用户事务里没提交的改动不在内。
+    pub async fn stream_dedicated(&self, id: &str, sql: &str, sink: &mut dyn crate::export::RowSink) -> AppResult<()> {
+        use futures_util::StreamExt;
+        let client = self.dedicated(id).await?;
         let stream = client.simple_query_raw(sql).await.map_err(|e| {
             AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(describe(&e))
         })?;
@@ -558,11 +570,42 @@ impl PgPool {
 impl PgConn {
     /// 拿到用户会话(持有锁);已断开时直接报「连接已断开」—— 不悄悄换新会话,事务、临时表丢了用户要知道。
     async fn session(&self) -> AppResult<tokio::sync::MutexGuard<'_, Client>> {
-        let client = self.session.lock().await;
+        let run = exec::current();
+        let client = exec::wait(&run, self.session.lock()).await?;
         if client.is_closed() {
             return Err(AppError::connection_lost("connection closed"));
         }
+        let mut holder = self.holder.lock().await;
+        exec::check(&run)?;
+        *holder = run;
+        drop(holder);
         Ok(client)
+    }
+
+    /// 按协议取消用户会话上的语句:另开一条短连接(与建连同一条路:SSH 通道 / 直连,TLS 照旧)
+    /// 送出取消请求,等服务器处理完(关掉这条连接)才返回,之后换上的语句不会被它误伤。
+    async fn send_cancel(&self) -> AppResult<()> {
+        let failed = |e: String| AppError::new(ErrorKind::Query, t!("core.err.cancel_failed")).with_detail(e);
+        match tokio::time::timeout(CONNECT_TIMEOUT, self.send_cancel_inner()).await {
+            Ok(r) => r.map_err(failed),
+            Err(_) => Err(failed(t!("core.err.connect_timeout").to_string())),
+        }
+    }
+
+    async fn send_cancel_inner(&self) -> Result<(), String> {
+        use tokio_postgres::config::Host;
+        if let Some(stream) = self.target.open_stream().await {
+            return cancel_over(&self.cancel, stream.map_err(|e| e.display())?, &self.target.tls_host, self.ssl).await;
+        }
+        let port = self.config.get_ports().first().copied().unwrap_or(5432);
+        let (host, tls_host) = match (self.config.get_hostaddrs().first(), self.config.get_hosts().first()) {
+            (Some(ip), Some(Host::Tcp(h))) => (ip.to_string(), h.clone()),
+            (_, Some(Host::Tcp(h))) => (h.clone(), h.clone()),
+            // Unix 套接字:交给驱动按原样连
+            _ => return self.cancel.cancel_query(tls_connector(self.ssl)).await.map_err(|e| describe(&e)),
+        };
+        let stream = tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
+        cancel_over(&self.cancel, stream, &tls_host, self.ssl).await
     }
 
     /// 拿到辅助会话(没建或已断开时先建),返回时持有它的锁,保证 Some。
@@ -578,14 +621,46 @@ impl PgConn {
     }
 }
 
-async fn backend_pid(client: &Client) -> AppResult<i32> {
-    let r = run_capped(client, "SELECT pg_backend_pid()", Some(1)).await?;
-    r.rows
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|v| v.as_deref())
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.connect_failed", db = "PostgreSQL")))
+/// 在一条刚连上的流上发取消请求,并等到服务器关掉连接。
+async fn cancel_over<S>(token: &CancelToken, stream: S, tls_host: &str, ssl: SslMode) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncReadExt;
+    use tokio_postgres::tls::MakeTlsConnect;
+    let shared = SharedStream(Arc::new(std::sync::Mutex::new(stream)));
+    let mut rest = SharedStream(shared.0.clone());
+    let mut make = tls_connector(ssl);
+    let tls = <MakeRustlsConnect as MakeTlsConnect<SharedStream<S>>>::make_tls_connect(&mut make, tls_host)
+        .map_err(|e| e.to_string())?;
+    token.cancel_query_raw(shared, tls).await.map_err(|e| describe(&e))?;
+    // 驱动写完请求就返回;服务器发出中断后才关连接,读到结尾(或被重置)即已送达
+    let mut buf = [0u8; 256];
+    while matches!(rest.read(&mut buf).await, Ok(n) if n > 0) {}
+    Ok(())
+}
+
+/// 可以留一份在手上的流:驱动用完丢掉它那一份后,还能接着读到服务器关闭连接。
+struct SharedStream<S>(Arc<std::sync::Mutex<S>>);
+
+impl<S: AsyncRead + Unpin> AsyncRead for SharedStream<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for SharedStream<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_shutdown(cx)
+    }
 }
 
 /// 会话当前是否处在事务块里(`BEGIN` 之后、提交 / 回滚之前)。

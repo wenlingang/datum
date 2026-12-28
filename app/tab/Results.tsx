@@ -186,6 +186,7 @@ export function Results(props: { m: TabModel }) {
       <If when={m.err() !== null && body() !== "error"}>
         <View class="border-b border-border">
           <ErrorText testID="query-error" mono class="px-3 py-2" text={m.err() ?? ""} />
+          <ReconnectHint connId={m.connId} />
         </View>
       </If>
       <If when={(m.multi()?.length ?? 0) > 1 ? m.multi() : null}>{(list) => <StmtTabs m={m} list={list()} />}</If>

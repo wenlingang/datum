@@ -15,6 +15,7 @@ pub mod core;
 pub mod data_diff;
 pub mod erd;
 pub mod error;
+pub mod exec;
 pub mod explain;
 pub mod export;
 pub mod grid;

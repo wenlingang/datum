@@ -210,6 +210,8 @@ export interface TabModel {
   readonly undo: Signal<UndoPrep | null>;
   /** 撤销确认框是否打开 */
   readonly undoOpen: Signal<boolean>;
+  /** 撤销正在执行(确认按钮置灰) */
+  readonly undoBusy: Signal<boolean>;
 
   /** 最近一次 Explain 的执行计划(其他执行会清掉);planView 选树形或原始输出 */
   readonly plan: Signal<Plan | null>;
@@ -233,7 +235,9 @@ export interface TabModel {
   pendingLoad: boolean;
   /** 递增:只有最新一次异步执行的结果生效 */
   token: number;
-  /** 用户点了「停止」:这次执行结束时不给完成提示 */
+  /** 当前这次执行的 id:「停止」只停它,不碰同一连接上别的标签页 */
+  runId: string;
+  /** 用户点了「停止」:这次执行里还没发出的语句不再执行,结束时也不给完成提示 */
   stopRequested: boolean;
   filterSeq: number;
   viewCache: { result: QueryResult | null; applied: FilterRow[]; conj: Conj; out: number[] } | null;
@@ -321,6 +325,7 @@ export function createModel(kind: "table" | "query", connId: string, dbKind: DbK
     lastRun: signal<{ sql: string; explain: boolean } | null>(null),
     undo: signal<UndoPrep | null>(null),
     undoOpen: signal(false),
+    undoBusy: signal(false),
     plan: signal<Plan | null>(null),
     planView: signal<"tree" | "raw">("tree"),
     params: signal<ParamsGate | null>(null),
@@ -331,6 +336,7 @@ export function createModel(kind: "table" | "query", connId: string, dbKind: DbK
     revealed: signal<{ of: QueryResult | null; keys: string[] }>({ of: null, keys: [] }),
     pendingLoad: false,
     token: 0,
+    runId: "",
     stopRequested: false,
     filterSeq: 0,
     viewCache: null,
@@ -559,7 +565,7 @@ export function changesSchema(sql: string): boolean {
 
 /** 写语句执行前的撤销准备;出错时以原因的形式返回(不阻止执行)。 */
 function prepareUndo(m: TabModel, sql: string): Promise<UndoPrep> {
-  return db.undoPrepare(m.dbKind, m.connId, sql).catch((e): UndoPrep => ({ statements: [], rows: 0, reason: errorText(e) }));
+  return db.undoPrepare(m.dbKind, m.connId, sql, m.runId).catch((e): UndoPrep => ({ statements: [], rows: 0, reason: errorText(e) }));
 }
 
 /** 执行一条 SQL;成功走 `onOk`,失败把错误挂到结果区。 */
@@ -583,8 +589,8 @@ async function spawnQuery(
   const watch = watchLongQuery(m, token);
   try {
     const r = readOnly
-      ? await db.queryReadOnly(m.dbKind, m.connId, sql, limit)
-      : await db.query(m.dbKind, m.connId, sql, limit);
+      ? await db.queryReadOnly(m.dbKind, m.connId, sql, limit, m.runId)
+      : await db.query(m.dbKind, m.connId, sql, limit, m.runId);
     onSettled?.(r, null, Date.now() - started);
     clearTimeout(watch);
     if (token !== m.token) return;
@@ -593,6 +599,7 @@ async function spawnQuery(
       m.err.set(null);
       onOk(r, Date.now() - started);
     });
+    readSettled(m);
     queryFinished(m, true, Date.now() - started);
   } catch (e) {
     // 写操作出错也留痕(界面上丢弃的过期结果不算:那次执行仍然发生了)
@@ -603,20 +610,49 @@ async function spawnQuery(
       m.running.set(false);
       m.err.set(errorText(e));
       reportError(m.connId, e);
-      m.result.set(null);
-      m.gridSelection.set(null);
+      // 表浏览(筛选值写错、翻页失败):保留原来的结果与筛选条,报错显示在网格上方,改完条件能再试
+      if (m.kind !== "table") {
+        m.result.set(null);
+        m.gridSelection.set(null);
+      }
     });
+    readSettled(m);
     queryFinished(m, false, Date.now() - started);
   }
+}
+
+/** 提交期间翻页 / 排序的表 tab:那次读取可能早于提交完成,等它结束后按新的页与排序再读一次。 */
+const rereadAfter = new WeakSet<TabModel>();
+
+/** 表 tab 的一次读取结束:有提交在等着就重读。 */
+function readSettled(m: TabModel) {
+  if (rereadAfter.delete(m)) refresh(m);
 }
 
 /** 查询跑到这么久才算「长查询」:结束时给完成提示(短的不打扰)。 */
 const LONG_QUERY_MS = 10_000;
 
-/** 开始执行时调用:清掉上次的「停止」;查询跑到 LONG_QUERY_MS 还没结束,就在这时问一次通知权限
+/** 开始一次执行(含准备阶段):换新 id、清掉上次的「停止」。 */
+function beginRun(m: TabModel) {
+  m.runId = newJournalId();
+  m.stopRequested = false;
+}
+
+/** 准备阶段被停止:语句没有执行,结果区显示「已取消」。 */
+function showCancelled(m: TabModel) {
+  batch(() => {
+    m.running.set(false);
+    m.err.set(t("tab.run_cancelled"));
+    m.result.set(null);
+    m.multi.set(null);
+    m.plan.set(null);
+    m.gridSelection.set(null);
+  });
+}
+
+/** 开始执行时调用:查询跑到 LONG_QUERY_MS 还没结束,就在这时问一次通知权限
  *  (不在每次执行时问:短查询不该弹系统授权框)。返回的定时器在结束时清掉。 */
 function watchLongQuery(m: TabModel, token: number): ReturnType<typeof setTimeout> {
-  m.stopRequested = false;
   return setTimeout(() => {
     if (m.kind === "query" && m.running() && token === m.token) void askNotifyPermission();
   }, LONG_QUERY_MS);
@@ -652,12 +688,13 @@ function resetFilter(m: TabModel) {
   });
 }
 
-/** 停止编辑器正在执行的语句:服务器端中止(PG / MySQL;SQLite 中断本地执行),被停的那次执行以「已取消」报错结束,
- *  多语句执行随之停在这一条。只发请求,结果仍由原来的执行流程落到结果区。 */
+/** 停止这个标签页的这次执行:正在跑的语句在服务器端中止(PG / MySQL;SQLite 中断本地执行),还在排队等连接、
+ *  或还在准备(抓撤销快照、评估改表结构)就不再执行;同一连接上别的标签页不受影响。
+ *  被停的那次执行以「已取消」报错结束,多语句执行随之停在这一条。只发请求,结果仍由原来的执行流程落到结果区。 */
 export function stop(m: TabModel) {
   if (!m.running() || !supportsCancel(m.dbKind)) return;
   m.stopRequested = true;
-  db.cancelQuery(m.dbKind, m.connId).catch((e) => m.err.set(errorText(e)));
+  db.cancelQuery(m.dbKind, m.connId, m.runId).catch((e) => m.err.set(errorText(e)));
 }
 
 /** 运行编辑器里的 SQL(或 Redis 命令)。`override` 用于「插入并运行」「再次执行历史」。 */
@@ -725,6 +762,7 @@ export function run(m: TabModel, override?: string, skipHistory = false, skipRis
     void runMany(m, statements, skipHistory);
     return;
   }
+  beginRun(m);
   const query = sqlText.isQuery(sql);
   const write = isWrite(m, sql);
   m.lastRun.set({ sql, explain: false });
@@ -756,7 +794,9 @@ export function run(m: TabModel, override?: string, skipHistory = false, skipRis
     void prepareUndo(m, sql).then((undo) => {
         // 等待期间又执行了别的(或标签页被重用):放弃这次
         if (m.token !== token) return;
-        void go(undo);
+        // 准备期间点了「停止」:语句不再执行
+        if (m.stopRequested) showCancelled(m);
+        else void go(undo);
       });
     return;
   }
@@ -767,10 +807,15 @@ export function run(m: TabModel, override?: string, skipHistory = false, skipRis
  *  否则直接执行。评估失败不拦着(表不存在之类的错误执行时自会报出)。 */
 async function assessThenRun(m: TabModel, gate: RiskGate) {
   const token = m.token;
+  beginRun(m);
   m.running.set(true);
   await loadAlters(m, gate);
   // 等待期间又执行了别的(或标签页被重用):放弃这次
   if (m.token !== token) return;
+  if (m.stopRequested) {
+    showCancelled(m);
+    return;
+  }
   m.running.set(false);
   const high = gate.alters().some((a) => a.state === "ok" && a.assessment.risk === "high");
   if (high) {
@@ -790,6 +835,7 @@ export function runAll(m: TabModel) {
  *  合成一份倒序的整体撤销;任一条不能撤销就整体不提供(给出那条的原因)。 */
 async function runMany(m: TabModel, statements: string[], skipHistory: boolean) {
   const token = ++m.token;
+  beginRun(m);
   const readOnly = m.readOnlyNext;
   m.readOnlyNext = false;
   batch(() => {
@@ -816,13 +862,19 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
       out.push({ sql, result: null, error: null, elapsedMs: null, isQuery, skipped: true });
       continue;
     }
-    const undo = !readOnly && !sqlText.isReadOnly(sql) ? await prepareUndo(m, sql) : null;
+    const undo = !m.stopRequested && !readOnly && !sqlText.isReadOnly(sql) ? await prepareUndo(m, sql) : null;
     if (token !== m.token) return;
+    // 上一条执行完到这一条发出之间点了「停止」:停在这一条
+    if (m.stopRequested) {
+      out.push({ sql, result: null, error: t("tab.run_cancelled"), elapsedMs: null, isQuery, skipped: false });
+      failed = true;
+      continue;
+    }
     const started = Date.now();
     try {
       const r = readOnly
-        ? await db.queryReadOnly(m.dbKind, m.connId, sql, maxRows())
-        : await db.query(m.dbKind, m.connId, sql, maxRows());
+        ? await db.queryReadOnly(m.dbKind, m.connId, sql, maxRows(), m.runId)
+        : await db.query(m.dbKind, m.connId, sql, maxRows(), m.runId);
       if (token !== m.token) return;
       const elapsed = Date.now() - started;
       out.push({ sql, result: r, error: null, elapsedMs: elapsed, isQuery, skipped: false });
@@ -908,8 +960,11 @@ export function selectResult(m: TabModel, i: number) {
 /** 撤销最近一次写操作:在一个事务里执行反向语句。 */
 export async function undoLast(m: TabModel) {
   const undo = m.undo();
-  if (!undo || undo.statements.length === 0) return;
+  // 上一次撤销还没结束:连点确认不再执行第二遍
+  if (!undo || undo.statements.length === 0 || m.undoBusy()) return;
+  m.undoBusy.set(true);
   const ok = await runUndo(m.dbKind, m.connId, undo);
+  m.undoBusy.set(false);
   if (ok) {
     batch(() => {
       m.undo.set(null);
@@ -1012,6 +1067,7 @@ export function canAnalyze(m: TabModel): boolean {
 }
 
 async function runExplain(m: TabModel, sql: string, analyze: boolean) {
+  beginRun(m);
   const token = ++m.token;
   batch(() => {
     m.multi.set(null);
@@ -1021,7 +1077,7 @@ async function runExplain(m: TabModel, sql: string, analyze: boolean) {
   });
   const started = Date.now();
   try {
-    const plan = await db.explainPlan(m.dbKind, m.connId, sql, analyze);
+    const plan = await db.explainPlan(m.dbKind, m.connId, sql, analyze, m.runId);
     if (token !== m.token) return;
     batch(() => {
       m.running.set(false);
@@ -1187,6 +1243,7 @@ async function refreshTable(m: TabModel, table: string) {
     });
     // 总行数估算另起一次读,不挡这一页的显示;翻页时已有估算就不再查
     if (m.page() === 0 || m.rowEstimate() === null) void loadRowEstimate(m, table, token);
+    readSettled(m);
   } catch (e) {
     if (token !== m.token) return;
     batch(() => {
@@ -1194,6 +1251,7 @@ async function refreshTable(m: TabModel, table: string) {
       m.err.set(errorText(e));
       reportError(m.connId, e);
     });
+    readSettled(m);
   }
 }
 
@@ -1340,16 +1398,22 @@ export async function commit(m: TabModel, skipRisk = false) {
       });
       m.deletes.update((l) => l.filter((v) => !sentDeletes.includes(v)));
     });
-    if (token !== m.token) return;
-    batch(() => {
-      m.running.set(false);
-      m.undo.set(prep.undo.statements.length > 0 ? prep.undo : null);
-    });
+    m.undo.set(prep.undo.statements.length > 0 ? prep.undo : null);
     if (deletes.length > 0) toast.success(t("tab.deleted_rows", { n: deletes.length }));
-    refresh(m);
+    // 提交期间翻了页 / 排了序,那次读取还没回来:等它结束再读,免得把用户要去的那一页顶掉
+    if (token !== m.token && m.running()) rereadAfter.add(m);
+    else {
+      m.running.set(false);
+      refresh(m);
+    }
   } catch (e) {
     recordWrite({ connId: m.connId, source: "grid", sql, ok: false, error: errorText(e), elapsedMs: Date.now() - started });
-    if (token !== m.token) return;
+    if (token !== m.token) {
+      // 提交期间翻了页 / 排了序:结果区的报错归那次读取用,这里用提示告诉用户没提交成功(暂存还在)
+      reportError(m.connId, e);
+      toast.error(t("tab.commit_failed", { error: errorText(e) }));
+      return;
+    }
     // 暂存保留:结果区把报错放在网格上方,网格与暂存标记照常显示,改完再提交
     batch(() => {
       m.running.set(false);

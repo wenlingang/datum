@@ -266,6 +266,27 @@ pub async fn cancel_query(state: &AppState, kind: &DbKind, id: &str) -> AppResul
     }
 }
 
+/// 停止编辑器的某一次执行(`run` 是执行时给 [`crate::exec::scope`] 的 id):正占着用户会话就在服务器端
+/// 中止它的语句,还在排队就不再等;同一连接上别的标签页的语句不受影响。返回是否发出了有效的取消。
+pub async fn stop_run(state: &AppState, kind: &DbKind, id: &str, run: &str) -> AppResult<bool> {
+    let Some(r) = state.runs.stop(run) else { return Ok(false) };
+    let mut sent = false;
+    // 取消可能正好落在两条语句之间(如切只读与正式语句之间)而不起作用:没结束就再发几次
+    for _ in 0..5 {
+        sent |= match kind {
+            DbKind::Pg => state.pg_pool.cancel_run(id, &r).await?,
+            DbKind::Mysql => state.my_pool.cancel_run(id, &r).await?,
+            DbKind::Sqlite => state.sqlite_pool.cancel_run(id, &r),
+            DbKind::Redis => return Ok(false),
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if !state.runs.is_active(run) {
+            break;
+        }
+    }
+    Ok(sent)
+}
+
 /// 预估一条写语句的影响范围:改写成只读的 COUNT 与预览查询,在数据库强制只读的会话里执行。
 /// 改写不了的语句(数据修改 CTE、INSERT 等)返回 None。
 pub async fn write_impact(state: &AppState, kind: &DbKind, id: &str, stmt: &str) -> AppResult<Option<WriteImpact>> {
@@ -1142,7 +1163,7 @@ pub async fn export_database(
     parts.join("\n\n")
 }
 
-/// 把一条查询的结果逐行写进 `sink`(导出用;PG 走辅助会话、MySQL 走连接池,不挡编辑器)。
+/// 把一条查询的结果逐行写进 `sink`(导出用;PG 另开会话、MySQL 走连接池,不挡编辑器与元数据查询)。
 /// sink 用完交还给调用方(收尾或丢弃由它决定)。
 pub async fn stream_query<S: crate::export::RowSink + 'static>(
     state: &AppState,
@@ -1152,7 +1173,7 @@ pub async fn stream_query<S: crate::export::RowSink + 'static>(
     mut sink: S,
 ) -> (S, AppResult<()>) {
     let r = match kind {
-        DbKind::Pg => state.pg_pool.stream_meta(id, sql, &mut sink).await,
+        DbKind::Pg => state.pg_pool.stream_dedicated(id, sql, &mut sink).await,
         DbKind::Mysql => state.my_pool.stream_pool(id, sql, &mut sink).await,
         DbKind::Sqlite => {
             let (id, sql) = (id.to_string(), sql.to_string());

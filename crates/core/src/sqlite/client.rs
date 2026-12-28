@@ -1,10 +1,11 @@
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::exec::{self, Run};
 pub use crate::pg::client::QueryResult;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection as SqliteConn;
 use rust_i18n::t;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// 一个已打开的库:连接各自一把锁(rusqlite::Connection 是 Send 但非 Sync),
@@ -12,6 +13,21 @@ use std::time::{Duration, Instant};
 struct Entry {
     conn: Mutex<SqliteConn>,
     interrupt: rusqlite::InterruptHandle,
+    /// 最近一次占着连接的执行(见 [`crate::exec`]);停止时持着它发中断,换人要等中断发完
+    holder: Mutex<Option<Arc<Run>>>,
+}
+
+impl Entry {
+    /// 拿到连接(持有锁)并登记是哪次执行在用;这次执行已经停止就不再执行。
+    fn lock(&self) -> AppResult<MutexGuard<'_, SqliteConn>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let run = exec::current();
+        let mut holder = self.holder.lock().unwrap();
+        exec::check(&run)?;
+        *holder = run;
+        drop(holder);
+        Ok(conn)
+    }
 }
 
 /// SQLite 的操作都是同步的。连接表只在查找时短暂加锁,一个库上的长查询不挡别的库;
@@ -73,7 +89,7 @@ impl SqlitePool {
         self.conns
             .lock()
             .unwrap()
-            .insert(id.to_string(), Arc::new(Entry { conn: Mutex::new(conn), interrupt }));
+            .insert(id.to_string(), Arc::new(Entry { conn: Mutex::new(conn), interrupt, holder: Mutex::new(None) }));
         Ok(())
     }
 
@@ -92,9 +108,21 @@ impl SqlitePool {
         f: impl FnOnce(&SqlitePool) -> AppResult<R> + Send + 'static,
     ) -> AppResult<R> {
         let pool = self.clone();
-        tokio::task::spawn_blocking(move || f(&pool)).await.map_err(|e| {
-            AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(e.to_string())
-        })?
+        let run = exec::current();
+        let inner = run.clone();
+        let task = tokio::task::spawn_blocking(move || exec::sync_scope(inner, || f(&pool)));
+        let done = |r: Result<AppResult<R>, tokio::task::JoinError>| {
+            r.map_err(|e| {
+                AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(e.to_string())
+            })?
+        };
+        let Some(run) = run else { return done(task.await) };
+        // 排队等锁时被停止:不再等(线程等到锁后看到已停止,不会执行)
+        tokio::select! {
+            biased;
+            r = task => done(r),
+            _ = run.dequeued() => Err(exec::cancelled()),
+        }
     }
 
     /// 停止该库上正在执行的语句(sqlite3_interrupt):语句以 interrupted 报错结束,
@@ -109,6 +137,18 @@ impl SqlitePool {
         busy
     }
 
+    /// 停止某一次执行:它正占着连接就中断;还在排队就让它不再等。返回是否发出了中断。
+    pub fn cancel_run(&self, id: &str, run: &Arc<Run>) -> bool {
+        let Ok(entry) = self.entry(id) else { return false };
+        let holder = entry.holder.lock().unwrap();
+        if !exec::holds(&holder, run) {
+            run.dequeue();
+            return false;
+        }
+        entry.interrupt.interrupt();
+        true
+    }
+
     pub fn is_connected(&self, id: &str) -> bool {
         self.conns.lock().unwrap().contains_key(id)
     }
@@ -121,13 +161,13 @@ impl SqlitePool {
     /// 持有连接锁执行一段同步操作(读结构 + 执行要在同一把锁里完成,中间插不进别的请求)。
     pub fn with_conn<R>(&self, id: &str, f: impl FnOnce(&SqliteConn) -> AppResult<R>) -> AppResult<R> {
         let entry = self.entry(id)?;
-        let conn = entry.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = entry.lock()?;
         f(&conn)
     }
 
     pub(crate) fn with_conn_mut<R>(&self, id: &str, f: impl FnOnce(&mut SqliteConn) -> AppResult<R>) -> AppResult<R> {
         let entry = self.entry(id)?;
-        let mut conn = entry.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = entry.lock()?;
         f(&mut conn)
     }
 
