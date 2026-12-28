@@ -110,13 +110,13 @@ async function loadImpacts(m: TabModel, gate: RiskGate) {
   }
 }
 
-/** 依次评估各条改表结构语句(只读版本与表信息,不执行 ALTER)。 */
-async function loadAlters(m: TabModel, gate: RiskGate) {
+/** 依次评估各条改表结构语句(只读版本与表信息,不执行 ALTER)。`run`:评估算作这次执行的一部分时给它的 id,可以停止。 */
+async function loadAlters(m: TabModel, gate: RiskGate, run: string | null = null) {
   for (let i = 0; i < gate.findings.length; i++) {
     if (!gate.findings[i].schemaChange) continue;
     let next: AlterState;
     try {
-      const assessment = await db.alterAssess(m.dbKind, m.connId, gate.findings[i].sql);
+      const assessment = await db.alterAssess(m.dbKind, m.connId, gate.findings[i].sql, run);
       next = assessment ? { state: "ok", assessment } : { state: "none" };
     } catch (e) {
       next = { state: "error", error: errorText(e) };
@@ -571,8 +571,12 @@ function isWrite(m: TabModel, sql: string): boolean {
 /** 会改表结构的语句(建 / 改 / 删表、视图、索引等):执行后要重新加载表清单、列与外键(补全用)。
  *  普通的增删改不用——每次都重新查一遍整库的列与外键太重。 */
 export function changesSchema(sql: string): boolean {
-  const body = sql.replace(/^(\s|--[^\n]*(\n|$)|\/\*[\s\S]*?\*\/)*/, "");
-  return /^(create|alter|drop|rename|comment)\b/i.test(body);
+  return /^(create|alter|drop|rename|comment)\b/i.test(skipComments(sql));
+}
+
+/** 去掉语句开头的空白与注释。 */
+function skipComments(sql: string): string {
+  return sql.replace(/^(\s|--[^\n]*(\n|$)|\/\*[\s\S]*?\*\/)*/, "");
 }
 
 /** 写语句执行前的撤销准备;出错时以原因的形式返回(不阻止执行)。 */
@@ -706,7 +710,11 @@ function resetFilter(m: TabModel) {
 export function stop(m: TabModel) {
   if (!m.running() || !supportsCancel(m.dbKind)) return;
   m.stopRequested = true;
-  db.cancelQuery(m.dbKind, m.connId, m.runId).catch((e) => m.err.set(errorText(e)));
+  const run = m.runId;
+  db.cancelQuery(m.dbKind, m.connId, run).catch((e) => {
+    // 等回应期间这次已经结束、又开始了新的一次:报错与它无关
+    if (m.runId === run) m.err.set(errorText(e));
+  });
 }
 
 /** 运行编辑器里的 SQL(或 Redis 命令)。`override` 用于「插入并运行」「再次执行历史」。 */
@@ -821,7 +829,7 @@ async function assessThenRun(m: TabModel, gate: RiskGate) {
   const token = m.token;
   beginRun(m);
   m.running.set(true);
-  await loadAlters(m, gate);
+  await loadAlters(m, gate, m.runId);
   // 等待期间又执行了别的(或标签页被重用):放弃这次
   if (m.token !== token) return;
   if (m.stopRequested) {
@@ -860,11 +868,14 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
   const watch = watchLongQuery(m, token);
   // SQLite:脚本可能自己写了 BEGIN / PRAGMA(如结构对比生成的重建表脚本),中途出错停下会把连接留在
   // 未结束的事务里、legacy_alter_table / foreign_keys 停在改过的值;先记下,出错后善后
-  const flags = m.dbKind === "sqlite" && !readOnly ? await db.sqliteSessionFlags(m.connId).catch(() => null) : null;
+  const flags = m.dbKind === "sqlite" && !readOnly ? await db.sqliteSessionFlags(m.connId, m.runId).catch(() => null) : null;
   if (token !== m.token) return;
   const out: StmtResult[] = [];
   let failed = false;
   let schemaChanged = false;
+  // 执行成功过的语句里有没有开事务的、有没有会留下影响的(出错后要不要善后、能不能回滚看它们)
+  let opened = false;
+  let touched = false;
   const undos: UndoPrep[] = [];
   // 同一次执行里的写操作在写操作记录里同属一批
   const batchId = newJournalId();
@@ -891,6 +902,9 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
       const elapsed = Date.now() - started;
       out.push({ sql, result: r, error: null, elapsedMs: elapsed, isQuery, skipped: false });
       if (!isQuery && changesSchema(sql)) schemaChanged = true;
+      const body = skipComments(sql);
+      if (/^(begin|savepoint)\b/i.test(body)) opened = true;
+      if (/^(begin|savepoint|pragma)\b/i.test(body)) touched = true;
       if (undo) undos.push(undo);
       const jid =
         !readOnly && isWrite(m, sql)
@@ -912,8 +926,12 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
   if (token !== m.token) return;
   // 默认显示出错的那条,否则最后一条
   const errorAt = out.findIndex((x) => x.error !== null);
-  if (failed && flags) {
-    const rolledBack = await db.sqliteRecover(m.connId, flags).catch(() => false);
+  // 脚本没开过事务、没改过设置(包括一条都没发出就被停止)时没有要善后的;连接上若有事务,是别处开的,不能动
+  if (failed && flags && touched) {
+    // 善后可能也要排队:换一个新 id(原来的可能已经停止),再点「停止」只是不等它,善后仍会执行
+    m.runId = newJournalId();
+    const before = { ...flags, inTransaction: flags.inTransaction || !opened };
+    const rolledBack = await db.sqliteRecover(m.connId, before, m.runId).catch(() => false);
     if (token !== m.token) return;
     if (rolledBack && errorAt >= 0) {
       const item = out[errorAt];
@@ -975,8 +993,12 @@ export async function undoLast(m: TabModel) {
   // 上一次撤销还没结束:连点确认不再执行第二遍
   if (!undo || undo.statements.length === 0 || m.undoBusy()) return;
   m.undoBusy.set(true);
-  const ok = await runUndo(m.dbKind, m.connId, undo);
-  m.undoBusy.set(false);
+  let ok = false;
+  try {
+    ok = await runUndo(m.dbKind, m.connId, undo);
+  } finally {
+    m.undoBusy.set(false);
+  }
   if (ok) {
     batch(() => {
       m.undo.set(null);

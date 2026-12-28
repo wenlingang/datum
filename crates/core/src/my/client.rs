@@ -19,7 +19,7 @@ struct Session {
     /// 会话连接的服务器线程号(「停止」时 KILL QUERY 它,不用拿会话锁)
     thread: std::sync::atomic::AtomicU32,
     /// 最近一次占着会话的执行(见 [`crate::exec`]);停止时持着它发 KILL QUERY,换人要等 KILL 发完
-    holder: Mutex<Option<Arc<Run>>>,
+    holder: exec::Holder,
     /// 会话已断开:之后一直报「连接已断开」,直到重新连接(不悄悄从池里换一条,免得事务、变量、临时表无声丢失)
     lost: std::sync::atomic::AtomicBool,
 }
@@ -78,23 +78,48 @@ async fn read_only_on(
     max_rows: Option<u32>,
     timeout_ms: Option<u32>,
     guard: bool,
+    holder: Option<&exec::Holder>,
 ) -> AppResult<QueryResult> {
-    if guard {
-        conn.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(qerr)?;
-    }
+    let prepared = match guard {
+        true => conn.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(qerr),
+        false => Ok(()),
+    };
     let limited = match timeout_ms {
         Some(ms) => conn.query_drop(format!("SET SESSION max_execution_time = {ms}")).await.is_ok(),
         None => false,
     };
-    let result = MyPool::run_capped(conn, sql, max_rows).await;
+    // 只有语句本身可以被停止,前后切换与恢复会话设置的语句不接受取消
+    let result = match prepared {
+        Ok(()) => exec::stoppable(holder, MyPool::run_capped(conn, sql, max_rows)).await,
+        Err(e) => Err(e),
+    };
+    let mut restore = vec![];
     if limited {
-        conn.query_drop("SET SESSION max_execution_time = DEFAULT").await.map_err(qerr)?;
+        restore.push("SET SESSION max_execution_time = DEFAULT");
     }
     if guard {
-        conn.query_drop("SET SESSION TRANSACTION READ WRITE").await.map_err(qerr)?;
-        conn.query_drop("SET TRANSACTION READ WRITE").await.map_err(qerr)?;
+        restore.extend(["SET SESSION TRANSACTION READ WRITE", "SET TRANSACTION READ WRITE"]);
     }
-    result
+    let restored = restore_all(conn, &restore).await;
+    let r = result?;
+    restored?;
+    Ok(r)
+}
+
+/// 逐条执行恢复语句:一条失败也接着执行后面的,最后报第一个错误。
+/// 取消可能在语句刚结束时才到,落在紧接着的恢复语句上(1317),重试一次即可。
+async fn restore_all(conn: &mut mysql_async::Conn, statements: &[&str]) -> AppResult<()> {
+    let mut first = Ok(());
+    for sql in statements {
+        let mut r = conn.query_drop(*sql).await;
+        if matches!(&r, Err(mysql_async::Error::Server(e)) if e.code == 1317) {
+            r = conn.query_drop(*sql).await;
+        }
+        if first.is_ok() {
+            first = r.map_err(qerr);
+        }
+    }
+    first
 }
 
 /// 建连(含 TLS 握手与认证)最多等多久。
@@ -362,10 +387,7 @@ impl MyPool {
             guard.session.thread.store(conn.id(), std::sync::atomic::Ordering::Relaxed);
             *guard = Some(conn);
         }
-        let mut holder = guard.session.holder.lock().await;
-        exec::check(&run)?;
-        *holder = run;
-        drop(holder);
+        exec::claim(&guard.session.holder).await?;
         Ok(guard)
     }
 
@@ -446,6 +468,9 @@ impl MyPool {
         timeout_ms: Option<u32>,
     ) -> AppResult<QueryResult> {
         let mut guard = self.session(id).await?;
+        let session = guard.session.clone();
+        // 切只读与恢复期间不接受停止(见 read_only_on)
+        exec::release(&session.holder).await;
         let conn = guard.as_mut().expect("会话已建立");
         // 事务进行中时 SET TRANSACTION 报 1568;不在事务里则只作用于下一个事务(之后会恢复)
         let in_txn = match conn.query_drop("SET TRANSACTION READ ONLY").await {
@@ -463,12 +488,11 @@ impl MyPool {
             // 事务里改不了只读属性:放进保存点执行,结束后回到保存点 ——
             // 语句看得到事务里未提交的改动,而它自己造成的写入(如视图里调用的写函数)被撤销
             conn.query_drop("SAVEPOINT datum_ro").await.map_err(qerr)?;
-            let r = read_only_on(conn, sql, max_rows, timeout_ms, false).await;
-            let _ = conn.query_drop("ROLLBACK TO SAVEPOINT datum_ro").await;
-            let _ = conn.query_drop("RELEASE SAVEPOINT datum_ro").await;
+            let r = read_only_on(conn, sql, max_rows, timeout_ms, false, Some(&session.holder)).await;
+            let _ = restore_all(conn, &["ROLLBACK TO SAVEPOINT datum_ro", "RELEASE SAVEPOINT datum_ro"]).await;
             r
         } else {
-            read_only_on(conn, sql, max_rows, timeout_ms, true).await
+            read_only_on(conn, sql, max_rows, timeout_ms, true, Some(&session.holder)).await
         };
         match result {
             Err(e) if Self::drop_if_dead(&mut guard).await => Err(lost_from(e)),
@@ -486,7 +510,7 @@ impl MyPool {
     ) -> AppResult<QueryResult> {
         let pool = self.pool(id).await?;
         let mut conn = pool.get_conn().await.map_err(qerr)?;
-        read_only_on(&mut conn, sql, max_rows, timeout_ms, true).await
+        read_only_on(&mut conn, sql, max_rows, timeout_ms, true, None).await
     }
 
     /// 从连接池取一条连接独占使用(数据迁移);调用方用完应 `disconnect`,
@@ -567,7 +591,10 @@ impl MyPool {
         if !exec::holds(&holder, run) {
             return Ok(false);
         }
-        self.cancel(id).await
+        match tokio::time::timeout(CONNECT_TIMEOUT, self.cancel(id)).await {
+            Ok(r) => r,
+            Err(_) => Err(AppError::new(ErrorKind::Query, t!("core.err.cancel_failed")).with_detail(t!("core.err.connect_timeout"))),
+        }
     }
 
     async fn run_capped(

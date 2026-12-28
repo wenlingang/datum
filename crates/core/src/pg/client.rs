@@ -86,7 +86,7 @@ pub struct PgConn {
     /// 用户会话的取消令牌:停止时按协议另开一条短连接发取消,不占任何会话
     cancel: CancelToken,
     /// 最近一次占着用户会话的执行(见 [`crate::exec`]);停止时持着它发取消,换人要等取消送达
-    holder: Mutex<Option<Arc<Run>>>,
+    holder: exec::Holder,
     aux: Mutex<Option<Client>>,
     config: Config,
     ssl: SslMode,
@@ -471,7 +471,7 @@ impl PgPool {
         let conn = self.get(id)?;
         let client = conn.session().await?;
         let r = async {
-            run_read_only(&client, sql, max_rows, timeout_ms).await
+            run_read_only(&client, sql, max_rows, timeout_ms, Some(&conn.holder)).await
         }
         .await;
         lost_if_closed(&client, r)
@@ -497,11 +497,20 @@ impl PgPool {
         Ok(true)
     }
 
-    /// 逐行把结果交给 `sink`(整表 / 整库导出,每次另开一条会话):不收集全部行,
+    /// 逐行把结果交给 `sink`(整表 / 整库导出,另开一条会话,留在 `client` 里供同一次导出的下一张表接着用):不收集全部行,
     /// 导出再久也不挡用户会话与辅助会话。看到的是已提交的数据,用户事务里没提交的改动不在内。
-    pub async fn stream_dedicated(&self, id: &str, sql: &str, sink: &mut dyn crate::export::RowSink) -> AppResult<()> {
+    pub async fn stream_dedicated(
+        &self,
+        id: &str,
+        client: &mut Option<Client>,
+        sql: &str,
+        sink: &mut dyn crate::export::RowSink,
+    ) -> AppResult<()> {
         use futures_util::StreamExt;
-        let client = self.dedicated(id).await?;
+        if client.as_ref().is_none_or(|c| c.is_closed()) {
+            *client = Some(self.dedicated(id).await?);
+        }
+        let client = client.as_ref().expect("会话已建立");
         let stream = client.simple_query_raw(sql).await.map_err(|e| {
             AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(describe(&e))
         })?;
@@ -539,7 +548,7 @@ impl PgPool {
         let conn = self.get(id)?;
         let mut aux = conn.aux().await?;
         let client = aux.as_mut().expect("aux 已建立");
-        run_read_only(client, sql, max_rows, timeout_ms).await
+        run_read_only(client, sql, max_rows, timeout_ms, None).await
     }
 
     /// 按该连接的配置另建一条独立会话(数据迁移:长时间的读写不占用户会话与辅助会话)。
@@ -575,10 +584,7 @@ impl PgConn {
         if client.is_closed() {
             return Err(AppError::connection_lost("connection closed"));
         }
-        let mut holder = self.holder.lock().await;
-        exec::check(&run)?;
-        *holder = run;
-        drop(holder);
+        exec::claim(&self.holder).await?;
         Ok(client)
     }
 
@@ -692,7 +698,12 @@ async fn run_read_only(
     sql: &str,
     max_rows: Option<u32>,
     timeout_ms: Option<u32>,
+    holder: Option<&exec::Holder>,
 ) -> AppResult<QueryResult> {
+    // 切只读与恢复期间不接受停止:取消打在这些语句上会让会话留在只读、或让用户的事务进入出错状态
+    if let Some(h) = holder {
+        exec::release(h).await;
+    }
     let timeout = timeout_ms.map(|ms| format!("; SET statement_timeout = {ms}")).unwrap_or_default();
     if in_transaction(client).await? {
         run_capped(
@@ -704,7 +715,7 @@ async fn run_read_only(
             None,
         )
         .await?;
-        let result = run_capped(client, sql, max_rows).await;
+        let result = exec::stoppable(holder, run_capped(client, sql, max_rows)).await;
         // 语句出错时保存点之后的部分已中止,回到保存点即恢复;语句里若结束了事务,保存点已不在,
         // 这一步会失败,再单独恢复会话设置
         let restored = client
@@ -716,7 +727,7 @@ async fn run_read_only(
         return result;
     }
     run_capped(client, &format!("SET default_transaction_read_only = on{timeout}"), None).await?;
-    let result = run_capped(client, sql, max_rows).await;
+    let result = exec::stoppable(holder, run_capped(client, sql, max_rows)).await;
     // 语句可能留下中止或未结束的事务(如以 BEGIN 开头),先回滚再恢复,否则 RESET 会因事务已中止而失败
     let _ = client.batch_execute("ROLLBACK").await;
     reset_session(client, timeout_ms.is_some()).await?;

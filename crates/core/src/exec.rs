@@ -137,6 +137,32 @@ pub(crate) async fn wait<T>(run: &Option<Arc<Run>>, lock: impl Future<Output = T
     }
 }
 
+/// 会话上登记的「现在是哪次执行占着」。停止时持着它发取消,登记 / 注销都要等取消送达。
+pub(crate) type Holder = tokio::sync::Mutex<Option<Arc<Run>>>;
+
+/// 登记当前执行占着会话,从此可以被停止;已经停止就报「已取消」。
+pub(crate) async fn claim(holder: &Holder) -> AppResult<()> {
+    let run = current();
+    let mut h = holder.lock().await;
+    check(&run)?;
+    *h = run;
+    Ok(())
+}
+
+/// 注销:之后的语句(切只读、恢复会话设置)不会再收到取消。
+pub(crate) async fn release(holder: &Holder) {
+    *holder.lock().await = None;
+}
+
+/// 只在 `fut`(用户的语句本身)执行期间可以被停止;不是用户会话(没有 holder)就照常执行。
+pub(crate) async fn stoppable<T>(holder: Option<&Holder>, fut: impl Future<Output = AppResult<T>>) -> AppResult<T> {
+    let Some(h) = holder else { return fut.await };
+    claim(h).await?;
+    let r = fut.await;
+    release(h).await;
+    r
+}
+
 /// 占着会话的是不是这次执行。
 pub(crate) fn holds(holder: &Option<Arc<Run>>, run: &Arc<Run>) -> bool {
     holder.as_ref().is_some_and(|h| Arc::ptr_eq(h, run))

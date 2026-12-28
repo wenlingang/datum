@@ -131,9 +131,9 @@ impl Db {
     /// MySQL / MariaDB 改表结构语句的风险评估(只读版本与表信息,不执行 ALTER):
     /// `{ ops, algorithm, rebuild, blocksWrites, risk, rows, bytes, duration, guarded, … }`;
     /// 不是 MySQL 或不是改表结构的语句返回 null。
-    pub async fn alter_assess(kind: String, id: String, sql: String) -> Result<JsonValue, String> {
+    pub async fn alter_assess(kind: String, id: String, sql: String, run: Option<String>) -> Result<JsonValue, String> {
         let k = kind_of(&kind)?;
-        spawn(async move { service::alter_assess(&state(), &k, &id, &sql).await })
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), service::alter_assess(&st, &k, &id, &sql)).await })
             .await?
             .map_err(err)
             .and_then(json)
@@ -215,17 +215,17 @@ impl Db {
     }
 
     /// SQLite:连接上 legacy_alter_table / foreign_keys 的当前值 `{ legacyAlterTable, foreignKeys }`。
-    pub async fn sqlite_session_flags(id: String) -> Result<JsonValue, String> {
-        spawn(async move { service::sqlite_session_flags(&state(), &id).await })
+    pub async fn sqlite_session_flags(id: String, run: Option<String>) -> Result<JsonValue, String> {
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), service::sqlite_session_flags(&st, &id)).await })
             .await?
             .map_err(err)
             .and_then(json)
     }
 
     /// SQLite:多语句执行出错后善后——回滚未结束的事务、恢复执行前的设置;返回是否回滚了事务。
-    pub async fn sqlite_recover(id: String, before: JsonValue) -> Result<bool, String> {
+    pub async fn sqlite_recover(id: String, before: JsonValue, run: Option<String>) -> Result<bool, String> {
         let before = from(before, "before")?;
-        spawn(async move { service::sqlite_recover(&state(), &id, &before).await })
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), service::sqlite_recover(&st, &id, &before)).await })
             .await?
             .map_err(err)
     }

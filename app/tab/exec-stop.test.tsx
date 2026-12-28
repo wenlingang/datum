@@ -142,3 +142,38 @@ test("撤销确认按钮连点两次:只执行一次", async () => {
   expect(app.texts().some((s) => s.startsWith("Undo failed"))).toBe(false);
   app.dispose();
 });
+
+test("多条语句一条都没发出就停止:不回滚别处开着的事务", async () => {
+  const app = await start();
+  // 第一个标签页开着事务
+  await replaceSql(app, "CREATE TABLE keep_txn (id INTEGER PRIMARY KEY)");
+  await app.press("id:run");
+  await app.waitFor("id:open:keep_txn", T);
+  for (const sql of ["BEGIN", "INSERT INTO keep_txn VALUES (1)"]) {
+    await app.keyboard.press("mod+a");
+    await app.type("id:sql-editor", sql);
+    await app.press("id:run");
+    await app.waitUntil(() => app.texts().some((s) => s.startsWith("Executed successfully")), T);
+    await app.wait(300);
+  }
+  await hold(app);
+  // 第三个标签页的脚本排在慢语句后面,点停止立即结束
+  await app.keyboard.press("mod+t");
+  await app.type("id:sql-editor", "BEGIN; SELECT 1; COMMIT");
+  await app.keyboard.press("mod+shift+enter");
+  await app.waitFor("id:stop", T);
+  await app.press("id:stop");
+  await app.waitFor("id:stop", { state: "gone", timeout: 3000 });
+  await app.press("id:tab:SQL Query >> nth=1");
+  await app.press("id:stop");
+  await app.waitFor("id:stop", { state: "gone", ...T });
+  // 事务还在:能提交,数据没丢
+  await app.press("id:tab:SQL Query >> nth=0");
+  await app.press("text:INSERT INTO keep_txn VALUES (1)");
+  await app.keyboard.press("mod+a");
+  await app.type("id:sql-editor", "COMMIT");
+  await app.press("id:run");
+  await app.wait(500);
+  expect(app.shows("id:query-error")).toBe(false);
+  app.dispose();
+});

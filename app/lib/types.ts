@@ -1290,6 +1290,8 @@ export interface TransferProgress {
 export interface SqliteSessionFlags {
   legacyAlterTable: boolean;
   foreignKeys: boolean;
+  /** 当时已经在事务里:不是脚本开的,善后时不回滚 */
+  inTransaction: boolean;
 }
 
 /** SQLite 改表结构:一列。`orig` 是原表里的列名(新加的列为 null),改名 / 删列 / 调顺序靠它对应。 */

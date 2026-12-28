@@ -44,6 +44,8 @@ pub struct SqlitePool {
 pub struct SessionFlags {
     pub legacy_alter_table: bool,
     pub foreign_keys: bool,
+    /// 当时已经在事务里(别处手动 BEGIN 还没提交):那不是脚本开的,善后时不能替用户回滚
+    pub in_transaction: bool,
 }
 
 /// 把一个单元格的值统一成字符串(NULL → None)。二进制 BLOB 按 lossy UTF-8 呈现,
@@ -107,9 +109,26 @@ impl SqlitePool {
         &self,
         f: impl FnOnce(&SqlitePool) -> AppResult<R> + Send + 'static,
     ) -> AppResult<R> {
+        self.blocking_as(exec::current(), f).await
+    }
+
+    /// 同 [`Self::blocking`],但排队时被停止只是调用方不再等,操作仍会在轮到时执行
+    /// (脚本停下后的善后不能省:否则连接留在脚本没结束的事务里)。
+    pub async fn blocking_always<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&SqlitePool) -> AppResult<R> + Send + 'static,
+    ) -> AppResult<R> {
+        self.blocking_as(None, f).await
+    }
+
+    /// `inner`:操作在阻塞线程里以哪次执行的身份占用连接。
+    async fn blocking_as<R: Send + 'static>(
+        &self,
+        inner: Option<Arc<Run>>,
+        f: impl FnOnce(&SqlitePool) -> AppResult<R> + Send + 'static,
+    ) -> AppResult<R> {
         let pool = self.clone();
         let run = exec::current();
-        let inner = run.clone();
         let task = tokio::task::spawn_blocking(move || exec::sync_scope(inner, || f(&pool)));
         let done = |r: Result<AppResult<R>, tokio::task::JoinError>| {
             r.map_err(|e| {
@@ -179,16 +198,21 @@ impl SqlitePool {
                     AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(e.to_string())
                 })
             };
-            Ok(SessionFlags { legacy_alter_table: get("legacy_alter_table")?, foreign_keys: get("foreign_keys")? })
+            Ok(SessionFlags {
+                legacy_alter_table: get("legacy_alter_table")?,
+                foreign_keys: get("foreign_keys")?,
+                in_transaction: !c.is_autocommit(),
+            })
         })
     }
 
     /// 编辑器多语句执行中途出错停下后的善后:连接还在事务里(脚本自己写了 BEGIN,没走到 COMMIT)就回滚,
+    /// 执行前就开着的事务(`before.in_transaction`)不动;
     /// 再把 legacy_alter_table / foreign_keys 恢复成执行前的值(foreign_keys 在事务里改不了,所以先回滚)。
     /// 返回是否回滚了未结束的事务。
     pub fn recover(&self, id: &str, before: &SessionFlags) -> AppResult<bool> {
         self.with_conn(id, |c| {
-            let rolled_back = !c.is_autocommit();
+            let rolled_back = !c.is_autocommit() && !before.in_transaction;
             if rolled_back {
                 c.execute_batch("ROLLBACK").map_err(|e| {
                     AppError::new(ErrorKind::Query, t!("core.err.exec_failed")).with_detail(e.to_string())
@@ -332,7 +356,8 @@ fn read_only(conn: &mut SqliteConn, sql: &str, max_rows: Option<u32>, timeout_ms
             result = Err(AppError::new(ErrorKind::Query, t!("core.err.impact_timeout", secs = ms.div_ceil(1000))));
         }
     }
-    set(conn, false)?;
+    // 停止发出的中断可能正好落在这一句上:再来一次,不能让连接留在只读
+    set(conn, false).or_else(|_| set(conn, false))?;
     result
 }
 
@@ -543,6 +568,21 @@ mod tests {
         assert!(p.query("t", "SELECT * FROM zz").is_err(), "建表已回滚");
         // 没有未结束的事务时只恢复设置
         assert!(!p.recover("t", &before).unwrap());
+    }
+
+    #[test]
+    fn recover_keeps_transaction_opened_before_the_script() {
+        let p = pool();
+        p.query("t", "CREATE TABLE mine (a)").unwrap();
+        p.query("t", "BEGIN").unwrap();
+        p.query("t", "INSERT INTO mine VALUES (1)").unwrap();
+        let before = p.session_flags("t").unwrap();
+        assert!(before.in_transaction);
+        p.query("t", "PRAGMA legacy_alter_table = ON").unwrap();
+        assert!(!p.recover("t", &before).unwrap(), "不是脚本开的事务,不该回滚");
+        assert_eq!(p.session_flags("t").unwrap(), before);
+        p.query("t", "COMMIT").unwrap();
+        assert_eq!(p.query("t", "SELECT * FROM mine").unwrap().rows.len(), 1);
     }
 
     #[test]

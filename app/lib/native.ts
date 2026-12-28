@@ -172,8 +172,8 @@ export const db = {
   writeImpact: async (kind: DbKind, id: string, sql: string) =>
     (await Db.writeImpact(kind, id, sql)) as WriteImpact | null,
   /** MySQL 改表结构的风险评估(只读版本与表信息,不执行 ALTER);不是 MySQL 或不是改表结构的语句为 null。 */
-  alterAssess: async (kind: DbKind, id: string, sql: string) =>
-    (await Db.alterAssess(kind, id, sql)) as AlterAssessment | null,
+  alterAssess: async (kind: DbKind, id: string, sql: string, run: string | null = null) =>
+    (await Db.alterAssess(kind, id, sql, run)) as AlterAssessment | null,
   tableDetail: async (kind: DbKind, id: string, table: string) =>
     (await Db.tableDetail(kind, id, table)) as TableDetail,
   commitEdits: (kind: DbKind, id: string, edits: CellEdit[], deletes: RowDelete[]) =>
@@ -184,9 +184,9 @@ export const db = {
   importSqlProgress: (id: string) => Db.importSqlProgress(id) as SqlImportProgress | null,
   importSqlCancel: (id: string) => Db.importSqlCancel(id),
   /** SQLite:记下连接上 legacy_alter_table / foreign_keys 的当前值(多语句执行前)。 */
-  sqliteSessionFlags: async (id: string) => (await Db.sqliteSessionFlags(id)) as SqliteSessionFlags,
+  sqliteSessionFlags: async (id: string, run: string | null = null) => (await Db.sqliteSessionFlags(id, run)) as SqliteSessionFlags,
   /** SQLite:多语句执行出错后回滚未结束的事务并恢复设置;返回是否回滚了事务。 */
-  sqliteRecover: (id: string, before: SqliteSessionFlags) => Db.sqliteRecover(id, before) as Promise<boolean>,
+  sqliteRecover: (id: string, before: SqliteSessionFlags, run: string | null = null) => Db.sqliteRecover(id, before, run) as Promise<boolean>,
   /** SQLite 改表结构:读出表的现状。 */
   sqliteAlterLoad: async (id: string, table: string) => (await Db.sqliteAlterLoad(id, table)) as AlterSnapshot,
   /** SQLite 改表结构:生成脚本(不执行);目标结构不合法时报错。 */

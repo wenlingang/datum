@@ -195,3 +195,98 @@ async fn pg_export_does_not_block_stop_or_metadata() {
     })
     .await;
 }
+
+/// 只读执行进行中密集地停止:不管取消到得多晚,会话都要恢复可写,用户开着的事务不受影响。
+async fn stop_never_hits_restore(st: Arc<AppState>, kind: DbKind, id: String, short: &'static str) {
+    let q = |sql: &'static str| {
+        let (st, id) = (st.clone(), id.clone());
+        async move { service::query(&st, &kind, &id, sql, None).await.unwrap_or_else(|e| panic!("{sql}: {}", e.display())) }
+    };
+    q("CREATE TABLE ro_t (v INT)").await;
+    for in_txn in [false, true] {
+        if in_txn {
+            q("BEGIN").await;
+            q("INSERT INTO ro_t VALUES (100)").await;
+        }
+        for i in 0..40u64 {
+            let name = format!("ro-{in_txn}-{i}");
+            let task = {
+                let (st, id, name) = (st.clone(), id.clone(), name.clone());
+                tokio::spawn(async move {
+                    let _ = exec::scope(&st.runs, Some(&name), service::query_read_only_timeout(&st, &kind, &id, short, 10, 5000)).await;
+                })
+            };
+            // 每轮错开起点,多个停止连发,覆盖切只读、执行、恢复各阶段
+            tokio::time::sleep(Duration::from_millis(i % 20)).await;
+            let stops = (0..8).map(|_| service::stop_run(&st, &kind, &id, &name));
+            for r in futures_util::future::join_all(stops).await {
+                r.unwrap();
+            }
+            task.await.unwrap();
+            if !in_txn {
+                q("INSERT INTO ro_t VALUES (1)").await;
+            }
+        }
+        if in_txn {
+            q("INSERT INTO ro_t VALUES (100)").await;
+            q("COMMIT").await;
+        }
+    }
+    assert_eq!(q("SELECT COUNT(*) FROM ro_t WHERE v = 100").await.rows[0][0].as_deref(), Some("2"));
+    assert_eq!(q("SELECT COUNT(*) FROM ro_t WHERE v = 1").await.rows[0][0].as_deref(), Some("40"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn pg_stop_never_hits_restore() {
+    with_db(DbKind::Pg, "DATUM_TEST_PG", "postgres", |st, id| stop_never_hits_restore(st, DbKind::Pg, id, "SELECT pg_sleep(0.01)")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn mysql_stop_never_hits_restore() {
+    with_db(DbKind::Mysql, "DATUM_TEST_MYSQL", "root", |st, id| stop_never_hits_restore(st, DbKind::Mysql, id, "SELECT SLEEP(0.01)")).await;
+}
+
+/// 改表结构的评估排在别的语句后面时也能停。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn mysql_queued_alter_assess_can_be_stopped() {
+    with_db(DbKind::Mysql, "DATUM_TEST_MYSQL", "root", |st, id| async move {
+        let kind = DbKind::Mysql;
+        service::query(&st, &kind, &id, "CREATE TABLE al (id INT)", None).await.unwrap();
+        let a = run(&st, kind, &id, "a", "SELECT SLEEP(3)");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let b = {
+            let (st, id) = (st.clone(), id.clone());
+            tokio::spawn(async move {
+                exec::scope(&st.runs, Some("b"), service::alter_assess(&st, &kind, &id, "ALTER TABLE al ADD COLUMN x INT")).await.is_ok()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!service::stop_run(&st, &kind, &id, "b").await.unwrap());
+        assert!(!tokio::time::timeout(Duration::from_millis(500), b).await.expect("评估没有停下").unwrap());
+        assert!(!a.is_finished() && a.await.unwrap(), "不该中断 A");
+    })
+    .await;
+}
+
+/// 整库导出的各张表共用一条会话。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn pg_database_export_reuses_one_session() {
+    with_db(DbKind::Pg, "DATUM_TEST_PG", "postgres", |st, id| async move {
+        for v in ["v1", "v2", "v3"] {
+            service::query(&st, &DbKind::Pg, &id, &format!("CREATE VIEW {v} AS SELECT 'pid=' || pg_backend_pid() || ';' AS pid"), None).await.unwrap();
+        }
+        let path = std::env::temp_dir().join(format!("datum-stop-{}.sql", uuid::Uuid::new_v4()));
+        let tables = ["v1", "missing", "v2", "v3"].map(String::from);
+        service::export_database_to_file(&st, &DbKind::Pg, &id, &tables, &path).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let pids: Vec<&str> = text.split("pid=").skip(1).map(|x| x.split(';').next().unwrap()).collect();
+        assert_eq!(pids.len(), 3, "{text}");
+        assert!(pids.iter().all(|p| *p == pids[0]), "{pids:?}");
+        std::fs::remove_file(path).ok();
+    })
+    .await;
+}

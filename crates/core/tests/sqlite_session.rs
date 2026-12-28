@@ -133,3 +133,40 @@ async fn stop_only_its_own_run() {
     assert_eq!(r.rows[0][0].as_deref(), Some("0"));
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// 善后与读设置也算一次执行:排在别的标签页后面时能停止等待。善后停止等待后仍会执行(脚本开的事务要回滚)。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_flags_and_recover_can_be_stopped() {
+    let (dir, st) = state();
+    let id = connect(&st, &dir, "a");
+    service::connect(&st, &LITE, &id).await.unwrap();
+    let before = service::sqlite_session_flags(&st, &id).await.unwrap();
+    service::query(&st, &LITE, &id, "BEGIN", None).await.unwrap();
+    service::query(&st, &LITE, &id, "INSERT INTO t VALUES (1)", None).await.unwrap();
+    let a = {
+        let (st, id) = (st.clone(), id.clone());
+        tokio::spawn(async move { exec::scope(&st.runs, Some("a"), service::query(&st, &LITE, &id, ENDLESS, None)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let flags = {
+        let (st, id) = (st.clone(), id.clone());
+        tokio::spawn(async move { exec::scope(&st.runs, Some("f"), service::sqlite_session_flags(&st, &id)).await.is_ok() })
+    };
+    let recover = {
+        let (st, id) = (st.clone(), id.clone());
+        tokio::spawn(async move { exec::scope(&st.runs, Some("r"), service::sqlite_recover(&st, &id, &before)).await.is_ok() })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for (run, task) in [("f", flags), ("r", recover)] {
+        assert!(!service::stop_run(&st, &LITE, &id, run).await.unwrap());
+        assert!(!tokio::time::timeout(Duration::from_millis(500), task).await.expect("停止后应不再等").unwrap());
+    }
+    assert!(!a.is_finished(), "不该中断 A");
+    assert!(service::stop_run(&st, &LITE, &id, "a").await.unwrap());
+    a.await.unwrap().unwrap_err();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = service::query(&st, &LITE, &id, "SELECT COUNT(*) FROM t", None).await.unwrap();
+    assert_eq!(r.rows[0][0].as_deref(), Some("0"), "善后没有回滚脚本开的事务");
+    assert!(!service::sqlite_session_flags(&st, &id).await.unwrap().in_transaction);
+    std::fs::remove_dir_all(dir).ok();
+}
