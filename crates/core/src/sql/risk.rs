@@ -459,13 +459,15 @@ pub fn analyze_sql_mysql(doc: &str, strict: bool) -> Vec<MysqlFinding> {
             (at, MysqlFinding { finding: f, schema_change, assess_only: false })
         })
         .collect();
+    let mut seen: std::collections::HashSet<String> = found.iter().map(|(_, g)| g.finding.sql.clone()).collect();
     for l in lex(doc, Rules::MySql) {
         let raw = doc[l.range.clone()].trim();
-        if raw.is_empty() || found.iter().any(|(_, g)| g.finding.sql == raw) {
+        if raw.is_empty() || seen.contains(raw) {
             continue;
         }
         if let Some((kind, table)) = super::alter::schema_change(raw) {
             let finding = RiskFinding { sql: raw.to_string(), level: RiskLevel::Warning, kind: kind.into(), object: Some(table) };
+            seen.insert(raw.to_string());
             found.push((l.range.start, MysqlFinding { finding, schema_change: true, assess_only: true }));
         }
     }

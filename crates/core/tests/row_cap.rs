@@ -232,16 +232,14 @@ async fn mysql_stops_after_cap() {
 
 /// 表格批量删行的撤销准备:一批合成几条查询,撤销后数据与原来一致。
 async fn grid_undo(db: &Db) {
-    use datum_core::pg::edit::RowDelete;
     db.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, name VARCHAR(50), note TEXT)").await;
     let vals = (0..500).map(|i| format!("({i}, 'it''s {i}', {})", if i % 3 == 0 { "NULL".into() } else { format!("'n{i}'") }));
     db.exec(&format!("INSERT INTO items VALUES {}", vals.collect::<Vec<_>>().join(","))).await;
     let all = "SELECT * FROM items ORDER BY id";
     let before = service::query(&db.st, &db.kind, &db.id, all, None).await.unwrap().rows;
-    let del: Vec<RowDelete> =
-        (0..450).map(|i| RowDelete { table: "items".into(), pk_col: "id".into(), pk_value: i.to_string() }).collect();
+    let sql: Vec<String> = (0..450).map(|i| format!("DELETE FROM items WHERE id = '{i}'")).collect();
     let t = Instant::now();
-    let (sql, undo) = service::grid_undo_prepare(&db.st, &db.kind, &db.id, &[], &del).await.unwrap();
+    let undo = service::undo_prepare(&db.st, &db.kind, &db.id, &sql.join(";\n")).await.unwrap();
     println!("{:?} 删 450 行的撤销准备 {:?}", db.kind, t.elapsed());
     assert_eq!((undo.reason.as_deref(), undo.rows, undo.statements.len()), (None, 450, 450));
     assert_eq!(undo.snapshots.iter().map(|s| s.keys.len()).sum::<usize>(), 450);
