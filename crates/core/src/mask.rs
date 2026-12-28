@@ -455,7 +455,8 @@ pub struct Policy {
     pub overrides: BTreeMap<String, Override>,
     /// 表名 / 表别名能当值用(PG 的整行引用 `SELECT u FROM users u`);不知道是什么库时按能用处理
     pub row_refs: bool,
-    /// 各表的真实列名(加载过整库列信息时才有):UNION 里的 `*` 按它展开、按位置对列
+    /// 各表此刻的真实列名,给定时 UNION 里的 `*` 按它展开、按位置对列;没有就整列遮。
+    /// [`policy`] 不填:缓存的列信息可能已过期,也看不到会话里的 USE / search_path / 临时表,按它放行会漏遮
     pub tables: Option<std::sync::Arc<ColumnsByTable>>,
 }
 
@@ -1570,7 +1571,6 @@ pub fn policy(state: &AppState, conn_id: &str) -> Policy {
         .and_then(|cs| cs.into_iter().find(|c| c.id == conn_id));
     let mut p = Policy::from_settings(&settings, conn_id, conn.as_ref().map(|c| c.env));
     p.row_refs = conn.is_none_or(|c| c.kind == DbKind::Pg);
-    p.tables = state.columns.lock().unwrap().get(conn_id).cloned();
     p
 }
 
