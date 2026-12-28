@@ -1054,11 +1054,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn empty_password_respects_dbname() {
+        let port = test_config().get_ports().first().copied().unwrap_or(5432);
         let admin = PgPool::default();
         let mut admin_cfg = Config::new();
         admin_cfg
             .host("127.0.0.1")
-            .port(5432)
+            .port(port)
             .user("postgres")
             .dbname("postgres")
             .password("");
@@ -1078,7 +1079,7 @@ mod tests {
         let pool = PgPool::default();
         let mut cfg = Config::new();
         cfg.host("127.0.0.1")
-            .port(5432)
+            .port(port)
             .user("postgres")
             .dbname("dbstudio_dbname_test")
             .password("");
