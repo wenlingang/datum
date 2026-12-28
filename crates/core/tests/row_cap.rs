@@ -237,7 +237,8 @@ async fn grid_undo(db: &Db) {
     db.exec(&format!("INSERT INTO items VALUES {}", vals.collect::<Vec<_>>().join(","))).await;
     let all = "SELECT * FROM items ORDER BY id";
     let before = service::query(&db.st, &db.kind, &db.id, all, None).await.unwrap().rows;
-    let sql: Vec<String> = (0..450).map(|i| format!("DELETE FROM items WHERE id = '{i}'")).collect();
+    let q = if db.kind == PG { '"' } else { '`' };
+    let sql: Vec<String> = (0..450).map(|i| format!("DELETE FROM items WHERE {q}id{q} = '{i}'")).collect();
     let t = Instant::now();
     let undo = service::undo_prepare(&db.st, &db.kind, &db.id, &sql.join(";\n")).await.unwrap();
     println!("{:?} 删 450 行的撤销准备 {:?}", db.kind, t.elapsed());
@@ -299,7 +300,8 @@ async fn merged_undo_keeps_statement_order() {
     for kind in [PG, MY] {
         let db = Db::new(kind).await;
         let q = if kind == PG { '"' } else { '`' };
-        db.exec("CREATE TABLE u (id INT PRIMARY KEY, code VARCHAR(20) UNIQUE, b VARBINARY(20))".replace("VARBINARY(20)", if kind == PG { "bytea" } else { "VARBINARY(20)" }).as_str()).await;
+        let binary = if kind == PG { "bytea" } else { "VARBINARY(20)" };
+        db.exec(&format!("CREATE TABLE u (id INT PRIMARY KEY, code VARCHAR(20) UNIQUE, b {binary})")).await;
         db.exec("INSERT INTO u VALUES (1, 'A', NULL), (2, 'B', NULL)").await;
         db.exec("CREATE TABLE n (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES n (id))").await;
         db.exec("INSERT INTO n VALUES (5, NULL), (1, 5)").await;
