@@ -291,3 +291,30 @@ async fn pg_bulk_table_details_match_single() {
     println!("60 多张表的结构:一次取回 {bulk:?},逐表 {:?}", t.elapsed());
     db.drop().await;
 }
+
+/// 几条改动并成一次快照后,撤销仍按执行的倒序来:唯一列依次换值、自引用外键先删子行再删父行都撤得回去。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn merged_undo_keeps_statement_order() {
+    for kind in [PG, MY] {
+        let db = Db::new(kind).await;
+        let q = if kind == PG { '"' } else { '`' };
+        db.exec("CREATE TABLE u (id INT PRIMARY KEY, code VARCHAR(20) UNIQUE, b VARBINARY(20))".replace("VARBINARY(20)", if kind == PG { "bytea" } else { "VARBINARY(20)" }).as_str()).await;
+        db.exec("INSERT INTO u VALUES (1, 'A', NULL), (2, 'B', NULL)").await;
+        db.exec("CREATE TABLE n (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES n (id))").await;
+        db.exec("INSERT INTO n VALUES (5, NULL), (1, 5)").await;
+        let update = |id: u8, v: &str| format!("UPDATE u SET code = '{v}' WHERE {q}id{q} = '{id}'");
+        let delete = |id: u8| format!("DELETE FROM n WHERE {q}id{q} = '{id}'");
+        for (table, sql) in [("u", [update(1, "C"), update(2, "A")]), ("n", [delete(1), delete(5)])] {
+            let all = format!("SELECT * FROM {table} ORDER BY id");
+            let before = service::query(&db.st, &db.kind, &db.id, &all, None).await.unwrap().rows;
+            let undo = service::undo_prepare(&db.st, &db.kind, &db.id, &sql.join(";\n")).await.unwrap();
+            assert_eq!((undo.reason.as_deref(), undo.snapshots.len(), undo.statements.len()), (None, 1, 2), "{table}");
+            for s in sql.iter().chain(&undo.statements) {
+                db.exec(s).await;
+            }
+            assert_eq!(service::query(&db.st, &db.kind, &db.id, &all, None).await.unwrap().rows, before, "{table}");
+        }
+        db.drop().await;
+    }
+}

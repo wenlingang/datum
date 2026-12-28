@@ -89,12 +89,18 @@ pub fn point_condition(q: &super::impact::ImpactQuery) -> Option<&str> {
 }
 
 /// 把同一张表的几条 [`point_condition`] 快照并成一条查询(每行只会出现一次);不足两条或不能合并时为 None。
-pub fn merged_snapshot(group: &[super::impact::ImpactQuery]) -> Option<String> {
+/// 返回 (查询, 每行对应第几条语句的表达式):撤销要后执行的先来,行得按它倒序取回,
+/// 否则改过唯一列的几行、有自引用外键的几行会因为顺序不对撤不回去。
+pub fn merged_snapshot(group: &[super::impact::ImpactQuery]) -> Option<(String, String)> {
     if group.len() < 2 {
         return None;
     }
     let conds: Vec<String> = group.iter().map(|q| point_condition(q).map(|c| format!("({c})"))).collect::<Option<_>>()?;
-    Some(format!("SELECT * FROM {}\nWHERE {}\n", group[0].table, conds.join(" OR ")))
+    let rank: Vec<String> = conds.iter().enumerate().map(|(i, c)| format!("WHEN {c} THEN {i}")).collect();
+    Some((
+        format!("SELECT * FROM {}\nWHERE {}\n", group[0].table, conds.join(" OR ")),
+        format!("CASE {} END", rank.join(" ")),
+    ))
 }
 
 /// MySQL 里按二进制存的列类型(值按文本取回会失真)。
@@ -105,13 +111,25 @@ fn mysql_binary(data_type: &str) -> bool {
 
 /// 包一层快照查询,让数据库把值写成字面量:SQLite 全部列用 `quote()`(类型随值,BLOB 也无损);
 /// MySQL 只处理二进制列(`X'十六进制'`);PG 的 bytea 本来就以 `\x…` 文本往返,不用处理。
-/// 返回 (查询, 各列是否为字面量);列名与快照原样一致。
+/// 返回 (查询, 各列是否为字面量);列名与快照原样一致。`rank` 见 [`merged_snapshot`],给定时按它倒序取行。
 pub fn binary_safe_snapshot(
     snapshot_sql: &str,
+    rank: Option<&str>,
     columns: &[crate::pg::browse::ColumnInfo],
     d: Dialect,
 ) -> (String, Vec<bool>) {
-    let wrap = |exprs: Vec<String>| format!("SELECT {} FROM (\n{}\n) AS datum_snap", exprs.join(", "), snapshot_sql.trim());
+    // 序号在里层算好:外层的列已经换成字面量,MySQL 会拿它们去比
+    let wrap = |exprs: Vec<String>| {
+        let inner = snapshot_sql.trim();
+        match rank {
+            Some(rank) => format!(
+                "SELECT {} FROM (\n{}\n) AS datum_snap\nORDER BY datum_rank DESC",
+                exprs.join(", "),
+                inner.replacen("SELECT * FROM", &format!("SELECT *, {rank} AS datum_rank FROM"), 1)
+            ),
+            None => format!("SELECT {} FROM (\n{inner}\n) AS datum_snap", exprs.join(", ")),
+        }
+    };
     match d {
         Dialect::Sqlite if !columns.is_empty() => {
             let exprs = columns.iter().map(|c| format!("quote({0}) AS {0}", ident(&c.name, d))).collect();
@@ -131,7 +149,10 @@ pub fn binary_safe_snapshot(
                 .collect();
             (wrap(exprs), columns.iter().map(|c| mysql_binary(&c.data_type)).collect())
         }
-        _ => (snapshot_sql.to_string(), vec![]),
+        _ => match rank {
+            Some(rank) => (format!("{}\nORDER BY {rank} DESC", snapshot_sql.trim()), vec![]),
+            None => (snapshot_sql.to_string(), vec![]),
+        },
     }
 }
 
@@ -288,7 +309,8 @@ mod tests {
         let q = |sql: &str| crate::sql::impact::impact_query(sql, Dialect::Pg).unwrap();
         let a = q(r#"DELETE FROM "t" WHERE "id" = '1'"#);
         let b = q(r#"DELETE FROM "t" WHERE "id" = 'it''s' AND "k" = '2'"#);
-        let sql = merged_snapshot(&[a.clone(), b]).unwrap();
+        let (sql, rank) = merged_snapshot(&[a.clone(), b]).unwrap();
+        assert_eq!(rank, "CASE WHEN (\"id\" = '1') THEN 0 WHEN (\"id\" = 'it''s' AND \"k\" = '2') THEN 1 END");
         assert_eq!(sql.trim(), "SELECT * FROM \"t\"\nWHERE (\"id\" = '1') OR (\"id\" = 'it''s' AND \"k\" = '2')");
         assert_eq!(merged_snapshot(&[a.clone()]), None);
         for other in [

@@ -532,8 +532,12 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
                 pending.next();
             }
         }
+        let mut rank = None;
         let mut queries: Vec<String> = match undo::merged_snapshot(&group) {
-            Some(sql) => vec![sql],
+            Some((sql, order)) => {
+                rank = Some(order);
+                vec![sql]
+            }
             None => group.iter().map(|q| q.snapshot_sql.clone()).collect(),
         };
         let mut split = queries.len() < group.len();
@@ -542,8 +546,8 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
             for snapshot_sql in &queries {
                 // 二进制值让数据库写好字面量再取回(见 sql::undo 模块说明)
                 let (sql, literal) = match &detail {
-                    Some(det) => undo::binary_safe_snapshot(snapshot_sql, &det.columns, dialect),
-                    None => (snapshot_sql.clone(), vec![]),
+                    Some(det) => undo::binary_safe_snapshot(snapshot_sql, rank.as_deref(), &det.columns, dialect),
+                    None => undo::binary_safe_snapshot(snapshot_sql, rank.as_deref(), &[], dialect),
                 };
                 results.push((read_only_timeout(state, kind, id, &sql, max, UNDO_TIMEOUT_MS, meta).await?, literal));
             }
@@ -554,6 +558,7 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
                 }
                 // 行数上限按语句算:合并后才超出的,拆开逐条再查
                 split = false;
+                rank = None;
                 queries = group.iter().map(|q| q.snapshot_sql.clone()).collect();
                 continue;
             }
@@ -663,6 +668,15 @@ async fn undo_table_detail(state: &AppState, kind: &DbKind, id: &str, schema: Op
     match kind {
         DbKind::Pg => pg::browse::table_detail_in(&state.pg_pool, id, schema, table).await,
         DbKind::Mysql => my::browse::table_detail_in(&state.my_pool, id, schema, table).await,
+        // 必须和改数据的是同一条连接:另开的连接看不到临时表,列不对会把二进制值写坏
+        DbKind::Sqlite => {
+            let (id, name) = (id.to_string(), table.to_string());
+            let detail = state.sqlite_pool.blocking(move |p| sqlite::browse::table_detail_in_session(p, &id, &name)).await?;
+            if detail.columns.is_empty() {
+                return Err(AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(table.to_string()));
+            }
+            Ok(detail)
+        }
         _ => table_detail(state, kind, id, table).await,
     }
 }

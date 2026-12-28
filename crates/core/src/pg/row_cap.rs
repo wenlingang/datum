@@ -112,14 +112,18 @@ async fn settle(client: &Client) {
     }
 }
 
+/// 事务里的查询最多等辅助会话这么久。
+const AUX_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// 会话在用户的事务里时执行(调用方持有会话锁):用游标只取 `cap` 行,事务保持可用。
 /// 语句本身出错时与直接执行一样,事务进入出错状态。核对不出没有副作用时用同一个游标取完全部行。
 pub(super) async fn run_cursor(conn: &PgConn, client: &Client, sql: &str, cap: u32) -> AppResult<QueryResult> {
     let stmt = sql.trim().trim_end_matches(';');
     run_capped(client, &format!("DECLARE datum_row_cap NO SCROLL CURSOR FOR {stmt}"), None).await?;
-    let safe = match conn.aux().await {
-        Ok(aux) => holds(aux.as_ref().expect("aux 已建立"), &format!("SELECT {}", pure(conn.session_pid, sql))).await,
-        Err(_) => false,
+    // 辅助会话正被占着(如在导出)就不等,照旧读完:用户的事务不该因此一直开着
+    let safe = match tokio::time::timeout(AUX_WAIT, conn.aux()).await {
+        Ok(Ok(aux)) => holds(aux.as_ref().expect("aux 已建立"), &format!("SELECT {}", pure(conn.session_pid, sql))).await,
+        _ => false,
     };
     let count = if safe { cap.to_string() } else { "ALL".into() };
     let mut r = run_capped(client, &format!("FETCH {count} FROM datum_row_cap"), Some(cap)).await?;

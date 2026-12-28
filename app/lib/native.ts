@@ -516,7 +516,8 @@ export function mentionedTables(text: string, columns: ColumnsByTable): ColumnsB
     });
     tableNames.set(columns, names);
   }
-  const lowerText = text.toLowerCase();
+  // 名字里的引号在 SQL 里写成两个
+  const lowerText = text.toLowerCase().replaceAll('""', '"').replaceAll("``", "`");
   const words = new Set(lowerText.match(/[a-z0-9_]+/g) ?? []);
   const out: ColumnsByTable = {};
   for (const { name, lower, plain } of names) {
