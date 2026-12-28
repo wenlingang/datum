@@ -7,6 +7,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// 历史上限:超出后丢最旧的。
 pub const MAX_ENTRIES: usize = 200;
@@ -34,6 +35,136 @@ pub struct HistoryEntry {
     pub journal_id: Option<String>,
 }
 
+/// 头插新条目,超出上限丢最旧的;与头部条目 sql+connId 相同时原地更新(反复 ⌘↵ 同一条 SQL 不刷屏)。
+/// SQL 太长不记,返回 false。
+fn insert(entries: &mut Vec<HistoryEntry>, entry: HistoryEntry) -> bool {
+    if entry.sql.len() > MAX_SQL_BYTES {
+        return false;
+    }
+    match entries.first_mut() {
+        Some(head) if head.sql == entry.sql && head.conn_id == entry.conn_id => {
+            head.executed_at = entry.executed_at;
+            head.elapsed_ms = entry.elapsed_ms;
+            head.row_count = entry.row_count;
+            head.affected = entry.affected;
+            head.journal_id = entry.journal_id;
+        }
+        _ => {
+            entries.insert(0, entry);
+            entries.truncate(MAX_ENTRIES);
+        }
+    }
+    true
+}
+
+/// 历史的内存副本:每执行一条语句只改内存,由后台线程写盘,连着执行很多条时合并成几次写,
+/// 界面线程不等整份重写与 fsync。
+#[derive(Default)]
+pub struct HistoryStore {
+    inner: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    /// 后台写完一轮时通知
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// None:还没读过文件
+    entries: Option<Vec<HistoryEntry>>,
+    /// 内存副本对应的文件版本;文件被别的进程改过就重新读
+    stamp: Option<Stamp>,
+    dirty: bool,
+    writing: bool,
+}
+
+type Stamp = (std::time::SystemTime, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+impl HistoryStore {
+    /// 内存副本;没读过、或手上没有待写内容而文件已被别处改过时(重新)读文件。
+    fn entries<'a>(repo: &HistoryRepo, s: &'a mut State) -> &'a mut Vec<HistoryEntry> {
+        if s.entries.is_none() || (!s.dirty && !s.writing && s.stamp != stamp(&repo.path)) {
+            s.stamp = stamp(&repo.path);
+            s.entries = Some(repo.load());
+        }
+        s.entries.as_mut().expect("刚填上")
+    }
+
+    pub fn list(&self, repo: &HistoryRepo) -> Vec<HistoryEntry> {
+        Self::entries(repo, &mut self.inner.state.lock().unwrap()).clone()
+    }
+
+    /// 加一条,返回完整列表;写盘在后台进行。
+    pub fn append(&self, repo: HistoryRepo, entry: HistoryEntry) -> Vec<HistoryEntry> {
+        let mut s = self.inner.state.lock().unwrap();
+        let changed = insert(Self::entries(&repo, &mut s), entry);
+        let list = s.entries.clone().unwrap_or_default();
+        if !changed {
+            return list;
+        }
+        s.dirty = true;
+        if !s.writing {
+            s.writing = true;
+            let shared = self.inner.clone();
+            std::thread::spawn(move || shared.write_until_clean(&repo));
+        }
+        list
+    }
+
+    /// 改写全部内容并立即写盘(清空历史):先等后台那次写完,免得旧内容又盖回来。
+    pub fn replace(&self, repo: &HistoryRepo, f: impl FnOnce(&mut Vec<HistoryEntry>)) -> AppResult<Vec<HistoryEntry>> {
+        let mut s = self.inner.state.lock().unwrap();
+        while s.writing {
+            s = self.inner.idle.wait(s).unwrap();
+        }
+        let mut entries = Self::entries(repo, &mut s).clone();
+        f(&mut entries);
+        repo.save(&entries)?;
+        s.stamp = stamp(&repo.path);
+        s.entries = Some(entries.clone());
+        Ok(entries)
+    }
+
+    /// 等后台写完(退出前、测试用)。
+    pub fn flush(&self) {
+        let mut s = self.inner.state.lock().unwrap();
+        while s.writing {
+            s = self.inner.idle.wait(s).unwrap();
+        }
+    }
+}
+
+impl Drop for HistoryStore {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+impl Shared {
+    fn write_until_clean(&self, repo: &HistoryRepo) {
+        let mut s = self.state.lock().unwrap();
+        while s.dirty {
+            s.dirty = false;
+            let entries = s.entries.clone().unwrap_or_default();
+            drop(s);
+            // 写失败不打断用户:内容还在内存里,下一条执行后会再整份写一次
+            let _ = repo.save(&entries);
+            s = self.state.lock().unwrap();
+            s.stamp = stamp(&repo.path);
+        }
+        s.writing = false;
+        self.idle.notify_all();
+    }
+}
+
 /// 仿 ConnectionRepo:config_dir + 固定文件名的 JSON 读写。
 pub struct HistoryRepo {
     path: PathBuf,
@@ -54,27 +185,12 @@ impl HistoryRepo {
             .unwrap_or_default()
     }
 
-    /// 头插新条目;与头部条目 sql+connId 相同时原地更新(反复 ⌘↵ 同一条 SQL 不刷屏)。
-    /// 返回截断后的完整列表。
+    /// 头插新条目并写盘,返回截断后的完整列表。
     pub fn append(&self, entry: HistoryEntry) -> AppResult<Vec<HistoryEntry>> {
         let mut entries = self.load();
-        if entry.sql.len() > MAX_SQL_BYTES {
-            return Ok(entries);
+        if insert(&mut entries, entry) {
+            self.save(&entries)?;
         }
-        match entries.first_mut() {
-            Some(head) if head.sql == entry.sql && head.conn_id == entry.conn_id => {
-                head.executed_at = entry.executed_at;
-                head.elapsed_ms = entry.elapsed_ms;
-                head.row_count = entry.row_count;
-                head.affected = entry.affected;
-                head.journal_id = entry.journal_id;
-            }
-            _ => {
-                entries.insert(0, entry);
-                entries.truncate(MAX_ENTRIES);
-            }
-        }
-        self.save(&entries)?;
         Ok(entries)
     }
 
@@ -111,6 +227,32 @@ impl HistoryRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 连着加很多条:返回的列表立即可见,写完后文件与内存一致;清空后旧内容不会被后台写回来。
+    #[test]
+    fn store_writes_in_background_and_clear_wins() {
+        let (dir, _) = temp_repo("store");
+        let repo = || HistoryRepo::new(&dir);
+        let store = HistoryStore::default();
+        for i in 0..250 {
+            let list = store.append(repo(), entry(&format!("h{i}"), &format!("select {i}"), if i % 2 == 0 { "c1" } else { "c2" }));
+            assert_eq!(list[0].id, format!("h{i}"));
+        }
+        store.flush();
+        assert_eq!(repo().load(), store.list(&repo()));
+        assert_eq!(repo().load().len(), MAX_ENTRIES);
+        store.append(repo(), entry("last", "select x", "c1"));
+        let rest = store.replace(&repo(), |e| e.retain(|e| e.conn_id != "c1")).unwrap();
+        assert!(rest.iter().all(|e| e.conn_id == "c2") && !rest.is_empty());
+        store.flush();
+        assert_eq!(repo().load(), rest);
+        // 文件被别的进程改过:重新读
+        repo().save(&[entry("other", "select other process", "c9")]).unwrap();
+        assert_eq!(store.append(repo(), entry("mine", "select 1", "c1")).len(), 2);
+        drop(store);
+        assert_eq!(repo().load()[1].id, "other");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn temp_repo(tag: &str) -> (PathBuf, HistoryRepo) {
         let dir = std::env::temp_dir().join(format!("datum-hist-{tag}-{}", std::process::id()));

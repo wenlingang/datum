@@ -1,6 +1,6 @@
 use crate::core::connection::Connection;
 use crate::core::credentials::{self, KeyringBackend};
-use crate::core::history::{HistoryEntry, HistoryRepo};
+use crate::core::history::{HistoryEntry, HistoryRepo, HistoryStore};
 use crate::core::journal::{Journal, JournalDetail, JournalEntry, JournalFilter, JournalSettings, JournalSummary};
 use crate::core::repository::ConnectionRepo;
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -16,7 +16,7 @@ pub struct AppState {
     pub config_dir: PathBuf,
     pub backend: KeyringBackend,
     pub lock: Mutex<()>,         // 串行化配置文件写入
-    pub history_lock: Mutex<()>, // 历史写盘独立锁:每次执行 SQL 都会写,不与连接保存竞争
+    pub history: HistoryStore,   // 执行历史的内存副本,后台写盘
     pub journal_lock: Mutex<()>, // 写操作记录的追加 / 整理 / 清空互斥
     pub pg_pool: PgPool,
     pub redis_pool: RedisPool,
@@ -42,7 +42,7 @@ impl AppState {
             config_dir,
             backend: KeyringBackend,
             lock: Mutex::new(()),
-            history_lock: Mutex::new(()),
+            history: HistoryStore::default(),
             journal_lock: Mutex::new(()),
             pg_pool: PgPool::default(),
             redis_pool: RedisPool::default(),
@@ -306,27 +306,21 @@ pub async fn test_connection(
 }
 
 pub fn list_history(state: &AppState) -> AppResult<Vec<HistoryEntry>> {
-    Ok(state.history_repo().load())
+    Ok(state.history.list(&state.history_repo()))
 }
 
-/// 去重/截断在仓库层做,返回落盘后的完整列表,前端直接覆盖内存态。
+/// 去重/截断在仓库层做,返回完整列表(后台写盘),前端直接覆盖内存态。
 pub fn append_history(state: &AppState, entry: HistoryEntry) -> AppResult<Vec<HistoryEntry>> {
-    let _g = state.history_lock.lock().unwrap();
-    state.history_repo().append(entry)
+    Ok(state.history.append(state.history_repo(), entry))
 }
 
 /// conn_id 为 Some 时只清该连接的历史(历史按数据库隔离),None 清全部。
 /// 返回剩余的完整列表,前端直接覆盖内存态。
 pub fn clear_history(state: &AppState, conn_id: Option<String>) -> AppResult<Vec<HistoryEntry>> {
-    let _g = state.history_lock.lock().unwrap();
-    let repo = state.history_repo();
-    match conn_id {
-        Some(id) => repo.clear_conn(&id),
-        None => {
-            repo.clear()?;
-            Ok(Vec::new())
-        }
-    }
+    state.history.replace(&state.history_repo(), |entries| match &conn_id {
+        Some(id) => entries.retain(|e| e.conn_id != *id),
+        None => entries.clear(),
+    })
 }
 
 /// 导入 SQL 文件的大小上限(20 MB):挡住误选超大文件把整段文本塞进前端。
