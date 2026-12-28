@@ -6,7 +6,7 @@
 import { cleanup, Clipboard, effect, Scroll, signal, Text, View } from "nsh";
 import { DataTable, Progress, type DataTableColumn } from "nsh/base";
 import { t } from "nsh/i18n";
-import { DialogFrame, Dropdown } from "../dialogs/controls";
+import { confirmDiscard, DialogFrame, Dropdown } from "../dialogs/controls";
 import { errorText, testData } from "../lib/native";
 import { tDyn } from "../lib/i18n";
 import type {
@@ -41,6 +41,8 @@ const SINGLE_TX_MAX = 50_000;
 const COMMIT_EVERY = 10_000;
 const SQL_MAX_ROWS = 1000;
 const POLL_MS = 200;
+const DEFAULT_ROWS = "100";
+const DEFAULT_LOCALE: TdLocale = "en";
 const PREVIEW_DEBOUNCE_MS = 400;
 
 /** 各生成器带哪些参数(数字参数与文本参数分开处理)。 */
@@ -73,6 +75,8 @@ const PARAM_LABEL: Record<string, string> = {
 interface Report {
   ok: boolean;
   text: string;
+  /** 用户主动取消:中性样式,不当成错误 */
+  neutral?: boolean;
 }
 
 export function TestDataDialog() {
@@ -95,9 +99,9 @@ function TestDataForm(props: { connId: string; table: string }) {
 
   const analysis = signal<TdAnalysis | null>(null);
   const loadError = signal<string | null>(null);
-  const rowsText = signal("100");
+  const rowsText = signal(DEFAULT_ROWS);
   const seedText = signal("");
-  const locale = signal<TdLocale>("en");
+  const locale = signal<TdLocale>(DEFAULT_LOCALE);
   const columns = signal<TdColumnPlan[]>([]);
   /** 参数输入框的草稿(解析不了的数字保留原文并标红):`列\u0000参数` → 文本 */
   const drafts = signal<Record<string, string>>({});
@@ -140,6 +144,18 @@ function TestDataForm(props: { connId: string; table: string }) {
     return { table, rows: r, seed: s, locale: locale(), columns: columns() };
   };
   const busy = () => running() || aiBusy();
+  /** 方案改过且还没用它生成:关闭、改去给父表生成前先确认 */
+  const dirty = () => {
+    const a = analysis();
+    if (!a || running() || report()?.ok) return false;
+    return (
+      rowsText() !== DEFAULT_ROWS ||
+      seedText() !== String(a.plan.seed) ||
+      locale() !== DEFAULT_LOCALE ||
+      columns() !== a.plan.columns ||
+      Object.keys(drafts()).length > 0
+    );
+  };
 
   async function load() {
     try {
@@ -301,6 +317,7 @@ function TestDataForm(props: { connId: string; table: string }) {
     if (p.cancelled) {
       report.set({
         ok: false,
+        neutral: true,
         text: p.committed > 0 ? t("testdata.cancelled_partial", { count: p.committed.toLocaleString() }) : t("testdata.cancelled"),
       });
     } else if (p.error) {
@@ -389,6 +406,7 @@ function TestDataForm(props: { connId: string; table: string }) {
       title={t("testdata.title", { table })}
       width={1000}
       closeOnBackdrop={false}
+      dirty={dirty()}
       testID="testdata-dialog"
     >
       <If
@@ -512,7 +530,11 @@ function TestDataForm(props: { connId: string; table: string }) {
                       variant="outline"
                       label={t("testdata.generate_parent", { parent: pe().parent })}
                       disabled={running()}
-                      onPress={() => showTestData(connId, pe().parent)}
+                      onPress={() => {
+                        const parent = pe().parent;
+                        if (!dirty()) showTestData(connId, parent);
+                        else void confirmDiscard().then((ok) => ok && showTestData(connId, parent));
+                      }}
                     />
                   </View>
                 )}
@@ -610,15 +632,15 @@ function TestDataForm(props: { connId: string; table: string }) {
 
               <If when={report()}>
                 {(r) => (
-                  // 中性底色 + 状态图标(成功 circle-check / 失败 circle-alert),不借用选中色、删除行色
+                  // 中性底色 + 状态图标(成功 circle-check / 失败 circle-alert / 用户取消 info),不借用选中色、删除行色
                   <View class="flex-row items-start gap-2 rounded-(--radius-lg) border border-border bg-muted px-3 py-2.5">
                     <Icon
-                      name={r().ok ? "circle-check" : "circle-alert"}
+                      name={r().ok ? "circle-check" : r().neutral ? "info" : "circle-alert"}
                       size={14}
-                      color={r().ok ? "success" : "negative"}
+                      color={r().ok ? "success" : r().neutral ? "muted-foreground" : "negative"}
                       class="mt-0.5 shrink-0"
                     />
-                    <If when={r().ok} else={<ErrorText testID="testdata-report" text={r().text} class="min-w-0 flex-1" />}>
+                    <If when={r().ok || r().neutral} else={<ErrorText testID="testdata-report" text={r().text} class="min-w-0 flex-1" />}>
                       <Text testID="testdata-report" class={`${FS.sm} min-w-0 flex-1 text-foreground`}>
                         {r().text}
                       </Text>

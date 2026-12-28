@@ -191,8 +191,9 @@ function ValueEditor(props: { value: Signal<string>; testID: string; height: num
   );
 }
 
-function FormBody(props: { spec: FormSpec; busy: boolean; onClose: () => void }) {
+function FormBody(props: { spec: FormSpec; busy: boolean; onDirty: (dirty: boolean) => void; onClose: () => void }) {
   const values = Object.fromEntries(props.spec.fields.map((f) => [f.id, signal(f.initial)]));
+  effect(() => props.onDirty(props.spec.fields.some((f) => values[f.id]() !== f.initial)));
   const collect = () => Object.fromEntries(Object.entries(values).map(([k, v]) => [k, v()]));
   const invalid = signal<{ field: string; error: string } | null>(null);
   const submit = async () => {
@@ -255,10 +256,18 @@ function FormBody(props: { spec: FormSpec; busy: boolean; onClose: () => void })
 }
 
 function FormDialog(props: { spec: FormSpec | null; busy: boolean; onClose: () => void }) {
+  const dirty = signal(false);
   return (
-    <DialogFrame testID="rkey-form" open={props.spec !== null} onClose={props.onClose} title={props.spec?.title ?? ""} width={560}>
+    <DialogFrame
+      testID="rkey-form"
+      open={props.spec !== null}
+      dirty={props.spec !== null && dirty()}
+      onClose={props.onClose}
+      title={props.spec?.title ?? ""}
+      width={560}
+    >
       {/* 每次打开都重建表单,初值取自新的 spec */}
-      <Each of={props.spec ? [props.spec] : []}>{(s) => <FormBody spec={s()} busy={props.busy} onClose={props.onClose} />}</Each>
+      <Each of={props.spec ? [props.spec] : []}>{(s) => <FormBody spec={s()} busy={props.busy} onDirty={(v) => dirty.set(v)} onClose={props.onClose} />}</Each>
     </DialogFrame>
   );
 }
@@ -401,17 +410,29 @@ function StringBody(props: { ctx: Ctx; value: RedisKeyValue }) {
   // 重读后(保存成功、刷新、改 TTL)跟上新值;但有没保存的草稿时留着草稿,不被服务器值盖掉
   // (保存成功时草稿就是新值,自然不再算修改;想要服务器值点「还原」)
   let seen = untracked(original);
+  /** 草稿是从哪个值改起的:保存时让 core 核对,服务器上已不是它(被别人改过)就不覆盖 */
+  const base = signal(seen);
+  /** 最近一次提交的值:重读到它就是自己写进去的,保存期间又输入的草稿改以它为起点,不算冲突 */
+  let submitted: string | null = null;
   let seenKey = untracked(() => props.value.key);
   effect(() => {
     const v = original();
     const k = props.value.key;
     untracked(() => {
+      if (k === seenKey && v === submitted) base.set(v);
+      if (v !== seen || k !== seenKey) submitted = null;
       if (draft() === seen || k !== seenKey) draft.set(v);
       seen = v;
       seenKey = k;
     });
   });
+  // 没有未保存的草稿时(刚打开、保存成功、还原、又改回原样)以当前值为起点
+  effect(() => {
+    if (draft() === original()) base.set(original());
+  });
   const dirty = () => draft() !== original();
+  /** 有草稿时重读到了别的值:保存会被拒绝,先提示 */
+  const conflict = () => dirty() && base() !== original();
   const locked = () => ctx.readOnly || !!props.value.truncated;
   const format = () => viewFormat(ctx.connId, ctx.key);
   // 非 UTF-8 的值按原始字节识别;UTF-8 的按草稿识别(在「文本」里改了 JSON,切回树看到的是改后的)
@@ -426,12 +447,14 @@ function StringBody(props: { ctx: Ctx; value: RedisKeyValue }) {
   const hasTree = () => decoded()?.tree != null;
   /** 显示可编辑的编辑器:文本值,或 JSON 切到了「文本」 */
   const editing = () => textual() && !(hasTree() && mode() === "tree");
-  const save = () =>
+  const save = () => {
+    submitted = draft();
     void edit(
       ctx,
       { title: t("rkey.confirm_save", { key: ctx.key }), command: previewCommand(["SET", ctx.key, draft(), "XX"]) },
-      { op: "stringSet", value: draft() },
+      { op: "stringSet", old: base(), value: draft() },
     );
+  };
   /** 非 UTF-8 的值识别出了二进制格式(不是回退到的文本 / 十六进制):只读是因为格式,不必再提替换符 */
   const decodedBinary = () => {
     const d = decoded();
@@ -462,6 +485,9 @@ function StringBody(props: { ctx: Ctx; value: RedisKeyValue }) {
           <StringEditor value={draft} readOnly={locked()} />
         </View>
       </View>
+      <If when={conflict()}>
+        <Text testID="rkey-string-conflict" class={`${FS.xs} text-warning`}>{t("rkey.string_conflict")}</Text>
+      </If>
       <View class="flex-row items-center gap-2">
         <Text class={`${FS.xs} ${MONO} flex-1 text-fg-faint`}>
           {textual() ? t("rkey.chars", { n: [...draft()].length }) : t("rkey.bytes", { n: (decoded()?.size ?? 0).toLocaleString() })}
@@ -1157,6 +1183,7 @@ export function NewKeyDialog(props: { connId: string; open: boolean; onClose: ()
       value.set("");
     });
   });
+  const dirty = () => name() !== "" || ttl() !== "" || value() !== "";
   const hint = () => {
     const k = type();
     return k === "string" ? "" : t(`rkey.items_hint_${k}`);
@@ -1191,7 +1218,7 @@ export function NewKeyDialog(props: { connId: string; open: boolean; onClose: ()
   };
   return (
     <>
-      <DialogFrame testID="rkey-new" open={props.open} onClose={props.onClose} title={t("rkey.new_key")} width={600}>
+      <DialogFrame testID="rkey-new" open={props.open} dirty={dirty()} onClose={props.onClose} title={t("rkey.new_key")} width={600}>
         <View class="gap-3">
           <Field label={t("rkey.key_type")} class="">
             <Segmented

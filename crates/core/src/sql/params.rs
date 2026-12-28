@@ -117,10 +117,11 @@ pub fn value_sql(v: &str, d: Dialect) -> String {
     if t.eq_ignore_ascii_case("null") {
         return "NULL".into();
     }
-    let numeric = !t.is_empty()
-        && t.trim_start_matches('-').chars().all(|c| c.is_ascii_digit() || c == '.')
-        && t.matches('.').count() <= 1
-        && t.trim_start_matches('-').chars().next().is_some_and(|c| c.is_ascii_digit());
+    // 负号最多一个:`--5` 原样写进去,后半行会变成注释
+    let digits = t.strip_prefix('-').unwrap_or(t);
+    let numeric = digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && digits.matches('.').count() <= 1;
     if numeric { t.to_string() } else { literal(v, d) }
 }
 
@@ -131,7 +132,12 @@ pub fn bind_params(sql: &str, values: &HashMap<String, String>, d: Dialect) -> S
     for s in slots(sql) {
         let Some(v) = values.get(&s.name) else { continue };
         out.push_str(&sql[last..s.range.start]);
-        out.push_str(&value_sql(v, d));
+        let value = value_sql(v, d);
+        // `a -:p` 代入负数:隔开两个负号,否则连成 `--` 注释
+        if out.ends_with('-') && value.starts_with('-') {
+            out.push(' ');
+        }
+        out.push_str(&value);
         last = s.range.end;
     }
     out.push_str(&sql[last..]);
@@ -170,5 +176,18 @@ mod tests {
         assert_eq!(bind_params("SELECT :p", &v, Dialect::Mysql), "SELECT 'a\\\\b'");
         assert_eq!(value_sql("1.2.3", Dialect::Pg), "'1.2.3'");
         assert_eq!(value_sql("", Dialect::Pg), "''");
+    }
+
+    #[test]
+    fn negative_values_never_form_a_comment() {
+        // 多个负号不是数字,按文本加引号
+        assert_eq!(value_sql("--5", Dialect::Pg), "'--5'");
+        assert_eq!(value_sql("---5", Dialect::Mysql), "'---5'");
+        assert_eq!(value_sql("-", Dialect::Pg), "'-'");
+        assert_eq!(value_sql(" -5 ", Dialect::Pg), "-5");
+        // 前面紧挨着减号:隔开
+        let v: HashMap<String, String> = [("n".to_string(), "-5".to_string())].into_iter().collect();
+        assert_eq!(bind_params("SELECT 10-:n, a", &v, Dialect::Pg), "SELECT 10- -5, a");
+        assert_eq!(bind_params("SELECT 10 - :n, a", &v, Dialect::Pg), "SELECT 10 - -5, a");
     }
 }

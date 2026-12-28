@@ -23,8 +23,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# 默认只读:测试与打包只需要检出代码(缓存与 artifact 不走 GITHUB_TOKEN);写权限只给 release 这一个 job
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -129,6 +130,9 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: macos-latest
     timeout-minutes: 30
+    # 创建 Release、上传附件
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

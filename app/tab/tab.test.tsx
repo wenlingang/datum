@@ -525,3 +525,51 @@ test("SQLite 长查询可停止:中断后照常执行", async () => {
   await app.waitUntil(() => hasText(app, "Query succeeded · 4 rows returned"), { timeout: 15000 });
   app.dispose();
 });
+
+test("查询结果有同名列:点第二个表头按第二列排,只有它显示排序", async () => {
+  const app = await start();
+  await replaceSql(app, "SELECT 'a1' AS n, 'r9' AS n UNION ALL SELECT 'a2', 'r8'");
+  await app.press("id:run");
+  await app.waitUntil(() => app.texts().includes("r9"), { timeout: 15000 });
+  await app.press("id:th:n >> nth=1");
+  await app.waitUntil(() => app.texts().indexOf("r8") < app.texts().indexOf("r9"), { timeout: 5000 });
+  app.dispose();
+});
+
+test("表浏览没选排序时按主键排:用全部主键列,顺序照主键而不是建表的列序", async () => {
+  const app = await start();
+  // 主键 (b, a),插入顺序与主键顺序相反
+  await replaceSql(
+    app,
+    "CREATE TABLE pk_order(a INTEGER, b INTEGER, tag TEXT, PRIMARY KEY(b, a)); INSERT INTO pk_order VALUES (1, 2, 'third'), (2, 1, 'second'), (1, 1, 'first')",
+  );
+  await app.keyboard.press("mod+shift+enter");
+  await app.waitFor("id:open:pk_order", { timeout: 15000 });
+  await app.press("id:open:pk_order");
+  await app.waitUntil(() => app.texts().includes("third"), { timeout: 15000 });
+  const tags = () => app.texts().filter((x) => ["first", "second", "third"].includes(x)).join(",");
+  expect(tags()).toBe("first,second,third");
+  app.dispose();
+});
+
+test("「丢弃」先确认:继续编辑时暂存还在,放弃才清空", async () => {
+  const app = await start();
+  await app.press("id:tab:products");
+  await app.waitUntil(() => app.texts().includes("Coffee 7"), { timeout: 15000 });
+  await app.rightClick("text:Coffee 7");
+  await app.chooseMenuItem("Edit");
+  await app.waitFor("id:cell-editor");
+  await app.type("id:cell-editor", "Staged ");
+  await app.press("id:cell-stage");
+  await app.press("id:cell-dialog-dismiss");
+  await app.waitFor("id:staged-bar", { timeout: 5000 });
+  // 没设 handler:按「继续编辑」
+  await app.press("id:staged-discard");
+  await app.waitUntil(() => app.dialogs().some((d) => d.title === "Discard changes?"), { timeout: 5000 });
+  expect(app.shows("id:staged-bar")).toBe(true);
+  app.onDialog(() => "Discard");
+  await app.press("id:staged-discard");
+  await app.waitFor("id:staged-bar", { state: "gone", timeout: 5000 });
+  expect(app.texts()).toContain("Coffee 7");
+  app.dispose();
+});
