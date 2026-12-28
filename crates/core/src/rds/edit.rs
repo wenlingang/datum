@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum KeyEdit {
-    /// 整体替换字符串(保留原 TTL)
-    StringSet { value: String },
+    /// 整体替换字符串(保留原 TTL);`old` 是开始编辑时看到的值,与实际不符(被别人改过)时报错
+    StringSet { old: String, value: String },
     /// 新增字段;已存在时报错,不覆盖
     HashAdd { field: String, value: String },
     /// 改字段的值;`old_field` 与 `field` 不同时是改字段名(新名已存在时报错)
@@ -199,22 +199,58 @@ async fn list_cas_fallback(con: &mut MultiplexedConnection, key: &str, index: i6
     Ok(())
 }
 
+/// 字符串的当前值须是开始编辑时看到的那个,否则会盖掉别人刚写的值。核对与写入放在同一段 Lua 里原子执行。
+/// SET 会清掉 TTL:读出剩余毫秒再补回(KEEPTTL 要 6.0,这样老版本也行)。返回 -1 = key 已不在,0 = 值已变。
+const STRING_CAS: &str = r#"
+local cur = redis.call('GET', KEYS[1])
+if not cur then return -1 end
+if cur ~= ARGV[1] then return 0 end
+local ttl = redis.call('PTTL', KEYS[1])
+redis.call('SET', KEYS[1], ARGV[2])
+if ttl > 0 then redis.call('PEXPIRE', KEYS[1], ttl) end
+return 1
+"#;
+
+async fn string_cas(con: &mut MultiplexedConnection, key: &str, old: &str, new: &[u8]) -> AppResult<()> {
+    let r: redis::RedisResult<i64> =
+        redis::cmd("EVAL").arg(STRING_CAS).arg(1).arg(key).arg(old.as_bytes()).arg(new).query_async(con).await;
+    match r {
+        Ok(1) => Ok(()),
+        Ok(-1) => Err(invalid(t!("core.err.redis_key_gone", key = key))),
+        Ok(_) => Err(invalid(t!("core.err.redis_string_changed", key = key))),
+        // 与 list_cas 相同:连接 / 超时问题照常报错,服务端拒绝 EVAL 时退回两步写法
+        Err(e) if e.is_io_error() || e.is_timeout() || e.is_connection_dropped() => Err(main_err(e)),
+        Err(_) => string_cas_fallback(con, key, old, new).await,
+    }
+}
+
+/// 不用 Lua 的写法:先 GET 核对,再在一个事务里写入。核对与写入之间有极短的窗口。
+async fn string_cas_fallback(con: &mut MultiplexedConnection, key: &str, old: &str, new: &[u8]) -> AppResult<()> {
+    let cur: Option<Vec<u8>> = redis::cmd("GET").arg(key).query_async(con).await.map_err(main_err)?;
+    match cur {
+        None => return Err(invalid(t!("core.err.redis_key_gone", key = key))),
+        Some(v) if v != old.as_bytes() => return Err(invalid(t!("core.err.redis_string_changed", key = key))),
+        Some(_) => {}
+    }
+    let pttl: i64 = redis::cmd("PTTL").arg(key).query_async(con).await.map_err(main_err)?;
+    let mut p = redis::pipe();
+    p.atomic().cmd("SET").arg(key).arg(new).arg("XX");
+    if pttl > 0 {
+        p.cmd("PEXPIRE").arg(key).arg(pttl).ignore();
+    }
+    // XX:核对之后 key 恰好过期或被删时不写入,回 nil;不能当成已保存
+    let (set,): (Option<String>,) = p.query_async(con).await.map_err(main_err)?;
+    if set.is_none() {
+        return Err(invalid(t!("core.err.redis_key_gone", key = key)));
+    }
+    Ok(())
+}
+
 pub async fn apply(con: &mut MultiplexedConnection, key: &str, edit: &KeyEdit) -> AppResult<EditResult> {
     match edit {
-        KeyEdit::StringSet { value } => {
+        KeyEdit::StringSet { old, value } => {
             expect_type(con, key, "string").await?;
-            // SET 会清掉 TTL:读出剩余毫秒,与 SET 放进同一事务里补回(KEEPTTL 要 6.0,这样老版本也行)
-            let pttl: i64 = redis::cmd("PTTL").arg(key).query_async(con).await.map_err(main_err)?;
-            let mut p = redis::pipe();
-            p.atomic().cmd("SET").arg(key).arg(value.as_bytes()).arg("XX");
-            if pttl > 0 {
-                p.cmd("PEXPIRE").arg(key).arg(pttl).ignore();
-            }
-            // XX:核对类型之后 key 恰好过期或被删时不写入,回 nil;不能当成已保存
-            let (set,): (Option<String>,) = p.query_async(con).await.map_err(main_err)?;
-            if set.is_none() {
-                return Err(invalid(t!("core.err.redis_key_gone", key = key)));
-            }
+            string_cas(con, key, old, value.as_bytes()).await?;
             Ok(EditResult::n(1))
         }
         KeyEdit::HashAdd { field, value } => {

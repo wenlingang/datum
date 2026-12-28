@@ -3,7 +3,7 @@
 // 后台执行、轮询进度(第 n / 共 m 条),可取消(取消即整体回滚,按中性结果显示)。
 // SQLite 连接多一个「CSV / JSON」页(ImportData.tsx),把数据文件导入成表。
 
-import { cleanup, computed, signal, Text, View, type Signal } from "nsh";
+import { cleanup, computed, effect, signal, Text, View, type Signal } from "nsh";
 import { Editor, Progress } from "nsh/base";
 import { t } from "nsh/i18n";
 import { db, dialogsNative, errorText, sql, store } from "../lib/native";
@@ -18,7 +18,7 @@ import { RiskGateDialog } from "../tab/RiskDialog";
 import { Btn, DbIcon, EnvBadge, color, SectionLabel } from "../ui/kit";
 import { editorText } from "../ui/editor";
 import { FS } from "../ui/text";
-import { DialogFrame, Dropdown, Segmented } from "./controls";
+import { confirmDiscard, DialogFrame, Dropdown, Segmented } from "./controls";
 import { ErrorText } from "../ui/error";
 import { ImportDataView } from "./ImportData";
 import type { ImportMode } from "./state";
@@ -39,6 +39,9 @@ const MAX_REVIEW = 30;
 export function ImportDialog(props: { connId: string; mode: ImportMode; open: boolean; onClose: () => void }) {
   const running = signal(false);
   const mode = signal<ImportMode>(props.mode);
+  /** 粘贴 / 改过的 SQL 还没导入:关闭、切到「CSV / JSON」页(会丢掉这一页)前先确认 */
+  const unsaved = signal(false);
+  const dirty = () => unsaved() && !running();
   // 导入 CSV / JSON 只对 SQLite 开放:从 SQLite 连接打开时才有切换
   const sqlite = conns.get(props.connId)?.kind === "sqlite";
   return (
@@ -50,6 +53,7 @@ export function ImportDialog(props: { connId: string; mode: ImportMode; open: bo
       title={mode() === "data" ? t("import_data.title") : t("import.title")}
       width={mode() === "data" ? 860 : 640}
       closeOnBackdrop={false}
+      dirty={dirty()}
       testID="import"
     >
       <If when={sqlite}>
@@ -62,25 +66,31 @@ export function ImportDialog(props: { connId: string; mode: ImportMode; open: bo
             ]}
             value={mode()}
             onChange={(m) => {
-              if (!running()) mode.set(m);
+              if (running() || m === mode()) return;
+              if (!dirty()) mode.set(m);
+              else void confirmDiscard().then((ok) => ok && mode.set(m));
             }}
           />
         </View>
       </If>
-      <If when={mode() === "data"} else={<ImportView connId={props.connId} running={running} onClose={props.onClose} />}>
+      <If when={mode() === "data"} else={<ImportView connId={props.connId} running={running} onUnsaved={(v) => unsaved.set(v)} onClose={props.onClose} />}>
         <ImportDataView connId={props.connId} running={running} onClose={props.onClose} />
       </If>
     </DialogFrame>
   );
 }
 
-function ImportView(props: { connId: string; running: Signal<boolean>; onClose: () => void }) {
+function ImportView(props: { connId: string; running: Signal<boolean>; onUnsaved: (unsaved: boolean) => void; onClose: () => void }) {
   // 只接受关系库
   const initial = conns.get(props.connId);
   const connId = signal<string | null>(initial && supportsSql(initial.kind) ? initial.id : null);
   const text = signal("");
   const fileName = signal<string | null>(null);
   const report = signal<Report | null>(null);
+  /** 已经不怕丢的文本:从文件读入的原文、成功导入的那份 */
+  const kept = signal("");
+  effect(() => props.onUnsaved(text().trim() !== "" && text() !== kept()));
+  cleanup(() => props.onUnsaved(false));
   /** prod 目标:执行前的风险审查(与编辑器同一套 analyze(sql, strict)) */
   const gate = signal<RiskGate | null>(null);
   // 编辑器不受控:用户输入只回报到 text;选文件载入的内容经 setValue 推回(见 ui/editor)
@@ -128,6 +138,8 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
   const count = () => statements().length;
 
   async function pickFile() {
+    // 文件内容会整个替换掉编辑器里的:有没导入的输入先问
+    if (text().trim() !== "" && text() !== kept() && !(await confirmDiscard())) return;
     let path: string | null;
     try {
       path = await dialogsNative.pickFile(t("import.choose_file"), "SQL", ["sql"]);
@@ -138,6 +150,7 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
     if (!path || !alive) return;
     try {
       const content = store.readSqlFile(path);
+      kept.set(content);
       text.set(content);
       settle(content, true);
       fileName.set(path.split(/[\\/]/).pop() ?? path);
@@ -180,6 +193,7 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
   async function execute(id: string, stmts: string[]) {
     const conn = choices().find((c) => c.id === id);
     if (!conn || running()) return;
+    const src = text();
     props.running.set(true);
     report.set(null);
     // 写操作留痕:整段脚本记一条(超长的由写日志截断并标记);只读脚本不记
@@ -222,6 +236,7 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
       if (write) recordWrite({ connId: conn.id, source: "import", sql: sqlText, ok: true, elapsedMs: Date.now() - started });
       done(true, n);
       if (!alive) return;
+      kept.set(src);
       report.set({ ok: true, text: t("import.done", { count: n }) });
       // 结构可能已变:刷新侧栏表列表
       void refreshTables(conn.id);

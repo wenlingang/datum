@@ -1101,6 +1101,13 @@ pub fn analyze_redis(cmd: &str, strict: bool) -> Vec<RiskFinding> {
     });
     // 命令名不是字面量(变量、拼接):看不出会执行什么
     static DYNAMIC_CALL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\bp?call\s*\(\s*[^'"\s\\\[]"#));
+    // 相邻字面量的拼接 `'FLUSH'..'ALL'`:先拼成一个再认命令名
+    static LITERAL_CONCAT: LazyLock<Regex> = LazyLock::new(|| re(r#"\\?['"]\s*\.\.\s*\\?['"]"#));
+    // 取到 redis.call / pcall 的地方(含 redis['call']),与紧跟其后的一个完整字面量命令名
+    static CALL_REF: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\bredis\s*(?:\.\s*|\[\s*\\?['"])p?call\b"#));
+    static LITERAL_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        re(r#"^\s*(?:\(\s*(?:\\?['"][\w.-]*\\?['"]|\[=*\[[\w.-]*\]=*\])\s*[,)]|(?:\\?['"][\w.-]*\\?['"]|\[=*\[[\w.-]*\]=*\]))"#)
+    });
 
     let s = cmd.trim();
     let mut words = s.split_whitespace();
@@ -1120,11 +1127,12 @@ pub fn analyze_redis(cmd: &str, strict: bool) -> Vec<RiskFinding> {
         return finding(RiskLevel::Danger, format!("{name} {sub}").trim_end().to_string());
     }
     if name == "EVAL" {
-        let script = &s[first.len()..];
+        let script = LITERAL_CONCAT.replace_all(&s[first.len()..], "");
+        let script = script.as_ref();
         if let Some(m) = SCRIPT_DANGER.captures(script) {
             return finding(RiskLevel::Danger, format!("EVAL {}", m[1].to_ascii_uppercase()));
         }
-        if DYNAMIC_CALL.is_match(script) {
+        if DYNAMIC_CALL.is_match(script) || CALL_REF.find_iter(script).any(|m| !LITERAL_NAME.is_match(&script[m.end()..])) {
             return finding(RiskLevel::Warning, "EVAL".into());
         }
     }
@@ -1549,6 +1557,21 @@ mod tests {
         // 命令名用变量传:看不出会做什么,非 prod 也提示
         let f = analyze_redis("EVAL \"return redis.call(ARGV[1])\" 0 flushall", false);
         assert_eq!((f[0].kind.as_str(), f[0].level), ("EVAL", RiskLevel::Warning));
+        // 命令名由字面量拼出来:拼好再认,危险的按危险报
+        for cmd in ["EVAL return(redis.call('FLUSH'..'ALL')) 0", "EVAL \"redis.call('flu' .. 'sh' .. 'all')\" 0"] {
+            let f = analyze_redis(cmd, false);
+            assert_eq!((f[0].kind.as_str(), f[0].level), ("EVAL FLUSHALL", RiskLevel::Danger), "{cmd}");
+        }
+        // 拼了变量、转义写法、函数另存或按下标取:看不出会做什么
+        for cmd in [
+            "EVAL \"redis.call('FLUSH'..ARGV[1])\" 0 ALL",
+            "EVAL \"redis.call('\\\\70LUSHALL')\" 0",
+            "EVAL \"local c = redis.call; c(ARGV[1])\" 0 flushall",
+            "EVAL \"redis['call'](ARGV[1])\" 0 flushall",
+        ] {
+            let f = analyze_redis(cmd, false);
+            assert_eq!((f.len(), f.first().map(|f| f.kind.as_str())), (1, Some("EVAL")), "{cmd}");
+        }
         // 只读与查看类不拦
         for cmd in [
             "CONFIG GET dir",
@@ -1558,6 +1581,8 @@ mod tests {
             "EVAL \"return redis.call('GET', KEYS[1])\" 1 app:config",
             "FCALL f 1 user:script",
             "SET a 1",
+            "EVAL \"return redis.call('SET', 'recall', 'x'..ARGV[1])\" 0 a",
+            "EVAL \"redis.call 'PING' return redis.pcall(\\\"INFO\\\")\" 0",
         ] {
             assert!(analyze_redis(cmd, false).is_empty(), "{cmd}");
         }

@@ -467,6 +467,25 @@ describe("import", () => {
     app.dispose();
   });
 
+  test("粘贴的 SQL 没导入就关闭:先确认;导入成功后直接关", async () => {
+    const app = await start();
+    await app.waitFor("text:temp-sqlite");
+    await app.press("id:dev-import");
+    await app.waitFor("text:Import Database");
+    await app.type("id:import-sql", "create table if not exists imp_esc(id integer);");
+    // 没设 handler:按「继续编辑」
+    await app.press("id:import-dismiss");
+    await app.waitUntil(() => app.dialogs().length === 1, { timeout: 5000 });
+    expect(app.dialogs()[0]?.title).toBe("Discard changes?");
+    expect(app.shows("id:import-sql")).toBe(true);
+    await app.press("id:import-run");
+    await app.waitFor("text:/^Import complete: 1 statements/", { timeout: 15_000 });
+    await app.press("id:import-dismiss");
+    await app.waitFor("id:import-sql", { state: "gone" });
+    expect(app.dialogs().length).toBe(1);
+    app.dispose();
+  });
+
   test("CSV 导入成新表:预览推断列、改表名、单事务插入;重名表报错", async () => {
     const csv = `${CONFIG}/people list.csv`;
     Store.writeTextFile(csv, "﻿id;name;score;zip\n1;Ann;3.5;007\n2;Bob;4;010\n");

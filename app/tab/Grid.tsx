@@ -182,13 +182,13 @@ function HeaderCell(props: { m: TabModel; col: number }) {
   const align = () => columnAlign(m, props.col);
   const sorted = () => {
     const s = m.sort();
-    return s && s.col === name() ? s : null;
+    return s && s.ix === props.col ? s : null;
   };
   const masked = () => columnMask(m, props.col) !== null;
   return (
     <View
       testID={`th:${name()}`}
-      onPress={() => cycleSort(m, name())}
+      onPress={() => cycleSort(m, props.col)}
       // 键盘:Tab 聚焦表头,回车 / 空格切换排序(onPress);读屏读列名、当前排序与操作提示
       role="button"
       accessibilityLabel={name()}

@@ -47,6 +47,9 @@ const MAX_INPUT = 160;
 /** 离底部多近算「在底部」(跟随新内容)。 */
 const FOLLOW_THRESHOLD = 48;
 
+/** 输入框里没发送的文字:放在模块里,切换工作台 / 关掉面板(面板重建)后还在。 */
+const draft = signal("");
+
 /** 每秒跳一次的时钟:「思考中… N 秒」用;只在有回复进行时走。 */
 const now = signal(Date.now());
 let ticker: ReturnType<typeof setInterval> | undefined;
@@ -501,7 +504,6 @@ function SendButton(props: { disabled: boolean; onPress: () => void; streaming: 
 /** `wide`:对话工作台(铺满主区域)。 */
 export function ChatPanel(props: { wide?: boolean } = {}) {
   const wide = () => !!props.wide;
-  const draft = signal("");
   const inputHeight = signal(MIN_INPUT);
   /** 是否停在底部:是则新内容自动跟随;用户往上翻就显示「回到最新」 */
   const following = signal(true);

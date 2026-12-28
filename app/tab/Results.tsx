@@ -4,6 +4,7 @@
 import { Scroll, Text, View } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { t } from "nsh/i18n";
+import { confirmDiscard } from "../dialogs/controls";
 import { ReconnectHint } from "./ReconnectHint";
 import { maxRows } from "../store/prefs";
 import { shortcutLabel } from "../store/keymap";
@@ -152,7 +153,8 @@ function StagedBar(props: { m: TabModel }) {
         testID="staged-discard"
         label={t("tab.staged_discard")}
         disabled={m.running()}
-        onPress={() => discardStaged(m)}
+        // 丢弃后不能恢复,按钮又紧挨着「提交」:先确认
+        onPress={() => void confirmDiscard().then((ok) => ok && discardStaged(m))}
       />
       <Btn
         small

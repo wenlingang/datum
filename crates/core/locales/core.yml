@@ -181,6 +181,10 @@ core:
       en: "The list has changed: index %{index} no longer holds the value shown. Refresh and try again"
       zh-CN: "列表已被改动:下标 %{index} 处已不是显示的值。刷新后再试"
       zh-TW: "清單已被變動:索引 %{index} 處已不是顯示的值。重新整理後再試"
+    redis_string_changed:
+      en: "The value of key %{key} has changed since you started editing, so nothing was saved. Refresh, then revert to load the current value"
+      zh-CN: "key %{key} 的值在你编辑期间已被改动,没有保存。刷新后点「还原」载入当前值再改"
+      zh-TW: "key %{key} 的值在你編輯期間已被變動,沒有儲存。重新整理後點「還原」載入目前的值再改"
     redis_bad_score:
       en: "Score must be a number (inf / -inf allowed): %{score}"
       zh-CN: "分数须为数字(可用 inf / -inf):%{score}"

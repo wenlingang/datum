@@ -50,8 +50,9 @@ import { caretOf, primaryRange } from "./textpos";
 /** 表浏览每页行数。 */
 export const PAGE_SIZE = 100;
 
-/** 排序:列名 + 是否倒序。 */
+/** 排序:哪一列(下标;查询结果可能有同名列,只看列名分不清)、列名(拼 SQL 用)、是否倒序。 */
 export interface SortState {
+  ix: number;
   col: string;
   desc: boolean;
 }
@@ -363,10 +364,21 @@ export function filterOnServer(m: TabModel): boolean {
   return m.browseTable() !== null && supportsSql(m.dbKind);
 }
 
-/** 表浏览某一页的 SQL:带上已应用的筛选条件与排序。 */
-function browsePageSql(m: TabModel, table: string, page: number): string {
+/** 主键列,按主键索引里的列序(与建表时的列序可能不同;按索引的顺序排才用得上索引)。没有主键为空。 */
+function pkColumns(detail: TableDetail | null): string[] {
+  const cols = detail?.columns.filter((c) => c.isPk).map((c) => c.name) ?? [];
+  if (cols.length < 2) return cols;
+  const order = detail?.indexes.find((i) => i.isPrimary)?.columns.split(", ") ?? [];
+  // 列名里带「, 」时拆不准:对不上就用表里的列序
+  return order.length === cols.length && order.every((c) => cols.includes(c)) ? order : cols;
+}
+
+/** 表浏览某一页的 SQL:带上已应用的筛选条件与排序。
+ *  没选排序时按主键(全部主键列)排:不带 ORDER BY 时行序不保证,翻页会重复或漏行,改过的行也会换位置。
+ *  主键有索引,前面的页只读到这一页为止;没有主键的表和视图不加,免得每页都全表排序。 */
+function browsePageSql(m: TabModel, table: string, page: number, detail = m.detail()): string {
   const sort = m.sort();
-  return grid.filteredPageSql(
+  const sql = grid.filteredPageSql(
     table,
     page,
     PAGE_SIZE,
@@ -377,6 +389,10 @@ function browsePageSql(m: TabModel, table: string, page: number): string {
     m.appliedConj(),
     columnTypes(m),
   );
+  const pk = sort ? [] : pkColumns(detail);
+  if (pk.length === 0) return sql;
+  const order = pk.map((c) => sqlText.ident(c, m.dbKind)).join(", ");
+  return sql.replace(/ LIMIT \d+ OFFSET \d+$/, (tail) => ` ORDER BY ${order}${tail}`);
 }
 
 export function viewIndices(m: TabModel): number[] {
@@ -1221,23 +1237,23 @@ export function gotoPage(m: TabModel, page: number) {
 }
 
 /** 点击表头:浏览表时循环 倒序 → 升序 → 无 并重查第一页;其余结果做客户端排序(升 ↔ 降)。 */
-export function cycleSort(m: TabModel, col: string) {
+export function cycleSort(m: TabModel, ix: number) {
+  const result = m.result();
+  const col = result?.columns[ix];
+  if (!result || col === undefined) return;
   const cur = m.sort();
+  const same = cur?.ix === ix;
   if (m.browseTable()) {
     const next: SortState | null =
-      cur?.col === col ? (cur.desc ? { col, desc: false } : null) : { col, desc: true };
+      cur && same ? (cur.desc ? { ix, col, desc: false } : null) : { ix, col, desc: true };
     m.sort.set(next);
     gotoPage(m, 0);
     return;
   }
-  const result = m.result();
-  if (!result) return;
-  const ci = result.columns.indexOf(col);
-  if (ci < 0) return;
-  const desc = cur?.col === col && !cur.desc;
-  const order = grid.sortOrder(result.rows, ci, desc);
+  const desc = !!cur && same && !cur.desc;
+  const order = grid.sortOrder(result.rows, ix, desc);
   batch(() => {
-    m.sort.set({ col, desc });
+    m.sort.set({ ix, col, desc });
     setResult(m, { columns: result.columns, rows: order.map((i) => result.rows[i]), affected: result.affected });
   });
 }
@@ -1309,15 +1325,17 @@ export async function refreshRedisKey(m: TabModel, key: string) {
 }
 
 async function refreshTable(m: TabModel, table: string) {
-  const sql = browsePageSql(m, table, m.page());
-  m.browseSql = sql;
-  const probe = probePageSql(sql);
   const token = ++m.token;
   m.running.set(true);
   const started = Date.now();
   try {
-    const r = await db.query(m.dbKind, m.connId, probe ?? sql, PAGE_SIZE + 1);
+    // 先读表结构:第一次打开时也要知道主键,才能按主键排
     const detail = await db.tableDetail(m.dbKind, m.connId, table);
+    if (token !== m.token) return;
+    const sql = browsePageSql(m, table, m.page(), detail);
+    m.browseSql = sql;
+    const probe = probePageSql(sql);
+    const r = await db.query(m.dbKind, m.connId, probe ?? sql, PAGE_SIZE + 1);
     if (token !== m.token) return;
     const elapsed = Date.now() - started;
     batch(() => {

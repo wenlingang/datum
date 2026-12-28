@@ -470,7 +470,7 @@ export interface RedisDecoded {
 
 /** Redis key 的一次元素级编辑(core 的 `KeyEdit`);分数用文本,允许 inf / -inf。 */
 export type RedisEdit =
-  | { op: "stringSet"; value: string }
+  | { op: "stringSet"; old: string; value: string }
   | { op: "hashAdd"; field: string; value: string }
   | { op: "hashSet"; field: string; value: string; oldField: string | null }
   | { op: "hashDel"; field: string }
