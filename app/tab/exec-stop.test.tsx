@@ -177,3 +177,15 @@ test("多条语句一条都没发出就停止:不回滚别处开着的事务", a
   expect(app.shows("id:query-error")).toBe(false);
   app.dispose();
 });
+
+test("脚本先提交了执行前的事务,再出错:只回滚它自己新开的那个", async () => {
+  const app = await start();
+  await replaceSql(app, "BEGIN");
+  await app.press("id:run");
+  await app.waitUntil(() => app.texts().some((s) => s.startsWith("Executed successfully")), T);
+  await app.keyboard.press("mod+a");
+  await app.type("id:sql-editor", "COMMIT; BEGIN; SELECT * FROM no_such_table");
+  await app.keyboard.press("mod+shift+enter");
+  await app.waitUntil(() => app.texts().some((s) => s.includes("rolled back")), T);
+  app.dispose();
+});
