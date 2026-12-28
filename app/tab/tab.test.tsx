@@ -20,9 +20,9 @@ async function start(): Promise<App> {
 test("运行查询:显示行数、网格与历史", async () => {
   const app = await start();
   await app.press("id:run");
-  // 语句以注释开头,core 的 is_query 判为非查询(与 GPUI 版一致:状态行显示「执行成功」),结果照常出网格
+  // 语句以注释开头,也认得出是查询:状态行报告返回行数
   await app.waitUntil(() => app.texts().includes("Coffee 133"), { timeout: 15000 });
-  expect(hasText(app, "Executed successfully")).toBe(true);
+  expect(hasText(app, "Query succeeded")).toBe(true);
   expect(app.shows("id:result-grid")).toBe(true);
   // 点自定义表头做客户端排序(升序):收入最低的排到最前
   const firstCoffee = () => app.texts().find((x) => x.startsWith("Coffee "));
