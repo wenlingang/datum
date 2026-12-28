@@ -20,6 +20,7 @@ export function UndoDialog(props: { m: TabModel }) {
     <UndoConfirm
       open={m.undoOpen()}
       undo={m.undo()}
+      busy={m.undoBusy()}
       onClose={() => m.undoOpen.set(false)}
       onConfirm={() => void undoLast(m)}
     />

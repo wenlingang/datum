@@ -3,7 +3,7 @@
 
 use datum_core::commands::{self, AppState};
 use datum_core::core::connection::{Connection, DbKind, Env, SslMode};
-use datum_core::service;
+use datum_core::{exec, service};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -168,5 +168,68 @@ async fn undo_of_temp_table_keeps_blob_while_busy() {
     }
     let r = run("SELECT hex(b) FROM tmp").await.unwrap();
     assert_eq!(r.rows, [[Some("FF00FE".to_string())]]);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// 同一个库上 A 在跑、B 在排队:停 B 立即结束且不执行,A 不受影响;停 A 照常中断。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_only_its_own_run() {
+    let (dir, st) = state();
+    let id = connect(&st, &dir, "a");
+    service::connect(&st, &LITE, &id).await.unwrap();
+    let run = |run: &'static str, sql: &'static str| {
+        let (st, id) = (st.clone(), id.clone());
+        tokio::spawn(async move { exec::scope(&st.runs, Some(run), service::query(&st, &LITE, &id, sql, None)).await })
+    };
+    let mut a = run("a", ENDLESS);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let b = run("b", "INSERT INTO t VALUES (1)");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!service::stop_run(&st, &LITE, &id, "b").await.unwrap());
+    tokio::time::timeout(Duration::from_millis(500), b).await.expect("B 应立即结束").unwrap().unwrap_err();
+    assert!(tokio::time::timeout(Duration::from_millis(500), &mut a).await.is_err(), "停 B 中断了 A");
+    assert!(service::stop_run(&st, &LITE, &id, "a").await.unwrap());
+    tokio::time::timeout(Duration::from_secs(3), a).await.expect("停 A 没有生效").unwrap().unwrap_err();
+    // 已停止的那次不再执行后面的语句(抓快照被中断后接着的写语句)
+    run("b", "INSERT INTO t VALUES (2)").await.unwrap().unwrap_err();
+    let r = service::query(&st, &LITE, &id, "SELECT COUNT(*) FROM t", None).await.unwrap();
+    assert_eq!(r.rows[0][0].as_deref(), Some("0"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// 善后与读设置也算一次执行:排在别的标签页后面时能停止等待。善后停止等待后仍会执行(脚本开的事务要回滚)。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_flags_and_recover_can_be_stopped() {
+    let (dir, st) = state();
+    let id = connect(&st, &dir, "a");
+    service::connect(&st, &LITE, &id).await.unwrap();
+    let before = service::sqlite_session_flags(&st, &id).await.unwrap();
+    service::query(&st, &LITE, &id, "BEGIN", None).await.unwrap();
+    service::query(&st, &LITE, &id, "INSERT INTO t VALUES (1)", None).await.unwrap();
+    let a = {
+        let (st, id) = (st.clone(), id.clone());
+        tokio::spawn(async move { exec::scope(&st.runs, Some("a"), service::query(&st, &LITE, &id, ENDLESS, None)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let flags = {
+        let (st, id) = (st.clone(), id.clone());
+        tokio::spawn(async move { exec::scope(&st.runs, Some("f"), service::sqlite_session_flags(&st, &id)).await.is_ok() })
+    };
+    let recover = {
+        let (st, id) = (st.clone(), id.clone());
+        tokio::spawn(async move { exec::scope(&st.runs, Some("r"), service::sqlite_recover(&st, &id, &before)).await.is_ok() })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for (run, task) in [("f", flags), ("r", recover)] {
+        assert!(!service::stop_run(&st, &LITE, &id, run).await.unwrap());
+        assert!(!tokio::time::timeout(Duration::from_millis(500), task).await.expect("停止后应不再等").unwrap());
+    }
+    assert!(!a.is_finished(), "不该中断 A");
+    assert!(service::stop_run(&st, &LITE, &id, "a").await.unwrap());
+    a.await.unwrap().unwrap_err();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = service::query(&st, &LITE, &id, "SELECT COUNT(*) FROM t", None).await.unwrap();
+    assert_eq!(r.rows[0][0].as_deref(), Some("0"), "善后没有回滚脚本开的事务");
+    assert!(!service::sqlite_session_flags(&st, &id).await.unwrap().in_transaction);
     std::fs::remove_dir_all(dir).ok();
 }

@@ -89,6 +89,14 @@ core:
       en: "Failed to connect to %{db}"
       zh-CN: "连接 %{db} 失败"
       zh-TW: "連線至 %{db} 失敗"
+    cancel_failed:
+      en: Failed to stop the running statement
+      zh-CN: 停止语句失败
+      zh-TW: 停止陳述式失敗
+    cancelled:
+      en: Cancelled
+      zh-CN: 已取消
+      zh-TW: 已取消
     query_failed:
       en: Query failed
       zh-CN: 查询失败

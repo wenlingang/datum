@@ -278,6 +278,27 @@ pub async fn cancel_query(state: &AppState, kind: &DbKind, id: &str) -> AppResul
     }
 }
 
+/// 停止编辑器的某一次执行(`run` 是执行时给 [`crate::exec::scope`] 的 id):正占着用户会话就在服务器端
+/// 中止它的语句,还在排队就不再等;同一连接上别的标签页的语句不受影响。返回是否发出了有效的取消。
+pub async fn stop_run(state: &AppState, kind: &DbKind, id: &str, run: &str) -> AppResult<bool> {
+    let Some(r) = state.runs.stop(run) else { return Ok(false) };
+    let mut sent = false;
+    // 取消可能正好落在两条语句之间(如切只读与正式语句之间)而不起作用:没结束就再发几次
+    for _ in 0..5 {
+        sent |= match kind {
+            DbKind::Pg => state.pg_pool.cancel_run(id, &r).await?,
+            DbKind::Mysql => state.my_pool.cancel_run(id, &r).await?,
+            DbKind::Sqlite => state.sqlite_pool.cancel_run(id, &r),
+            DbKind::Redis => return Ok(false),
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if !state.runs.is_active(run) {
+            break;
+        }
+    }
+    Ok(sent)
+}
+
 /// 预估一条写语句的影响范围:改写成只读的 COUNT 与预览查询,在数据库强制只读的会话里执行。
 /// 改写不了的语句(数据修改 CTE、INSERT 等)返回 None。
 pub async fn write_impact(state: &AppState, kind: &DbKind, id: &str, stmt: &str) -> AppResult<Option<WriteImpact>> {
@@ -1243,17 +1264,29 @@ pub async fn export_database(
     parts.join("\n\n")
 }
 
-/// 把一条查询的结果逐行写进 `sink`(导出用;PG 走辅助会话、MySQL 走连接池,不挡编辑器)。
+/// 把一条查询的结果逐行写进 `sink`(导出用;PG 另开会话、MySQL 走连接池,不挡编辑器与元数据查询)。
 /// sink 用完交还给调用方(收尾或丢弃由它决定)。
 pub async fn stream_query<S: crate::export::RowSink + 'static>(
     state: &AppState,
     kind: &DbKind,
     id: &str,
     sql: &str,
+    sink: S,
+) -> (S, AppResult<()>) {
+    stream_query_on(state, kind, id, &mut None, sql, sink).await
+}
+
+/// 同 [`stream_query`];`pg` 存着这次导出用的 PG 会话,整库导出逐表复用,不必每张表建一次连接。
+async fn stream_query_on<S: crate::export::RowSink + 'static>(
+    state: &AppState,
+    kind: &DbKind,
+    id: &str,
+    pg: &mut Option<tokio_postgres::Client>,
+    sql: &str,
     mut sink: S,
 ) -> (S, AppResult<()>) {
     let r = match kind {
-        DbKind::Pg => state.pg_pool.stream_meta(id, sql, &mut sink).await,
+        DbKind::Pg => state.pg_pool.stream_dedicated(id, pg, sql, &mut sink).await,
         DbKind::Mysql => state.my_pool.stream_pool(id, sql, &mut sink).await,
         DbKind::Sqlite => {
             let (id, sql) = (id.to_string(), sql.to_string());
@@ -1304,10 +1337,11 @@ pub async fn export_database_to_file(
 ) -> AppResult<()> {
     let dialect = Dialect::from_kind(kind).ok_or_else(unsupported)?;
     let mut sink = crate::export::DatabaseSink::create(path, dialect)?;
+    let mut pg = None;
     for t in tables {
         sink.begin_table(t)?;
         let sql = format!("SELECT * FROM {}", ident(t, dialect));
-        let (back, r) = stream_query(state, kind, id, &sql, sink).await;
+        let (back, r) = stream_query_on(state, kind, id, &mut pg, &sql, sink).await;
         sink = back;
         match r {
             Ok(()) => sink.end_table()?,
@@ -1431,10 +1465,11 @@ pub async fn sqlite_session_flags(state: &AppState, id: &str) -> AppResult<sqlit
     state.sqlite_pool.blocking(move |p| p.session_flags(&id)).await
 }
 
-/// SQLite:多语句执行出错停下后,回滚未结束的事务并恢复执行前的设置;返回是否回滚了事务。
+/// SQLite:多语句执行出错停下后,回滚脚本自己开的未结束事务并恢复执行前的设置;返回是否回滚了事务。
+/// 排在别的语句后面时可以停止等待,善后仍会在轮到时执行。
 pub async fn sqlite_recover(state: &AppState, id: &str, before: &sqlite::client::SessionFlags) -> AppResult<bool> {
     let (id, before) = (id.to_string(), *before);
-    state.sqlite_pool.blocking(move |p| p.recover(&id, &before)).await
+    state.sqlite_pool.blocking_always(move |p| p.recover(&id, &before)).await
 }
 
 /// SQLite 改表结构:读出表的现状(列、外键、相关对象),界面据此填表单。

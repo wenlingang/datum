@@ -71,6 +71,8 @@ if want workspace; then
   sqlite3 "$N/slow.db" "create table t(x int);"
   printf '[%s,%s,%s]\n' "$(pconn c-a a)" "$(pconn c-b b)" "$(conn c-s slow "$N/slow.db")" > "$N/connections.json"
   run workspace-task-notify "$N" workspace/task-notify.test.tsx
+  # 关闭 / 退出前的确认:用同一套夹具里的 SQLite
+  run workspace-close-guard "$N" workspace/close-guard.test.tsx
   # 新版本提示:更新模块用测试替身;会写 ui_prefs.json(跳过的版本),用独立的配置目录
   U="$ROOT/update"; mkdir -p "$U"
   cp "$D/roastery.db" "$D/shop.db" "$U/"
@@ -129,6 +131,7 @@ if want tab; then
   printf '[%s]\n' "$(conn dev-sqlite roastery "$D/roastery.db")" > "$D/connections.json"
   run tab "$D" tab/tab.test.tsx
   run tab-keys "$D" tab/keys.test.tsx
+  run tab-exec-stop "$D" tab/exec-stop.test.tsx
   run tab-grid-width "$D" tab/grid-width.test.tsx
   run tab-unit "$D" tab/placeholders.test.ts
   run tab-unit-privacy "$D" store/privacy.test.ts
