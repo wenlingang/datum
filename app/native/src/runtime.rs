@@ -20,8 +20,21 @@ pub fn init() {
         let dir = std::env::var_os("DATUM_CONFIG_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(AppState::default_config_dir);
+        // 执行历史在后台写盘,而这个全局状态到进程结束也不会析构:退出时等它写完
+        // SAFETY: 标准 C 的 atexit;回调不会 panic,只等后台线程写完文件
+        unsafe { atexit(flush_history) };
         Arc::new(AppState::new(dir))
     });
+}
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+}
+
+extern "C" fn flush_history() {
+    if let Some(state) = STATE.get() {
+        state.history.flush();
+    }
 }
 
 /// 全局数据层状态(配置目录、连接池)。

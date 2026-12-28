@@ -18,6 +18,11 @@ const databases = signal<Record<string, string[]>>({});
 export type ConnState = "connecting" | "connected" | "lost";
 const states = signal<Record<string, ConnState>>({});
 const loading = signal<Record<string, true>>({});
+/** 各连接的配置版本:影响会话的配置一改就 +1,按旧配置加载的结果回来直接丢掉。 */
+const epochs: Record<string, number> = {};
+const epochOf = (id: string) => epochs[id] ?? 0;
+/** 最近一次加载表列表失败的原因(成功或重新加载时清掉)。 */
+const loadErrors = signal<Record<string, string>>({});
 
 export const conns = {
   /** 全部连接。 */
@@ -35,6 +40,8 @@ export const conns = {
   state: (id: string): ConnState | undefined => states()[id],
   isConnected: (id: string) => states()[id] === "connected",
   isLoading: (id: string) => !!loading()[id],
+  /** 最近一次加载表列表失败的原因;没有失败为 undefined。 */
+  loadError: (id: string): string | undefined => loadErrors()[id],
 };
 
 /** 从磁盘重读连接列表。 */
@@ -59,13 +66,14 @@ function setKey<T>(s: { update(f: (v: Record<string, T>) => Record<string, T>): 
   });
 }
 
-/** 原生调用出错后上报:用户会话断了就把连接标为「已断开」,刚断开时提示一次(已是断开的不再提示)。 */
-export function reportError(id: string, e: unknown) {
+/** 原生调用出错后上报:用户会话断了就把连接标为「已断开」,刚断开时提示一次(已是断开的不再提示)。
+ *  `silent`:后台探测(唤醒后 ping)发现的断开只更新状态,不弹 Toast —— 状态栏和竖轨已经会显示。 */
+export function reportError(id: string, e: unknown, opts?: { silent?: boolean }) {
   if (!isConnectionLost(e)) return;
   const was = states()[id];
   setKey(states, id, "lost");
   const conn = conns.get(id);
-  if (was !== "lost" && conn) toast.error(t("workspace.conn_lost_toast", { name: conn.name }));
+  if (was !== "lost" && conn && !opts?.silent) toast.error(t("workspace.conn_lost_toast", { name: conn.name }));
 }
 
 /** 加载连接的表/key 列表。只有从未连接过时才建立连接:已连接(或已断开)时只重读表清单 ——
@@ -75,7 +83,11 @@ export async function loadTables(id: string): Promise<string[]> {
   const conn = conns.get(id);
   if (!conn) return [];
   if (loading()[id]) return tables()[id] ?? [];
-  setKey(loading, id, true);
+  batch(() => {
+    setKey(loading, id, true);
+    setKey(loadErrors, id, undefined);
+  });
+  const epoch = epochOf(id);
   const fresh = states()[id] === undefined;
   let list: string[];
   try {
@@ -84,13 +96,19 @@ export async function loadTables(id: string): Promise<string[]> {
       await db.connect(conn.kind, id);
     }
     list = await db.listObjects(conn.kind, id);
+    if (epoch !== epochOf(id)) return [];
   } catch (e) {
+    if (epoch !== epochOf(id)) return [];
+    // 原因写进 loadErrors,侧栏表列表里直接显示(带重试)。侧栏正显示这个连接、且没有旧列表时
+    // 错误已经在列表位置写明,不再弹 Toast;其他情况(后台给别的连接加载、刷新时保留旧列表)照旧提示
+    const inline = tables()[id] === undefined && activeId() === id;
     batch(() => {
       setKey(loading, id, undefined);
+      setKey(loadErrors, id, errorText(e));
       if (fresh && states()[id] === "connecting") setKey(states, id, undefined);
     });
     if (isConnectionLost(e)) reportError(id, e);
-    else toast.error(t("store.conn_load_failed", { name: conn.name, error: errorText(e) }));
+    else if (!inline) toast.error(t("store.conn_load_failed", { name: conn.name, error: errorText(e) }));
     return [];
   }
   batch(() => {
@@ -100,12 +118,13 @@ export async function loadTables(id: string): Promise<string[]> {
   });
   if (supportsSql(conn.kind)) {
     db.completionSchema(conn.kind, id)
-      .then((s) =>
+      .then((s) => {
+        if (epoch !== epochOf(id)) return;
         batch(() => {
           setKey(columns, id, s.columns);
           setKey(foreignKeys, id, s.foreignKeys);
-        }),
-      )
+        });
+      })
       .catch(() => {});
   }
   return list;
@@ -127,22 +146,47 @@ export function forget(id: string) {
   batch(() => {
     setKey(tables, id, undefined);
     setKey(columns, id, undefined);
+    setKey(foreignKeys, id, undefined);
     setKey(databases, id, undefined);
     setKey(states, id, undefined);
+    setKey(loadErrors, id, undefined);
   });
 }
 
-/** 保存连接;配置可能变了,丢弃旧缓存。返回保存后的连接。 */
+/** 连接的配置换了或删了:丢掉缓存,正在按旧配置加载的也作废。 */
+function invalidate(id: string) {
+  epochs[id] = epochOf(id) + 1;
+  setKey(loading, id, undefined);
+  forget(id);
+}
+
+/** 同一台服务器(类型、主机、端口、用户与 SSH 跳板机都相同)。 */
+const sameServer = (a: Connection, b: Connection): boolean =>
+  a.kind === b.kind &&
+  a.host === b.host &&
+  a.port === b.port &&
+  a.user === b.user &&
+  (a.ssh && b.ssh
+    ? a.ssh.host === b.ssh.host &&
+      a.ssh.port === b.ssh.port &&
+      a.ssh.user === b.ssh.user &&
+      a.ssh.auth === b.ssh.auth &&
+      a.ssh.keyPath === b.ssh.keyPath &&
+      (a.ssh.proxyJump ?? "") === (b.ssh.proxyJump ?? "")
+    : !a.ssh && !b.ssh);
+
+/** 保存连接。影响会话的配置(主机、库、密码等)变了时 core 已断开旧会话,这里丢弃旧缓存;
+ *  只改名称、环境这类的不动会话,没提交的事务还在。返回保存后的连接。 */
 export function saveConnection(conn: Connection, password: string | null): Connection {
-  const saved = store.saveConnection(conn, password);
-  forget(saved.id);
+  const { sessionChanged, ...saved } = store.saveConnection(conn, password);
+  if (sessionChanged) invalidate(saved.id);
   reloadConnections();
   return saved;
 }
 
 export function deleteConnection(id: string) {
   store.deleteConnection(id);
-  forget(id);
+  invalidate(id);
   // 它的 AI 对话里可能有这个库的数据,一并删掉
   forgetConnConvos(id);
   if (activeId() === id) activeId.set(null);
@@ -164,15 +208,12 @@ export async function disconnect(id: string) {
   forget(id);
 }
 
-/** 同实例(类型 / 主机 / 端口 / 用户相同)下指向 `database` 的其他连接。 */
+/** 同实例(见 [`sameServer`])下指向 `database` 的其他连接。 */
 export function siblings(conn: Connection, database: string): Connection[] {
   return connections().filter(
     (x) =>
       x.id !== conn.id &&
-      x.kind === conn.kind &&
-      x.host === conn.host &&
-      x.port === conn.port &&
-      x.user === conn.user &&
+      sameServer(x, conn) &&
       x.database === database,
   );
 }
@@ -188,18 +229,22 @@ export function forgetDatabase(id: string, database: string) {
 export async function reconnect(id: string): Promise<boolean> {
   const conn = conns.get(id);
   if (!conn) return false;
+  const epoch = epochOf(id);
   setKey(states, id, "connecting");
   let list: string[];
   try {
     await db.connect(conn.kind, id);
     list = await db.listObjects(conn.kind, id);
+    if (epoch !== epochOf(id)) return false;
   } catch (e) {
+    if (epoch !== epochOf(id)) return false;
     setKey(states, id, "lost");
     toast.error(t("workspace.reconnect_failed", { name: conn.name, error: errorText(e) }));
     return false;
   }
   batch(() => {
     setKey(tables, id, list);
+    setKey(loadErrors, id, undefined);
     setKey(states, id, "connected");
   });
   const stateful = conn.kind === "pg" || conn.kind === "mysql";
@@ -219,7 +264,7 @@ export function startWakeChecks() {
       untracked(() => {
         for (const c of connections()) {
           if (c.kind === "sqlite" || states()[c.id] !== "connected") continue;
-          db.ping(c.kind, c.id).catch((e) => reportError(c.id, e));
+          db.ping(c.kind, c.id).catch((e) => reportError(c.id, e, { silent: true }));
         }
       });
     }, WAKE_PROBE_DELAY_MS);

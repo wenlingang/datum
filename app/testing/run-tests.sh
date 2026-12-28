@@ -71,6 +71,8 @@ if want workspace; then
   sqlite3 "$N/slow.db" "create table t(x int);"
   printf '[%s,%s,%s]\n' "$(pconn c-a a)" "$(pconn c-b b)" "$(conn c-s slow "$N/slow.db")" > "$N/connections.json"
   run workspace-task-notify "$N" workspace/task-notify.test.tsx
+  # 关闭 / 退出前的确认:用同一套夹具里的 SQLite
+  run workspace-close-guard "$N" workspace/close-guard.test.tsx
   # 新版本提示:更新模块用测试替身;会写 ui_prefs.json(跳过的版本),用独立的配置目录
   U="$ROOT/update"; mkdir -p "$U"
   cp "$D/roastery.db" "$D/shop.db" "$U/"
@@ -129,10 +131,12 @@ if want tab; then
   printf '[%s]\n' "$(conn dev-sqlite roastery "$D/roastery.db")" > "$D/connections.json"
   run tab "$D" tab/tab.test.tsx
   run tab-keys "$D" tab/keys.test.tsx
+  run tab-exec-stop "$D" tab/exec-stop.test.tsx
   run tab-grid-width "$D" tab/grid-width.test.tsx
   run tab-unit "$D" tab/placeholders.test.ts
   run tab-unit-privacy "$D" store/privacy.test.ts
   run tab-unit-native "$D" lib/native.test.ts
+  run tab-data-safety "$D" tab/data-safety.test.tsx
   # 敏感数据遮罩:同一份库加一张客户表,连接的遮罩打开(本地连接默认不遮罩)
   D="$ROOT/tab-mask"; mkdir -p "$D"
   sqlite3 "$D/roastery.db" < "$HERE/roastery-seed.sql"
@@ -194,6 +198,16 @@ if want dialogs; then
   D="$ROOT/dialogs"; mkdir -p "$D"
   sqlite3 "$D/test.db" "create table t(id integer primary key, name text); insert into t(name) values('a'),('b');"
   run dialogs "$D" dialogs/dialogs.test.tsx
+  # 改连接配置:假的 PG / Redis 连接(原生的连接与查询用替身)。c-tunnel 标成 local 只为不碰系统钥匙串
+  D="$ROOT/conn-edit"; mkdir -p "$D"
+  net() { # id name kind env port database [ssh]
+    printf '{"id":"%s","name":"%s","kind":"%s","env":"%s","host":"127.0.0.1","port":%s,"user":"","database":"%s","plaintextPassword":"","sslMode":"disable"%s}' "$1" "$2" "$3" "$4" "$5" "$6" "${7:-}"
+  }
+  printf '[%s,%s,%s,%s]\n' "$(net c-a a pg local 1 d)" \
+    "$(net c-tunnel tunnel pg local 1 app ',"ssh":{"host":"bastion.example","port":22,"user":"ops","auth":"agent","keyPath":"","secret":"","proxyJump":""}')" \
+    "$(net r-local redis-local redis local 1 0)" "$(net r-prod redis-prod redis prod 2 0)" > "$D/connections.json"
+  printf '{"providers":[{"id":"mock","name":"Mock","protocol":"openai","baseUrl":"http://127.0.0.1:9","apiKey":"sk-test","enabled":true,"models":[{"id":"mock-model","enabled":true}]}],"current":{"providerId":"mock","model":"mock-model"}}' > "$D/ai_settings.json"
+  run conn-edit "$D" dialogs/conn-edit.test.tsx
 fi
 
 # 真实窗口:只在显式要求时跑(会开窗口,需要桌面环境)

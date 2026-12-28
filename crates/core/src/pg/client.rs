@@ -1,12 +1,17 @@
 use crate::core::connection::SslMode;
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::exec::{self, Run};
 use rust_i18n::t;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode as PgSslMode;
-use tokio_postgres::{Client, Config, SimpleQueryMessage};
+use tokio_postgres::{CancelToken, Client, Config, SimpleQueryMessage};
 use crate::ssh::Target;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -79,9 +84,14 @@ async fn column_type(
 /// 连接表只在查找时短暂加锁(同步锁、不跨 await),一条连接上的慢查询不挡别的连接。
 pub struct PgConn {
     session: Mutex<Client>,
-    /// 用户会话的服务器进程号:取消查询时在辅助会话上 `pg_cancel_backend` 它
-    /// (走已有的辅助会话,SSH 隧道与 TLS 下都一样可用)
-    session_pid: i32,
+    /// 用户会话的服务器进程号:读满行数上限时在辅助会话上核对并取消它的语句(见 `pg::row_cap`)
+    pub(super) session_pid: i32,
+    /// 用户会话可能停在事务里(跑过带 BEGIN / START 的语句):带行数上限的查询执行前才去问一次服务器
+    maybe_txn: AtomicBool,
+    /// 用户会话的取消令牌:停止时按协议另开一条短连接发取消,不占任何会话
+    cancel: CancelToken,
+    /// 最近一次占着用户会话的执行(见 [`crate::exec`]);停止时持着它发取消,换人要等取消送达
+    holder: exec::Holder,
     aux: Mutex<Option<Client>>,
     config: Config,
     ssl: SslMode,
@@ -253,8 +263,11 @@ impl PgPool {
         })?;
         let session_pid = backend_pid(&client).await?;
         let conn = PgConn {
+            cancel: client.cancel_token(),
+            holder: Mutex::new(None),
             session: Mutex::new(client),
             session_pid,
+            maybe_txn: AtomicBool::new(false),
             aux: Mutex::new(None),
             config: config.clone(),
             ssl,
@@ -304,6 +317,19 @@ impl PgPool {
         self.conns.lock().unwrap().contains_key(id)
     }
 
+    /// 把 `from` 名下的会话挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        let mut conns = self.conns.lock().unwrap();
+        if let Some(c) = conns.remove(from) {
+            conns.insert(to.to_string(), c);
+        }
+    }
+
+    /// 立即移除连接,不等手上的语句:之后的请求都报「未连接」。
+    pub(crate) fn detach(&self, id: &str) {
+        self.conns.lock().unwrap().remove(id);
+    }
+
     /// 断开并移除缓存的连接(不存在时静默)。两条会话的 Client 随最后一个引用释放,
     /// 服务器侧会话随之终止(正在执行的语句先跑完)—— 删库前强制断开残留连接用。
     pub async fn disconnect(&self, id: &str) {
@@ -326,6 +352,8 @@ impl PgPool {
         edits: &[crate::pg::edit::CellEdit],
         deletes: &[crate::pg::edit::RowDelete],
     ) -> AppResult<u64> {
+        use crate::pg::edit::{check_keys, check_one_row, row_edits};
+        check_keys(edits, deletes)?;
         let conn = self.get(id)?;
         let mut client = conn.session().await?;
         let r = async {
@@ -336,35 +364,40 @@ impl PgPool {
             // (类型名取自系统目录,不来自用户输入);标识符双引号转义。
             let mut types: HashMap<(String, String), String> = HashMap::new();
             let mut n = 0u64;
-            for e in edits {
-                let col_ty = column_type(&txn, &mut types, &e.table, &e.column).await?;
-                let pk_ty = column_type(&txn, &mut types, &e.table, &e.pk_col).await?;
-                let sql = format!(
-                    "UPDATE {} SET {} = $1::text::{col_ty} WHERE {} = $2::text::{pk_ty}",
-                    quote_ident(&e.table),
-                    quote_ident(&e.column),
-                    quote_ident(&e.pk_col),
-                );
-                let affected = txn
-                    .execute(&sql, &[&e.new_value, &e.pk_value])
-                    .await
-                    .map_err(|err| {
-                        AppError::new(ErrorKind::Edit, t!("core.err.update_failed"))
-                            .with_detail(describe(&err))
-                    })?;
+            for e in row_edits(edits, deletes) {
+                let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+                let mut sets = Vec::new();
+                for (col, value) in &e.sets {
+                    params.push(value);
+                    let ty = column_type(&txn, &mut types, e.table, col).await?;
+                    sets.push(format!("{} = ${}::text::{ty}", quote_ident(col), params.len()));
+                }
+                let mut keys = Vec::new();
+                for (col, value) in e.pk {
+                    params.push(value);
+                    let ty = column_type(&txn, &mut types, e.table, col).await?;
+                    keys.push(format!("{} = ${}::text::{ty}", quote_ident(col), params.len()));
+                }
+                let sql = format!("UPDATE {} SET {} WHERE {}", quote_ident(e.table), sets.join(", "), keys.join(" AND "));
+                let affected = txn.execute(&sql, &params).await.map_err(|err| {
+                    AppError::new(ErrorKind::Edit, t!("core.err.update_failed")).with_detail(describe(&err))
+                })?;
+                check_one_row(affected, e.table, e.pk)?;
                 n += affected;
             }
             for d in deletes {
-                let pk_ty = column_type(&txn, &mut types, &d.table, &d.pk_col).await?;
-                let sql = format!(
-                    "DELETE FROM {} WHERE {} = $1::text::{pk_ty}",
-                    quote_ident(&d.table),
-                    quote_ident(&d.pk_col),
-                );
-                let affected = txn.execute(&sql, &[&d.pk_value]).await.map_err(|err| {
-                    AppError::new(ErrorKind::Edit, t!("core.err.delete_failed"))
-                        .with_detail(describe(&err))
+                let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+                let mut keys = Vec::new();
+                for (col, value) in &d.pk {
+                    params.push(value);
+                    let ty = column_type(&txn, &mut types, &d.table, col).await?;
+                    keys.push(format!("{} = ${}::text::{ty}", quote_ident(col), params.len()));
+                }
+                let sql = format!("DELETE FROM {} WHERE {}", quote_ident(&d.table), keys.join(" AND "));
+                let affected = txn.execute(&sql, &params).await.map_err(|err| {
+                    AppError::new(ErrorKind::Edit, t!("core.err.delete_failed")).with_detail(describe(&err))
                 })?;
+                check_one_row(affected, &d.table, &d.pk)?;
                 n += affected;
             }
             txn.commit().await.map_err(|e| {
@@ -378,7 +411,13 @@ impl PgPool {
     }
 
     /// 在单事务里逐条执行导入 SQL:全成功提交,任一失败整体回滚(错误标注第几条)。
-    pub async fn import_sql(&self, id: &str, statements: &[String]) -> AppResult<usize> {
+    /// 带 `ctl` 时每条语句前检查取消(取消则回滚),执行后更新进度。
+    pub async fn import_sql(
+        &self,
+        id: &str,
+        statements: &[String],
+        ctl: Option<&crate::sql_import::Control>,
+    ) -> AppResult<usize> {
         let conn = self.get(id)?;
         let mut client = conn.session().await?;
         let r = async {
@@ -387,6 +426,10 @@ impl PgPool {
                     .with_detail(describe(&e))
             })?;
             for (i, sql) in statements.iter().enumerate() {
+                if let Err(e) = crate::sql_import::check(ctl) {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
                 txn.simple_query(sql).await.map_err(|e| {
                     AppError::new(
                         ErrorKind::Query,
@@ -394,6 +437,7 @@ impl PgPool {
                     )
                     .with_detail(describe(&e))
                 })?;
+                crate::sql_import::step(ctl, i + 1);
             }
             txn.commit().await.map_err(|e| {
                 AppError::new(ErrorKind::Query, t!("core.err.commit_tx_failed"))
@@ -412,7 +456,7 @@ impl PgPool {
 
     /// 同 query,但结果行数不超过 max_rows(None = 不限)。
     /// 用 simple_query_raw 流式消费:超出上限的行原样丢弃,峰值内存 O(max_rows)。
-    /// (简单协议服务器仍会发送全部行,网络传输不可省;省的是物化与转换。)
+    /// 确定只读的单条查询读满上限后提前结束,不收完整张表(见 `pg::row_cap`);其余语句照旧读完。
     pub async fn query_capped(
         &self,
         id: &str,
@@ -422,7 +466,7 @@ impl PgPool {
         let conn = self.get(id)?;
         let client = conn.session().await?;
         let r = async {
-            run_capped(&client, sql, max_rows).await
+            conn.run_user_query(&client, sql, max_rows).await
         }
         .await;
         lost_if_closed(&client, r)
@@ -455,30 +499,46 @@ impl PgPool {
         let conn = self.get(id)?;
         let client = conn.session().await?;
         let r = async {
-            run_read_only(&client, sql, max_rows, timeout_ms).await
+            run_read_only(&client, sql, max_rows, timeout_ms, Some(&conn)).await
         }
         .await;
         lost_if_closed(&client, r)
     }
 
-    /// 取消用户会话上正在执行的语句(编辑器的「停止」)。返回服务器是否接受了取消请求;
+    /// 取消用户会话上正在执行的语句,不管是谁的(编辑器的「停止」用 [`Self::cancel_run`])。
     /// 会话空闲时请求被忽略,不影响之后的语句。语句在用户开的事务里时,事务随之进入出错状态,
     /// 与 psql 里按 Ctrl+C 一样需要用户 ROLLBACK。
     pub async fn cancel(&self, id: &str) -> AppResult<bool> {
         let conn = self.get(id)?;
-        let sql = format!("SELECT pg_cancel_backend({})", conn.session_pid);
-        let mut aux = conn.aux().await?;
-        let client = aux.as_mut().expect("aux 已建立");
-        let r = run_capped(client, &sql, Some(1)).await?;
-        Ok(r.rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref()) == Some("t"))
+        conn.send_cancel().await?;
+        Ok(true)
     }
 
-    /// 逐行把结果交给 `sink`(整表 / 整库导出,辅助会话):不收集全部行,不挡用户会话。
-    pub async fn stream_meta(&self, id: &str, sql: &str, sink: &mut dyn crate::export::RowSink) -> AppResult<()> {
-        use futures_util::StreamExt;
+    /// 停止某一次执行:只在它正占着用户会话时取消,别的执行占着时什么都不做。
+    pub async fn cancel_run(&self, id: &str, run: &Arc<Run>) -> AppResult<bool> {
         let conn = self.get(id)?;
-        let mut aux = conn.aux().await?;
-        let client = aux.as_mut().expect("aux 已建立");
+        let holder = conn.holder.lock().await;
+        if !exec::holds(&holder, run) {
+            return Ok(false);
+        }
+        conn.send_cancel().await?;
+        Ok(true)
+    }
+
+    /// 逐行把结果交给 `sink`(整表 / 整库导出,另开一条会话,留在 `client` 里供同一次导出的下一张表接着用):不收集全部行,
+    /// 导出再久也不挡用户会话与辅助会话。看到的是已提交的数据,用户事务里没提交的改动不在内。
+    pub async fn stream_dedicated(
+        &self,
+        id: &str,
+        client: &mut Option<Client>,
+        sql: &str,
+        sink: &mut dyn crate::export::RowSink,
+    ) -> AppResult<()> {
+        use futures_util::StreamExt;
+        if client.as_ref().is_none_or(|c| c.is_closed()) {
+            *client = Some(self.dedicated(id).await?);
+        }
+        let client = client.as_ref().expect("会话已建立");
         let stream = client.simple_query_raw(sql).await.map_err(|e| {
             AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(describe(&e))
         })?;
@@ -516,7 +576,7 @@ impl PgPool {
         let conn = self.get(id)?;
         let mut aux = conn.aux().await?;
         let client = aux.as_mut().expect("aux 已建立");
-        run_read_only(client, sql, max_rows, timeout_ms).await
+        run_read_only(client, sql, max_rows, timeout_ms, None).await
     }
 
     /// 按该连接的配置另建一条独立会话(数据迁移:长时间的读写不占用户会话与辅助会话)。
@@ -545,17 +605,73 @@ impl PgPool {
 }
 
 impl PgConn {
+    /// 用户会话上执行编辑器的语句(调用方持有会话锁)。
+    async fn run_user_query(&self, client: &Client, sql: &str, max_rows: Option<u32>) -> AppResult<QueryResult> {
+        if let Some(cap) = max_rows.filter(|_| crate::sql::row_cap::can_stop_early(sql)) {
+            let in_txn = if self.maybe_txn.load(Ordering::Relaxed) {
+                match in_transaction(client).await {
+                    Ok(v) => {
+                        self.maybe_txn.store(v, Ordering::Relaxed);
+                        v
+                    }
+                    // 事务已出错:照常执行,由服务器报错
+                    Err(_) => return run_capped(client, sql, max_rows).await,
+                }
+            } else {
+                false
+            };
+            return if in_txn {
+                super::row_cap::run_cursor(self, client, sql, cap).await
+            } else {
+                super::row_cap::run_cancelling(self, client, sql, cap).await
+            };
+        }
+        let lower = sql.to_ascii_lowercase();
+        if lower.contains("begin") || lower.contains("start") {
+            self.maybe_txn.store(true, Ordering::Relaxed);
+        }
+        run_capped(client, sql, max_rows).await
+    }
+
     /// 拿到用户会话(持有锁);已断开时直接报「连接已断开」—— 不悄悄换新会话,事务、临时表丢了用户要知道。
     async fn session(&self) -> AppResult<tokio::sync::MutexGuard<'_, Client>> {
-        let client = self.session.lock().await;
+        let run = exec::current();
+        let client = exec::wait(&run, self.session.lock()).await?;
         if client.is_closed() {
             return Err(AppError::connection_lost("connection closed"));
         }
+        exec::claim(&self.holder).await?;
         Ok(client)
     }
 
+    /// 按协议取消用户会话上的语句:另开一条短连接(与建连同一条路:SSH 通道 / 直连,TLS 照旧)
+    /// 送出取消请求,等服务器处理完(关掉这条连接)才返回,之后换上的语句不会被它误伤。
+    async fn send_cancel(&self) -> AppResult<()> {
+        let failed = |e: String| AppError::new(ErrorKind::Query, t!("core.err.cancel_failed")).with_detail(e);
+        match tokio::time::timeout(CONNECT_TIMEOUT, self.send_cancel_inner()).await {
+            Ok(r) => r.map_err(failed),
+            Err(_) => Err(failed(t!("core.err.connect_timeout").to_string())),
+        }
+    }
+
+    async fn send_cancel_inner(&self) -> Result<(), String> {
+        use tokio_postgres::config::Host;
+        if let Some(stream) = self.target.open_stream().await {
+            return cancel_over(&self.cancel, stream.map_err(|e| e.display())?, &self.target.tls_host, self.ssl).await;
+        }
+        let port = self.config.get_ports().first().copied().unwrap_or(5432);
+        let (host, tls_host) = match (self.config.get_hostaddrs().first(), self.config.get_hosts().first()) {
+            (Some(ip), Some(Host::Tcp(h))) => (ip.to_string(), h.clone()),
+            (_, Some(Host::Tcp(h))) => (h.clone(), h.clone()),
+            // Unix 套接字:交给驱动按原样连
+            _ => return self.cancel.cancel_query(tls_connector(self.ssl)).await.map_err(|e| describe(&e)),
+        };
+        let stream = tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
+        cancel_over(&self.cancel, stream, &tls_host, self.ssl).await
+    }
+
     /// 拿到辅助会话(没建或已断开时先建),返回时持有它的锁,保证 Some。
-    async fn aux(&self) -> AppResult<tokio::sync::MutexGuard<'_, Option<Client>>> {
+    pub(super) async fn aux(&self) -> AppResult<tokio::sync::MutexGuard<'_, Option<Client>>> {
         let mut aux = self.aux.lock().await;
         if aux.as_ref().is_none_or(|c| c.is_closed()) {
             let client = dial(&self.config, &self.target, self.ssl).await.map_err(|e| {
@@ -564,6 +680,48 @@ impl PgConn {
             *aux = Some(client);
         }
         Ok(aux)
+    }
+}
+
+/// 在一条刚连上的流上发取消请求,并等到服务器关掉连接。
+async fn cancel_over<S>(token: &CancelToken, stream: S, tls_host: &str, ssl: SslMode) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncReadExt;
+    use tokio_postgres::tls::MakeTlsConnect;
+    let shared = SharedStream(Arc::new(std::sync::Mutex::new(stream)));
+    let mut rest = SharedStream(shared.0.clone());
+    let mut make = tls_connector(ssl);
+    let tls = <MakeRustlsConnect as MakeTlsConnect<SharedStream<S>>>::make_tls_connect(&mut make, tls_host)
+        .map_err(|e| e.to_string())?;
+    token.cancel_query_raw(shared, tls).await.map_err(|e| describe(&e))?;
+    // 驱动写完请求就返回;服务器发出中断后才关连接,读到结尾(或被重置)即已送达
+    let mut buf = [0u8; 256];
+    while matches!(rest.read(&mut buf).await, Ok(n) if n > 0) {}
+    Ok(())
+}
+
+/// 可以留一份在手上的流:驱动用完丢掉它那一份后,还能接着读到服务器关闭连接。
+struct SharedStream<S>(Arc<std::sync::Mutex<S>>);
+
+impl<S: AsyncRead + Unpin> AsyncRead for SharedStream<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for SharedStream<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_shutdown(cx)
     }
 }
 
@@ -606,7 +764,15 @@ async fn run_read_only(
     sql: &str,
     max_rows: Option<u32>,
     timeout_ms: Option<u32>,
+    user: Option<&PgConn>,
 ) -> AppResult<QueryResult> {
+    // 用户会话上确定只读的单条查询,读满上限就提前结束(见 `pg::row_cap`)
+    let early = user.zip(max_rows).filter(|_| crate::sql::row_cap::can_stop_early(sql));
+    let holder = user.map(|c| &c.holder);
+    // 切只读与恢复期间不接受停止:取消打在这些语句上会让会话留在只读、或让用户的事务进入出错状态
+    if let Some(h) = holder {
+        exec::release(h).await;
+    }
     let timeout = timeout_ms.map(|ms| format!("; SET statement_timeout = {ms}")).unwrap_or_default();
     if in_transaction(client).await? {
         run_capped(
@@ -618,7 +784,13 @@ async fn run_read_only(
             None,
         )
         .await?;
-        let result = run_capped(client, sql, max_rows).await;
+        let result = exec::stoppable(holder, async {
+            match early {
+                Some((conn, cap)) => super::row_cap::run_cursor(conn, client, sql, cap).await,
+                None => run_capped(client, sql, max_rows).await,
+            }
+        })
+        .await;
         // 语句出错时保存点之后的部分已中止,回到保存点即恢复;语句里若结束了事务,保存点已不在,
         // 这一步会失败,再单独恢复会话设置
         let restored = client
@@ -630,18 +802,28 @@ async fn run_read_only(
         return result;
     }
     run_capped(client, &format!("SET default_transaction_read_only = on{timeout}"), None).await?;
-    let result = run_capped(client, sql, max_rows).await;
+    let result = exec::stoppable(holder, async {
+        match early {
+            Some((conn, cap)) => super::row_cap::run_cancelling(conn, client, sql, cap).await,
+            None => run_capped(client, sql, max_rows).await,
+        }
+    })
+    .await;
     // 语句可能留下中止或未结束的事务(如以 BEGIN 开头),先回滚再恢复,否则 RESET 会因事务已中止而失败
     let _ = client.batch_execute("ROLLBACK").await;
     reset_session(client, timeout_ms.is_some()).await?;
     result
 }
 
+/// 迟到的取消可能正好打中这里的语句,各重试一次,免得会话停在只读。
 async fn reset_session(client: &Client, timeout: bool) -> AppResult<()> {
-    if timeout {
-        run_capped(client, "RESET statement_timeout", None).await?;
+    let names = if timeout { &["statement_timeout", "default_transaction_read_only"][..] } else { &["default_transaction_read_only"] };
+    for name in names {
+        let sql = format!("RESET {name}");
+        if run_capped(client, &sql, None).await.is_err() {
+            run_capped(client, &sql, None).await?;
+        }
     }
-    run_capped(client, "RESET default_transaction_read_only", None).await?;
     Ok(())
 }
 
@@ -655,52 +837,71 @@ fn lost_if_closed<T>(client: &Client, r: AppResult<T>) -> AppResult<T> {
     }
 }
 
+/// 收集简单协议的返回:行数超过上限的部分只计数、不存。
+pub(super) struct Capped {
+    cap: usize,
+    seen: usize,
+    columns: Vec<String>,
+    rows: Vec<Vec<Option<String>>>,
+    affected: Option<u64>,
+}
+
+impl Capped {
+    pub(super) fn new(max_rows: Option<u32>) -> Self {
+        let cap = max_rows.map(|n| n as usize).unwrap_or(usize::MAX);
+        Self { cap, seen: 0, columns: vec![], rows: vec![], affected: None }
+    }
+
+    pub(super) fn push(&mut self, m: SimpleQueryMessage) {
+        match m {
+            // 列名以 RowDescription 为准:0 行结果也有它,空表才能渲染出表头
+            SimpleQueryMessage::RowDescription(cols) => {
+                if self.columns.is_empty() {
+                    self.columns = cols.iter().map(|c| c.name().to_string()).collect();
+                }
+            }
+            SimpleQueryMessage::Row(r) => {
+                if self.columns.is_empty() {
+                    self.columns = r.columns().iter().map(|c| c.name().to_string()).collect();
+                }
+                self.seen += 1;
+                if self.rows.len() < self.cap {
+                    self.rows.push((0..r.len()).map(|i| r.get(i).map(|s| s.to_string())).collect());
+                }
+            }
+            SimpleQueryMessage::CommandComplete(n) => self.affected = Some(n),
+            _ => {}
+        }
+    }
+
+    /// 服务器给的行已经超过上限。
+    pub(super) fn exceeded(&self) -> bool {
+        self.seen > self.cap
+    }
+
+    pub(super) fn finish(self) -> QueryResult {
+        QueryResult { columns: self.columns, rows: self.rows, affected: self.affected }
+    }
+
+    /// 中途停下:总行数不知道。
+    pub(super) fn stopped(self) -> QueryResult {
+        QueryResult { affected: None, ..self.finish() }
+    }
+}
+
 /// 在已拿到的连接上执行 SQL(调用方持有连接锁)。
 pub(crate) async fn run_capped(client: &Client, sql: &str, max_rows: Option<u32>) -> AppResult<QueryResult> {
     use futures_util::StreamExt;
-    {
-        let stream = client.simple_query_raw(sql).await.map_err(|e| {
-            AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(describe(&e))
-        })?;
-        let mut stream = std::pin::pin!(stream);
-
-        let cap = max_rows.map(|n| n as usize).unwrap_or(usize::MAX);
-        let mut columns: Vec<String> = vec![];
-        let mut rows: Vec<Vec<Option<String>>> = vec![];
-        let mut affected: Option<u64> = None;
-        while let Some(m) = stream.next().await {
-            let m = m.map_err(|e| {
-                AppError::new(ErrorKind::Query, t!("core.err.query_failed"))
-                    .with_detail(describe(&e))
-            })?;
-            match m {
-                // 列名以 RowDescription 为准:0 行结果也有它,空表才能渲染出表头
-                SimpleQueryMessage::RowDescription(cols) => {
-                    if columns.is_empty() {
-                        columns = cols.iter().map(|c| c.name().to_string()).collect();
-                    }
-                }
-                SimpleQueryMessage::Row(r) => {
-                    if columns.is_empty() {
-                        columns = r.columns().iter().map(|c| c.name().to_string()).collect();
-                    }
-                    if rows.len() < cap {
-                        let row = (0..r.len())
-                            .map(|i| r.get(i).map(|s| s.to_string()))
-                            .collect();
-                        rows.push(row);
-                    }
-                }
-                SimpleQueryMessage::CommandComplete(n) => affected = Some(n),
-                _ => {}
-            }
-        }
-        Ok(QueryResult {
-            columns,
-            rows,
-            affected,
-        })
+    let failed = |e: tokio_postgres::Error| {
+        AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(describe(&e))
+    };
+    let stream = client.simple_query_raw(sql).await.map_err(failed)?;
+    let mut stream = std::pin::pin!(stream);
+    let mut out = Capped::new(max_rows);
+    while let Some(m) = stream.next().await {
+        out.push(m.map_err(failed)?);
     }
+    Ok(out.finish())
 }
 
 #[cfg(test)]
@@ -853,11 +1054,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn empty_password_respects_dbname() {
+        let port = test_config().get_ports().first().copied().unwrap_or(5432);
         let admin = PgPool::default();
         let mut admin_cfg = Config::new();
         admin_cfg
             .host("127.0.0.1")
-            .port(5432)
+            .port(port)
             .user("postgres")
             .dbname("postgres")
             .password("");
@@ -877,7 +1079,7 @@ mod tests {
         let pool = PgPool::default();
         let mut cfg = Config::new();
         cfg.host("127.0.0.1")
-            .port(5432)
+            .port(port)
             .user("postgres")
             .dbname("dbstudio_dbname_test")
             .password("");

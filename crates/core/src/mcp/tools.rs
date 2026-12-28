@@ -5,7 +5,7 @@
 
 use crate::ai::agent::ToolRunner;
 use crate::ai::db_tools::{self, DbTools};
-use crate::core::connection::{Connection, McpAccess};
+use crate::core::connection::{Connection, DbKind, McpAccess};
 use crate::core::journal::JournalEntry;
 use crate::service;
 use crate::sql::risk::{analyze_sql, changes_session_state, is_single_read, statement_count, RiskLevel};
@@ -302,6 +302,13 @@ impl Tools<'_> {
         if let Err(e) = self.ensure_connected(conn).await {
             return e;
         }
+        // SQLite 只有一条连接:用户的事务没结束时写入会混进去,先于确认就拒绝
+        if conn.kind == DbKind::Sqlite {
+            let id = conn.id.clone();
+            if let Err(e) = self.state.sqlite_pool.blocking(move |p| p.ensure_no_txn(&id)).await {
+                return err(e.display());
+            }
+        }
         let risks: Vec<RiskItem> = analyze_sql(&stmt)
             .into_iter()
             .map(|f| RiskItem { level: if f.level == RiskLevel::Danger { "danger" } else { "warning" }, kind: f.kind })
@@ -334,9 +341,14 @@ impl Tools<'_> {
             return e;
         }
         let started = std::time::Instant::now();
-        let result = service::query_meta(self.state, &conn.kind, &conn.id, &stmt, Some(WRITE_ROWS)).await;
+        let result = if conn.kind == DbKind::Sqlite {
+            let (id, sql) = (conn.id.clone(), stmt.clone());
+            self.state.sqlite_pool.blocking(move |p| p.query_no_txn(&id, &sql, Some(WRITE_ROWS))).await
+        } else {
+            service::query_meta(self.state, &conn.kind, &conn.id, &stmt, Some(WRITE_ROWS)).await
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let entry = JournalEntry {
+        let mut entry = JournalEntry {
             conn_id: conn.id.clone(),
             conn_name: conn.name.clone(),
             env: conn.env_label().into(),
@@ -352,6 +364,7 @@ impl Tools<'_> {
             undo_reason: undo.as_ref().and_then(|u| u.reason.clone()),
             ..Default::default()
         };
+        service::journal_capture_after(self.state, &mut entry, true).await;
         let _ = self.state.journal().append(entry);
         match result {
             Ok(mut r) => {
@@ -364,8 +377,18 @@ impl Tools<'_> {
                 }
                 ok(text)
             }
-            Err(e) => err(e.display()),
+            Err(e) => err(client_error(self.state, &conn.id, &e.display(), &stmt)),
         }
+    }
+}
+
+/// 写语句的报错交给 MCP 客户端前:开着遮罩时去掉其中的数据值(类型转换失败的原值、
+/// 唯一键冲突的 Key (…)=(…)),和 run_query 一致;操作日志里保留原文。
+fn client_error(state: &AppState, conn_id: &str, msg: &str, sql: &str) -> String {
+    if crate::mask::policy(state, conn_id).enabled {
+        db_tools::redact_error(msg, sql)
+    } else {
+        msg.to_string()
     }
 }
 
@@ -415,6 +438,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn write_error_is_redacted_when_masking_is_on() {
+        use crate::mask::{ConnMask, MaskRepo, MaskSettings};
+        let dir = std::env::temp_dir().join(format!("datum-mcp-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = AppState::new(dir.clone());
+        let msg = "invalid input syntax for type integer: \"13812345678\"";
+        let sql = "UPDATE users SET age = phone::int WHERE id = 1";
+        let save = |on: bool| {
+            let mut s = MaskSettings::default();
+            s.connections.insert("c".into(), ConnMask { enabled: Some(on), ..Default::default() });
+            MaskRepo::new(&dir).save(&s).unwrap();
+        };
+        // 关了遮罩:原样返回
+        save(false);
+        assert_eq!(client_error(&st, "c", msg, sql), msg);
+        save(true);
+        let told = client_error(&st, "c", msg, sql);
+        assert!(!told.contains("13812345678"), "{told}");
+        let dup = "duplicate key value violates unique constraint \"users_phone_key\"\nDETAIL: Key (phone)=(13812345678) already exists.";
+        let told = client_error(&st, "c", dup, "UPDATE users SET phone = '1' WHERE id = 2");
+        assert!(!told.contains("13812345678"), "{told}");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

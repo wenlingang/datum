@@ -125,7 +125,10 @@ function message(e: unknown) {
 const check = () => checkForUpdate({ locale: localeTag() });
 
 /** 用户手动检查(无视跳过):有新版本时打开状态栏的更新面板。正在检查 / 下载 / 安装时什么都不做。 */
-export async function checkUpdatesManually(retryVersion?: string): Promise<"available" | "upToDate" | "failed" | "busy"> {
+export async function checkUpdatesManually(
+  retryVersion?: string,
+  openPanel = true,
+): Promise<"available" | "upToDate" | "failed" | "busy"> {
   if (busy(status())) return "busy";
   status.set({ kind: "checking" });
   try {
@@ -136,7 +139,7 @@ export async function checkUpdatesManually(retryVersion?: string): Promise<"avai
     }
     shownAnyway.set(found.version);
     status.set({ kind: "available", update: found });
-    panelOpen.set(true);
+    if (openPanel) panelOpen.set(true);
     return "available";
   } catch (e) {
     // 从失败标签重试时带上原版本:标签不消失、仍可再重试
@@ -153,6 +156,11 @@ export async function checkUpdatesAndReport() {
     const s = status();
     toast.error(t("settings.update_failed", { error: s.kind === "failed" ? s.error : "" }));
   }
+}
+
+/** 设置页里的「检查更新」:结果已显示在页面里,不再弹 Toast,也不打开压在设置弹窗下面的状态栏面板。 */
+export async function checkUpdatesInline() {
+  await checkUpdatesManually(undefined, false);
 }
 
 /** 状态栏失败标签的「重试」:重新检查;再次失败时标签留着(仍可重试)并提示原因。 */

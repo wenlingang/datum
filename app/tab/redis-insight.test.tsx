@@ -86,6 +86,11 @@ async function fill(app: App, field: string, text: string) {
   await app.type(`id:rkey-field:${field}`, text);
 }
 
+/** 等右下角的提示消失:它会盖住编辑区底部的按钮(错误提示 6 秒)。 */
+async function toastGone(app: App, text: string) {
+  await app.waitUntil(() => !has(app, text), { timeout: 10_000 });
+}
+
 async function submitForm(app: App) {
   await app.press("id:rkey-form-ok");
   await app.waitUntil(() => !app.shows("id:rkey-form"), { timeout: 5000 });
@@ -220,6 +225,67 @@ test("单机:按类型编辑 key;删除元素先确认;TTL、重命名、新建"
   await app.waitUntil(() => !app.shows("id:rkey-new") && app.shows("id:rkey-editor") && has(app, "nk"), { timeout: 5000 });
   expect(await r("HGET nk g")).toBe("two words");
   expect(Number(await r("TTL nk"))).toBeGreaterThan(0);
+  app.dispose();
+});
+
+test("字符串有未保存的草稿时刷新到别人写的值:先提示,保存不覆盖;还原后可再改", async () => {
+  if (!conns().includes("rs")) return;
+  await Db.connect("redis", "rs");
+  await r("FLUSHDB");
+  await r("SET cas hello");
+  const app = await open("../App.tsx", desktop);
+  await app.press("id:rail-rs");
+  await app.waitFor("id:table-list >> label:cas", { timeout: 10000 });
+  await openKey(app, "cas");
+  await app.type("id:rkey-string", "mine ");
+  await r("SET cas theirs");
+  await app.press("id:rkey-editor >> text:Refresh");
+  await app.waitFor("id:rkey-string-conflict", { timeout: 5000 });
+  await app.press("id:rkey-string-save");
+  await app.waitUntil(() => has(app, "has changed since you started editing, so nothing was saved"), { timeout: 5000 });
+  expect(await r("GET cas")).toBe("theirs");
+  await toastGone(app, "has changed since you started editing, so nothing was saved");
+  await app.press("id:rkey-editor >> text:Revert");
+  await app.waitFor("id:rkey-string-conflict", { state: "gone", timeout: 5000 });
+  await app.type("id:rkey-string", "new ");
+  await app.press("id:rkey-string-save");
+  await app.waitUntil(() => has(app, "Saved"), { timeout: 5000 });
+  expect(await r("GET cas")).toContain("new ");
+  app.dispose();
+});
+
+test("新建 key 与元素表单填过内容再关:先确认", async () => {
+  if (!conns().includes("rs")) return;
+  await Db.connect("redis", "rs");
+  await r("FLUSHDB");
+  await r("HSET h a 1");
+  const app = await open("../App.tsx", desktop);
+  await app.press("id:rail-rs");
+  await app.waitFor("id:table-list >> label:h", { timeout: 10000 });
+  await app.press("label:New Key");
+  await app.waitFor("id:rkey-new", { timeout: 5000 });
+  await app.type("id:rkey-new-name", "nk");
+  // 没设 handler:按「继续编辑」
+  await app.press("id:rkey-new-dismiss");
+  await app.waitUntil(() => app.dialogs().length === 1, { timeout: 5000 });
+  expect(app.value("id:rkey-new-name")).toBe("nk");
+  app.onDialog(() => "Discard");
+  await app.press("id:rkey-new-dismiss");
+  await app.waitFor("id:rkey-new", { state: "gone", timeout: 5000 });
+
+  await openKey(app, "h");
+  // 没改过:直接关
+  await app.press("label:Edit a");
+  await app.waitFor("id:rkey-form", { timeout: 5000 });
+  await app.press("id:rkey-form-dismiss");
+  await app.waitFor("id:rkey-form", { state: "gone", timeout: 5000 });
+  expect(app.dialogs().length).toBe(2);
+  await app.press("label:Edit a");
+  await fill(app, "field", "zz");
+  await app.press("id:rkey-form-dismiss");
+  await app.waitUntil(() => app.dialogs().length === 3, { timeout: 5000 });
+  await app.waitFor("id:rkey-form", { state: "gone", timeout: 5000 });
+  expect(await r("HEXISTS h zz")).toBe("0");
   app.dispose();
 });
 

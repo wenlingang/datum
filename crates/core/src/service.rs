@@ -6,7 +6,7 @@ use crate::core::connection::DbKind;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::pg::browse::TableDetail;
 use crate::pg::client::QueryResult;
-use crate::pg::edit::{CellEdit, RowDelete};
+use crate::pg::edit::{CellEdit, RowDelete, RowKey, row_edits};
 use crate::rds::client::{KeyDetail, KeyValue};
 use crate::schema::{self, ColumnsByTable, ErdSchema};
 use crate::sql::build::{build_insert_row, ident};
@@ -14,20 +14,48 @@ use crate::sql::Dialect;
 pub use crate::ssh::SshContext;
 use crate::{my, pg, rds, sqlite, AppState};
 use rust_i18n::t;
+use std::collections::HashMap;
 
 fn unsupported() -> AppError {
     AppError::new(ErrorKind::Connection, t!("core.err.redis_unsupported"))
 }
 
 /// 建立连接(读取已保存配置与密码)。
+///
+/// 新会话先放在临时名下,确认建连期间配置没改过才换到 `id` 名下:用户改了主机再保存时,
+/// 还在按旧配置建的连接不会顶到新配置的名下。
 pub async fn connect(state: &AppState, kind: &DbKind, id: &str) -> AppResult<()> {
-    let id = id.to_string();
-    match kind {
-        DbKind::Pg => pg::commands::pg_connect(state, id).await,
-        DbKind::Mysql => my::commands::my_connect(state, id).await,
-        DbKind::Sqlite => sqlite::commands::sqlite_connect(state, id).await,
-        DbKind::Redis => rds::commands::redis_connect(state, id).await,
+    let epoch = state.conn_epoch(id);
+    let key = format!("{id}\u{0}{}", uuid::Uuid::new_v4());
+    let conn_id = id.to_string();
+    let r = match kind {
+        DbKind::Pg => pg::commands::pg_connect(state, conn_id, &key).await,
+        DbKind::Mysql => my::commands::my_connect(state, conn_id, &key).await,
+        DbKind::Sqlite => sqlite::commands::sqlite_connect(state, conn_id, &key).await,
+        DbKind::Redis => rds::commands::redis_connect(state, conn_id, &key).await,
+    };
+    let epochs = state.conn_epochs.lock().unwrap();
+    if r.is_ok() && epochs.get(id).copied().unwrap_or(0) == epoch {
+        match kind {
+            DbKind::Pg => state.pg_pool.adopt(&key, id),
+            DbKind::Mysql => state.my_pool.adopt(&key, id),
+            DbKind::Sqlite => state.sqlite_pool.adopt(&key, id),
+            DbKind::Redis => state.redis_pool.adopt(&key, id),
+        }
+        state.tunnels.adopt(&key, id);
+        return Ok(());
     }
+    detach(state, &key);
+    r.and_then(|_| Err(AppError::new(ErrorKind::Connection, t!("core.err.not_connected"))))
+}
+
+/// 立即移除 `id` 名下的会话与隧道(不等手上的语句):之后的请求都报「未连接」,直到重新连接。
+pub(crate) fn detach(state: &AppState, id: &str) {
+    state.pg_pool.detach(id);
+    state.my_pool.detach(id);
+    state.sqlite_pool.disconnect(id);
+    state.redis_pool.detach(id);
+    state.tunnels.detach(id);
 }
 
 /// 该连接是否已建立。只看池里有没有,不探测会话是否健康。
@@ -74,7 +102,7 @@ pub async fn disconnect(state: &AppState, kind: &DbKind, id: &str) {
         DbKind::Redis => {
             // 实时会话的专用连接可能经同一条隧道:先停掉它们(退订、关连接、结束后台任务)
             state.redis_pool.stop_lives(&id).await;
-            state.redis_pool.abandon_evals(&id).await;
+            state.redis_pool.abandon_evals(&id);
             state.redis_pool.disconnect(&id).await;
             Ok(())
         }
@@ -155,6 +183,15 @@ pub struct WriteImpact {
     pub whole_table: bool,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
+    /// 一次改多张表(MySQL)时每张表各自匹配的行数,`count` 为合计,不带预览行;单表时为空
+    pub tables: Vec<TableImpact>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TableImpact {
+    /// 表名,照语句原文
+    pub table: String,
+    pub count: u64,
 }
 
 /// 预估的统计查询最多跑多久(服务端限时,PG / MySQL)。
@@ -246,6 +283,17 @@ pub async fn query_meta(
     }
 }
 
+/// 只读系统表的结构查询(列、外键、主键……):同 [`query_meta`],SQLite 上也不排在慢查询后面。
+pub(crate) async fn query_schema(state: &AppState, kind: &DbKind, id: &str, sql: &str) -> AppResult<QueryResult> {
+    match kind {
+        DbKind::Sqlite => {
+            let (id, sql) = (id.to_string(), sql.to_string());
+            state.sqlite_pool.blocking(move |p| p.query_meta(&id, &sql)).await
+        }
+        _ => query_meta(state, kind, id, sql, None).await,
+    }
+}
+
 /// 停止该连接上编辑器正在执行的语句(PG 取消用户会话上的语句;MySQL 对执行中的线程 KILL QUERY)。
 /// 返回是否发出了有效的取消。SQLite 中断正在执行的语句;Redis 不支持,返回 false。
 pub async fn cancel_query(state: &AppState, kind: &DbKind, id: &str) -> AppResult<bool> {
@@ -257,8 +305,29 @@ pub async fn cancel_query(state: &AppState, kind: &DbKind, id: &str) -> AppResul
     }
 }
 
+/// 停止编辑器的某一次执行(`run` 是执行时给 [`crate::exec::scope`] 的 id):正占着用户会话就在服务器端
+/// 中止它的语句,还在排队就不再等;同一连接上别的标签页的语句不受影响。返回是否发出了有效的取消。
+pub async fn stop_run(state: &AppState, kind: &DbKind, id: &str, run: &str) -> AppResult<bool> {
+    let Some(r) = state.runs.stop(run) else { return Ok(false) };
+    let mut sent = false;
+    // 取消可能正好落在两条语句之间(如切只读与正式语句之间)而不起作用:没结束就再发几次
+    for _ in 0..5 {
+        sent |= match kind {
+            DbKind::Pg => state.pg_pool.cancel_run(id, &r).await?,
+            DbKind::Mysql => state.my_pool.cancel_run(id, &r).await?,
+            DbKind::Sqlite => state.sqlite_pool.cancel_run(id, &r),
+            DbKind::Redis => return Ok(false),
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if !state.runs.is_active(run) {
+            break;
+        }
+    }
+    Ok(sent)
+}
+
 /// 预估一条写语句的影响范围:改写成只读的 COUNT 与预览查询,在数据库强制只读的会话里执行。
-/// 改写不了的语句(一次改多张表、数据修改 CTE、INSERT 等)返回 None。
+/// 改写不了的语句(数据修改 CTE、INSERT 等)返回 None。
 pub async fn write_impact(state: &AppState, kind: &DbKind, id: &str, stmt: &str) -> AppResult<Option<WriteImpact>> {
     write_impact_on(state, kind, id, stmt, false).await
 }
@@ -272,16 +341,36 @@ async fn write_impact_on(state: &AppState, kind: &DbKind, id: &str, stmt: &str, 
     let Some(dialect) = Dialect::from_kind(kind) else {
         return Ok(None);
     };
-    let Some(q) = crate::sql::impact::impact_query(stmt, dialect) else {
+    let Some(mut qs) = crate::sql::impact::impact_queries(stmt, dialect) else {
         return Ok(None);
     };
-    let counted = read_only_bounded(state, kind, id, &q.count_sql, 1, meta).await?;
-    let count = counted
-        .rows
-        .first()
-        .and_then(|r| r.first().cloned().flatten())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .ok_or_else(|| AppError::new(ErrorKind::Query, t!("core.err.query_failed")))?;
+    let count_of = |sql: String| async move {
+        let counted = read_only_bounded(state, kind, id, &sql, 1, meta).await?;
+        counted
+            .rows
+            .first()
+            .and_then(|r| r.first().cloned().flatten())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .ok_or_else(|| AppError::new(ErrorKind::Query, t!("core.err.query_failed")))
+    };
+    if qs.len() > 1 {
+        // 一次改多张表:每张表各数一次,不带预览(各表列不同,混在一张表格里看不清)
+        let mut tables = Vec::with_capacity(qs.len());
+        for q in &qs {
+            tables.push(TableImpact { table: q.table.clone(), count: count_of(q.count_sql.clone()).await? });
+        }
+        return Ok(Some(WriteImpact {
+            count: tables.iter().map(|t| t.count).sum(),
+            whole_table: false,
+            columns: vec![],
+            rows: vec![],
+            tables,
+        }));
+    }
+    let Some(q) = qs.pop() else {
+        return Ok(None);
+    };
+    let count = count_of(q.count_sql.clone()).await?;
     let preview = if count == 0 {
         QueryResult { columns: vec![], rows: vec![], affected: None }
     } else {
@@ -292,6 +381,7 @@ async fn write_impact_on(state: &AppState, kind: &DbKind, id: &str, stmt: &str, 
         whole_table: q.whole_table,
         columns: preview.columns,
         rows: preview.rows,
+        tables: vec![],
     }))
 }
 
@@ -409,7 +499,7 @@ pub struct UndoPrep {
 
 impl From<&UndoPrep> for crate::core::journal::UndoData {
     fn from(p: &UndoPrep) -> Self {
-        Self { statements: p.statements.clone(), rows: p.rows, snapshots: p.snapshots.clone() }
+        Self { statements: p.statements.clone(), rows: p.rows, snapshots: p.snapshots.clone(), after_meta: false }
     }
 }
 
@@ -422,6 +512,8 @@ fn unsupported_reason(u: crate::sql::undo::Unsupported) -> String {
         NoPrimaryKey => t!("core.undo.no_primary_key"),
         ChangesPrimaryKey => t!("core.undo.changes_primary_key"),
         UnknownColumns => t!("core.undo.unknown_columns"),
+        NoTableDetail => t!("core.undo.no_table_detail"),
+        Cascades => t!("core.undo.cascades"),
     }
     .to_string()
 }
@@ -450,39 +542,98 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
     let mut per_statement: Vec<Vec<String>> = Vec::new();
     let mut snapshots = Vec::new();
     let mut rows = 0usize;
-    for stmt in crate::sql::stmt::statements(sql) {
-        if crate::sql::risk::is_read_only(&stmt) {
-            continue;
-        }
+    let max = undo::MAX_ROWS as u32 + 1;
+    // 同一张表的结构、外键、生成列只查一次(表格里一次删几百行就是几百条同表的语句)
+    let mut metas: HashMap<(Option<String>, String, bool), UndoTableMeta> = HashMap::new();
+    let mut pending = crate::sql::stmt::statements(sql, dialect).into_iter().filter(|s| !crate::sql::risk::is_read_only(s)).peekable();
+    while let Some(stmt) = pending.next() {
         let Some(q) = crate::sql::impact::impact_query(&stmt, dialect) else {
             return Ok(no(unsupported_reason(Unsupported::Statement)));
         };
         if q.whole_table {
             return Ok(no(unsupported_reason(Unsupported::WholeTable)));
         }
-        let max = undo::MAX_ROWS as u32 + 1;
-        let name = crate::sql::impact::unquote(q.table.rsplit('.').next().unwrap_or(&q.table));
-        let detail = table_detail(state, kind, id, &name).await.ok();
-        // 二进制值让数据库写好字面量再取回(见 sql::undo 模块说明)
-        let (sql, literal) = match &detail {
-            Some(det) => undo::binary_safe_snapshot(&q.snapshot_sql, &det.columns, dialect),
-            None => (q.snapshot_sql.clone(), vec![]),
-        };
-        let r = read_only_timeout(state, kind, id, &sql, max, UNDO_TIMEOUT_MS, meta).await?;
-        if r.rows.len() > undo::MAX_ROWS {
-            return Ok(no(unsupported_reason(Unsupported::TooManyRows)));
-        }
-        let table_key: Vec<String> =
-            detail.map(|d| d.columns.into_iter().filter(|c| c.is_pk).map(|c| c.name).collect()).unwrap_or_default();
         let is_delete = matches!(q.op, crate::sql::impact::WriteOp::Delete);
-        let primary_key = if matches!(q.op, crate::sql::impact::WriteOp::Update { .. }) { table_key.clone() } else { vec![] };
-        let snap = Snapshot { table: q.table, op: q.op, columns: r.columns, rows: r.rows, primary_key, literal };
-        rows += snap.rows.len();
-        match undo::statements(&snap, dialect) {
-            Ok(s) => per_statement.push(s),
-            Err(u) => return Ok(no(unsupported_reason(u))),
+        // 表结构必须按语句里写的库 / schema 去取:取错表会拿错主键、把二进制列写坏,取不到就不提供撤销
+        let Some((schema, name)) = undo_target(kind, &q.table) else {
+            return Ok(no(unsupported_reason(Unsupported::NoTableDetail)));
+        };
+        let key = (schema, name, is_delete);
+        if !metas.contains_key(&key) {
+            match undo_table_meta(state, kind, id, key.0.as_deref(), &key.1, is_delete, meta).await {
+                Ok(m) => metas.insert(key.clone(), m),
+                Err(u) => return Ok(no(unsupported_reason(u))),
+            };
         }
-        snapshots.push(journal_snapshot(&snap, is_delete, &table_key, dialect));
+        let UndoTableMeta { detail, generated, identity_always } = metas[&key].clone();
+        // 紧跟着的、按主键定位的同类语句并成一条快照查询,不必一行一个往返
+        let mut group = vec![q];
+        if undo::point_condition(&group[0]).is_some() {
+            while group.len() < KEY_CHUNK {
+                let next = pending.peek().and_then(|s| crate::sql::impact::impact_query(s, dialect));
+                let Some(next) = next.filter(|n| {
+                    n.table == group[0].table && n.op == group[0].op && undo::point_condition(n).is_some()
+                }) else {
+                    break;
+                };
+                group.push(next);
+                pending.next();
+            }
+        }
+        let mut rank = None;
+        let mut queries: Vec<String> = match undo::merged_snapshot(&group) {
+            Some((sql, order)) => {
+                rank = Some(order);
+                vec![sql]
+            }
+            None => group.iter().map(|q| q.snapshot_sql.clone()).collect(),
+        };
+        let mut split = queries.len() < group.len();
+        while !queries.is_empty() {
+            let mut results = Vec::with_capacity(queries.len());
+            for snapshot_sql in &queries {
+                // 二进制值让数据库写好字面量再取回(见 sql::undo 模块说明)
+                let (sql, literal) = match &detail {
+                    Some(det) => undo::binary_safe_snapshot(snapshot_sql, rank.as_deref(), &det.columns, dialect),
+                    None => undo::binary_safe_snapshot(snapshot_sql, rank.as_deref(), &[], dialect),
+                };
+                results.push((read_only_timeout(state, kind, id, &sql, max, UNDO_TIMEOUT_MS, meta).await?, literal));
+            }
+            queries.clear();
+            if results.iter().any(|(r, _)| r.rows.len() > undo::MAX_ROWS) {
+                if !split {
+                    return Ok(no(unsupported_reason(Unsupported::TooManyRows)));
+                }
+                // 行数上限按语句算:合并后才超出的,拆开逐条再查
+                split = false;
+                rank = None;
+                queries = group.iter().map(|q| q.snapshot_sql.clone()).collect();
+                continue;
+            }
+            for (r, literal) in results {
+                let table_key: Vec<String> = detail
+                    .as_ref()
+                    .map(|d| d.columns.iter().filter(|c| c.is_pk).map(|c| c.name.clone()).collect())
+                    .unwrap_or_default();
+                let primary_key = if is_delete { vec![] } else { table_key.clone() };
+                let snap = Snapshot {
+                    table: group[0].table.clone(),
+                    op: group[0].op.clone(),
+                    columns: r.columns,
+                    rows: r.rows,
+                    primary_key,
+                    literal,
+                    generated: generated.clone(),
+                    identity_always,
+                };
+                rows += snap.rows.len();
+                match undo::statements(&snap, dialect) {
+                    Ok(s) => per_statement.push(s),
+                    Err(u) => return Ok(no(unsupported_reason(u))),
+                }
+                snapshots.push(journal_snapshot(&snap, is_delete, &table_key, dialect));
+            }
+        }
     }
     if per_statement.is_empty() {
         return Ok(no(unsupported_reason(Unsupported::Statement)));
@@ -490,6 +641,164 @@ async fn undo_prepare_on(state: &AppState, kind: &DbKind, id: &str, sql: &str, m
     // 后执行的先撤销
     let statements = per_statement.into_iter().rev().flatten().collect();
     Ok(UndoPrep { statements, rows, reason: None, snapshots })
+}
+
+/// 撤销准备要用的表信息(同一张表只查一次)。
+#[derive(Clone)]
+struct UndoTableMeta {
+    detail: Option<TableDetail>,
+    generated: Vec<String>,
+    identity_always: bool,
+}
+
+async fn undo_table_meta(
+    state: &AppState,
+    kind: &DbKind,
+    id: &str,
+    schema: Option<&str>,
+    name: &str,
+    is_delete: bool,
+    meta: bool,
+) -> Result<UndoTableMeta, crate::sql::undo::Unsupported> {
+    use crate::sql::undo::Unsupported;
+    let detail = match undo_table_detail(state, kind, id, schema, name).await {
+        Ok(d) => Some(d),
+        // PG 不带前缀的表名在辅助会话上可能查不到(临时表、用户会话里 SET search_path),沿用以前的做法:
+        // 没有表结构时 UPDATE 因不知道主键不能撤销,DELETE 照常整行插回(bytea 的文本形式 \x… 能原样插回;
+        // MySQL / SQLite 的 BLOB 没有表结构就写不对,所以只放过 PG)
+        Err(_) if schema.is_none() && *kind == DbKind::Pg => None,
+        Err(_) => return Err(Unsupported::NoTableDetail),
+    };
+    if !is_delete {
+        return Ok(UndoTableMeta { detail, generated: vec![], identity_always: false });
+    }
+    // 有外键会跟着级联删 / 置空子表行时,插回父表行也恢复不了子表
+    match cascades_on_delete(state, kind, id, schema, name, meta).await {
+        Ok(false) => {}
+        Ok(true) => return Err(Unsupported::Cascades),
+        Err(_) => return Err(Unsupported::NoTableDetail),
+    }
+    // 生成列插不回去(PG / MySQL 会报错),PG 的 GENERATED ALWAYS 标识列插原值要加 OVERRIDING SYSTEM VALUE
+    let (generated, identity_always) = match undo_generated_columns(state, kind, id, schema, name, meta).await {
+        Ok(g) => g,
+        // 没有表结构的 PG 表(见上)查不到就照旧整行插回
+        Err(_) if detail.is_none() => (vec![], false),
+        Err(_) => return Err(Unsupported::NoTableDetail),
+    };
+    Ok(UndoTableMeta { detail, generated, identity_always })
+}
+
+/// 写语句目标表 → (库 / schema, 表名)。SQLite 只认 main 库;三段名不支持。
+fn undo_target(kind: &DbKind, table: &str) -> Option<(Option<String>, String)> {
+    let mut parts = crate::sql::impact::split_qualified(table);
+    if *kind == DbKind::Pg {
+        // PG 把没加引号的名字折成小写(`UPDATE Users` 改的是 users)
+        for (p, raw) in parts.iter_mut().zip(crate::sql::impact::split_qualified_raw(table)) {
+            if !raw.trim_start().starts_with('"') {
+                *p = p.to_lowercase();
+            }
+        }
+    }
+    let name = parts.pop()?;
+    let schema = match (parts.pop(), parts.is_empty()) {
+        (None, _) => None,
+        (Some(s), true) => Some(s),
+        (Some(_), false) => return None,
+    };
+    match (kind, schema) {
+        (DbKind::Sqlite, Some(s)) if s.eq_ignore_ascii_case("main") => Some((None, name)),
+        (DbKind::Sqlite, Some(_)) => None,
+        (_, schema) => Some((schema, name)),
+    }
+}
+
+async fn undo_table_detail(state: &AppState, kind: &DbKind, id: &str, schema: Option<&str>, table: &str) -> AppResult<TableDetail> {
+    match kind {
+        DbKind::Pg => pg::browse::table_detail_in(&state.pg_pool, id, schema, table).await,
+        DbKind::Mysql => my::browse::table_detail_in(&state.my_pool, id, schema, table).await,
+        // 必须和改数据的是同一条连接:另开的连接看不到临时表,列不对会把二进制值写坏
+        DbKind::Sqlite => {
+            let (id, name) = (id.to_string(), table.to_string());
+            let detail = state.sqlite_pool.blocking(move |p| sqlite::browse::table_detail_in_session(p, &id, &name)).await?;
+            if detail.columns.is_empty() {
+                return Err(AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(table.to_string()));
+            }
+            Ok(detail)
+        }
+        _ => table_detail(state, kind, id, table).await,
+    }
+}
+
+/// 有没有外键在删这张表的行时级联删除 / 置空子表的行(ON DELETE CASCADE / SET NULL / SET DEFAULT)。
+async fn cascades_on_delete(
+    state: &AppState,
+    kind: &DbKind,
+    id: &str,
+    schema: Option<&str>,
+    table: &str,
+    meta: bool,
+) -> AppResult<bool> {
+    use crate::sql::build::literal;
+    let sql = match kind {
+        DbKind::Pg => format!(
+            "SELECT 1 FROM pg_catalog.pg_constraint WHERE contype = 'f' AND confrelid = {} AND confdeltype IN ('c', 'n', 'd') LIMIT 1",
+            pg::browse::regclass_in(schema, table)
+        ),
+        DbKind::Mysql => format!(
+            "SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE UNIQUE_CONSTRAINT_SCHEMA = {} \
+             AND REFERENCED_TABLE_NAME = {} AND DELETE_RULE IN ('CASCADE', 'SET NULL', 'SET DEFAULT') LIMIT 1",
+            schema.map(|s| literal(s, Dialect::Mysql)).unwrap_or_else(|| "DATABASE()".into()),
+            literal(table, Dialect::Mysql)
+        ),
+        DbKind::Sqlite => format!(
+            "SELECT 1 FROM sqlite_master AS m JOIN pragma_foreign_key_list(m.name) AS f \
+             WHERE m.type = 'table' AND f.\"table\" = {} COLLATE NOCASE \
+             AND upper(f.on_delete) IN ('CASCADE', 'SET NULL', 'SET DEFAULT') LIMIT 1",
+            literal(table, Dialect::Sqlite)
+        ),
+        DbKind::Redis => return Ok(false),
+    };
+    Ok(!read_only_timeout(state, kind, id, &sql, 1, UNDO_TIMEOUT_MS, meta).await?.rows.is_empty())
+}
+
+/// 表里插不进值的列:PG / MySQL 的生成列(名字),以及 PG 有没有 GENERATED ALWAYS 标识列。
+/// SQLite 不用查:快照按 `PRAGMA table_info` 的列取值,本来就不含生成列。
+async fn undo_generated_columns(
+    state: &AppState,
+    kind: &DbKind,
+    id: &str,
+    schema: Option<&str>,
+    table: &str,
+    meta: bool,
+) -> AppResult<(Vec<String>, bool)> {
+    use crate::sql::build::literal;
+    let sql = match kind {
+        // attgenerated 是 PG 12 起才有的列,经 to_jsonb 取,老版本取到空值而不是报错
+        DbKind::Pg => format!(
+            "SELECT a.attname, CASE WHEN coalesce(to_jsonb(a) ->> 'attgenerated', '') <> '' THEN 'g' ELSE 'i' END \
+             FROM pg_catalog.pg_attribute AS a WHERE a.attrelid = {} AND a.attnum > 0 AND NOT a.attisdropped \
+             AND (coalesce(to_jsonb(a) ->> 'attgenerated', '') <> '' OR coalesce(to_jsonb(a) ->> 'attidentity', '') = 'a')",
+            pg::browse::regclass_in(schema, table)
+        ),
+        DbKind::Mysql => format!(
+            "SELECT COLUMN_NAME, 'g' FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
+             AND (EXTRA LIKE '%VIRTUAL GENERATED%' OR EXTRA LIKE '%STORED GENERATED%' OR EXTRA LIKE '%PERSISTENT GENERATED%')",
+            schema.map(|s| literal(s, Dialect::Mysql)).unwrap_or_else(|| "DATABASE()".into()),
+            literal(table, Dialect::Mysql)
+        ),
+        DbKind::Sqlite | DbKind::Redis => return Ok((vec![], false)),
+    };
+    let r = read_only_timeout(state, kind, id, &sql, 2000, UNDO_TIMEOUT_MS, meta).await?;
+    let mut generated = vec![];
+    let mut identity_always = false;
+    for row in r.rows {
+        match (row.first().cloned().flatten(), row.get(1).and_then(|v| v.as_deref())) {
+            (Some(name), Some("g")) => generated.push(name),
+            (Some(_), Some("i")) => identity_always = true,
+            _ => {}
+        }
+    }
+    Ok((generated, identity_always))
 }
 
 /// 快照 → 写操作记录里存的形状:前几行给人看,主键值留着撤销前核对。
@@ -514,6 +823,7 @@ fn journal_snapshot(
         total: snap.rows.len(),
         primary_key: if keys.is_some() { key.to_vec() } else { vec![] },
         keys: keys.unwrap_or_default(),
+        after: vec![],
     }
 }
 
@@ -523,22 +833,20 @@ pub fn grid_statements(kind: &DbKind, edits: &[CellEdit], deletes: &[RowDelete])
     let Some(d) = Dialect::from_kind(kind) else {
         return vec![];
     };
-    let mut out: Vec<String> = edits
+    let where_pk = |pk: &RowKey| pk.iter().map(|(c, v)| format!("{} = {}", ident(c, d), literal(v, d))).collect::<Vec<_>>().join(" AND ");
+    let mut out: Vec<String> = row_edits(edits, deletes)
         .iter()
         .map(|e| {
-            format!(
-                "UPDATE {} SET {} = {} WHERE {} = {}",
-                ident(&e.table, d),
-                ident(&e.column, d),
-                literal(&e.new_value, d),
-                ident(&e.pk_col, d),
-                literal(&e.pk_value, d)
-            )
+            let sets = e
+                .sets
+                .iter()
+                .map(|(c, v)| format!("{} = {}", ident(c, d), v.map_or_else(|| "NULL".to_string(), |v| literal(v, d))))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("UPDATE {} SET {sets} WHERE {}", ident(e.table, d), where_pk(e.pk))
         })
         .collect();
-    out.extend(deletes.iter().map(|x| {
-        format!("DELETE FROM {} WHERE {} = {}", ident(&x.table, d), ident(&x.pk_col, d), literal(&x.pk_value, d))
-    }));
+    out.extend(deletes.iter().map(|x| format!("DELETE FROM {} WHERE {}", ident(&x.table, d), where_pk(&x.pk))));
     out
 }
 
@@ -572,6 +880,8 @@ pub struct UndoCheck {
     pub missing: usize,
     /// DELETE 的撤销:要插回去的行,现在又有了同主键的行数(插回去会冲突)
     pub existing: usize,
+    /// UPDATE 的撤销:执行后又被改过的行数(撤销会覆盖那些改动);执行后没抓到指纹的记录不比对
+    pub changed: usize,
     /// 核对查询出错(给人看的原因);出错不拦着撤销,只提醒
     pub error: Option<String>,
 }
@@ -599,10 +909,23 @@ pub async fn journal_undo_check(state: &AppState, kind: &DbKind, id: &str, entry
         return Ok(check);
     }
     for s in &undo.snapshots {
+        // UPDATE 抓过执行后的指纹:取回整行,数还在的行、比对有没有又被改过
+        let compare = !s.delete && !s.after.is_empty();
         let mut found = 0usize;
-        for chunk in s.keys.chunks(200) {
-            let sql = crate::sql::undo::count_keys_sql(&s.table, &s.primary_key, chunk, dialect);
-            match query_read_only_timeout(state, kind, id, &sql, 1, UNDO_TIMEOUT_MS).await {
+        let mut now = Vec::new();
+        for chunk in s.keys.chunks(KEY_CHUNK) {
+            let r = if compare {
+                let sql = crate::sql::undo::select_keys_sql(&s.table, &s.primary_key, chunk, dialect);
+                read_only_timeout(state, kind, id, &sql, chunk.len() as u32 + 1, UNDO_TIMEOUT_MS, undo.after_meta).await
+            } else {
+                let sql = crate::sql::undo::count_keys_sql(&s.table, &s.primary_key, chunk, dialect);
+                query_read_only_timeout(state, kind, id, &sql, 1, UNDO_TIMEOUT_MS).await
+            };
+            match r {
+                Ok(r) if compare => {
+                    found += r.rows.len();
+                    now.extend(r.rows.iter().map(|row| crate::sql::undo::row_fingerprint(row)));
+                }
                 Ok(r) => {
                     found += r.rows.first().and_then(|row| row.first()).and_then(|v| v.as_deref()).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
                 }
@@ -616,10 +939,63 @@ pub async fn journal_undo_check(state: &AppState, kind: &DbKind, id: &str, entry
         if s.delete {
             check.existing += found;
         } else {
-            check.missing += s.total.saturating_sub(found);
+            let missing = s.total.saturating_sub(found);
+            check.missing += missing;
+            if compare {
+                // 找不到相同整行的指纹 = 抓指纹之后才不在了的行 + 又被改过的行
+                // (抓指纹时就不在的行没有指纹,不能再扣一次)
+                let gone_since = missing.saturating_sub(s.total.saturating_sub(s.after.len()));
+                check.changed += crate::sql::undo::unmatched_fingerprints(&s.after, &now).saturating_sub(gone_since);
+            }
         }
     }
     Ok(check)
+}
+
+/// 撤销核对 / 抓指纹时一次查询带的主键数。
+const KEY_CHUNK: usize = 200;
+
+/// 写语句执行成功后、写进记录之前调用:给 UPDATE 的快照抓执行后整行的指纹,撤销前据此发现之后又被别人改过的行。
+/// `meta` 与执行写入的会话一致(MCP 走辅助会话);用户会话停在事务里时读得到没提交的新值。
+/// 抓取失败只是少了这项比对,不影响记录本身。
+pub async fn journal_capture_after(state: &AppState, entry: &mut crate::core::journal::JournalEntry, meta: bool) {
+    if !entry.ok {
+        return;
+    }
+    let settings = state.journal().settings();
+    if !settings.enabled || !settings.store_rows {
+        return;
+    }
+    let Ok(kind) = serde_json::from_value::<DbKind>(serde_json::Value::String(entry.kind.clone())) else {
+        return;
+    };
+    let Some(dialect) = Dialect::from_kind(&kind) else {
+        return;
+    };
+    let id = entry.conn_id.clone();
+    let Some(undo) = entry.undo.as_mut() else {
+        return;
+    };
+    for s in undo.snapshots.iter_mut() {
+        if s.delete || s.primary_key.is_empty() || s.keys.len() != s.total || s.total == 0 {
+            continue;
+        }
+        let mut after = Vec::with_capacity(s.total);
+        let mut ok = true;
+        for chunk in s.keys.chunks(KEY_CHUNK) {
+            let sql = crate::sql::undo::select_keys_sql(&s.table, &s.primary_key, chunk, dialect);
+            match read_only_timeout(state, &kind, &id, &sql, chunk.len() as u32 + 1, UNDO_TIMEOUT_MS, meta).await {
+                Ok(r) => after.extend(r.rows.iter().map(|row| crate::sql::undo::row_fingerprint(row))),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        // 行数比快照少(同一批里又删掉了)也照样存:撤销前比对的是「执行后的样子」
+        s.after = if ok { after } else { vec![] };
+    }
+    undo.after_meta = meta && undo.snapshots.iter().any(|s| !s.after.is_empty());
 }
 
 pub async fn table_detail(
@@ -661,13 +1037,47 @@ pub async fn import_sql(
     id: &str,
     statements: Vec<String>,
 ) -> AppResult<usize> {
+    import_sql_with(state, kind, id, statements, None).await
+}
+
+/// 同 [`import_sql`],可带进度 / 取消句柄:每条语句前检查取消(取消则整体回滚),执行后更新计数。
+pub async fn import_sql_with(
+    state: &AppState,
+    kind: &DbKind,
+    id: &str,
+    statements: Vec<String>,
+    ctl: Option<std::sync::Arc<crate::sql_import::Control>>,
+) -> AppResult<usize> {
     let id = id.to_string();
     match kind {
-        DbKind::Pg => pg::commands::pg_import_sql(state, id, statements).await,
-        DbKind::Mysql => my::commands::my_import_sql(state, id, statements).await,
-        DbKind::Sqlite => sqlite::commands::sqlite_import_sql(state, id, statements).await,
+        DbKind::Pg => pg::commands::pg_import_sql(state, id, statements, ctl).await,
+        DbKind::Mysql => my::commands::my_import_sql(state, id, statements, ctl).await,
+        DbKind::Sqlite => sqlite::commands::sqlite_import_sql(state, id, statements, ctl).await,
         DbKind::Redis => Err(unsupported()),
     }
+}
+
+/// 导入 SQL:后台开始(单事务),用 [`import_sql_progress`] 轮询、[`import_sql_cancel`] 取消。
+pub fn import_sql_start(
+    state: std::sync::Arc<AppState>,
+    kind: DbKind,
+    id: &str,
+    statements: Vec<String>,
+) -> AppResult<()> {
+    if kind == DbKind::Redis {
+        return Err(unsupported());
+    }
+    state.clone().sql_imports.start(state, kind, id, statements)
+}
+
+/// 导入 SQL 的当前进度;没开始过为 None。
+pub fn import_sql_progress(state: &AppState, id: &str) -> Option<crate::sql_import::Progress> {
+    state.sql_imports.progress(id)
+}
+
+/// 取消进行中的导入 SQL(下一条语句前生效,整个事务回滚)。
+pub fn import_sql_cancel(state: &AppState, id: &str) {
+    state.sql_imports.cancel(id)
 }
 
 /// 建表语句:MySQL 用 SHOW CREATE TABLE,其余由表详情合成。
@@ -699,15 +1109,15 @@ pub async fn create_table_ddl(
 /// 整库列速览(补全与 AI 上下文用)。
 pub async fn fetch_columns(state: &AppState, kind: &DbKind, id: &str) -> AppResult<ColumnsByTable> {
     let dialect = Dialect::from_kind(kind).ok_or_else(unsupported)?;
-    let r = query_meta(state, kind, id, schema::columns_sql(dialect), None).await?;
+    let r = query_schema(state, kind, id, schema::columns_sql(dialect)).await?;
     Ok(schema::rows_to_column_map(&r.rows))
 }
 
 /// 整库外键 + 主键(ER 图用)。
 pub async fn fetch_erd_schema(state: &AppState, kind: &DbKind, id: &str) -> AppResult<ErdSchema> {
     let dialect = Dialect::from_kind(kind).ok_or_else(unsupported)?;
-    let fks = query_meta(state, kind, id, schema::foreign_keys_sql(dialect), None).await?;
-    let pks = query_meta(state, kind, id, schema::primary_keys_sql(dialect), None).await?;
+    let fks = query_schema(state, kind, id, schema::foreign_keys_sql(dialect)).await?;
+    let pks = query_schema(state, kind, id, schema::primary_keys_sql(dialect)).await?;
     Ok(ErdSchema {
         fks: schema::rows_to_fk_list(&fks.rows),
         pk_by_table: schema::rows_to_pk_map(&pks.rows),
@@ -789,7 +1199,13 @@ pub async fn distinct_values(
         col = ident(column, dialect),
         table = ident(table, dialect),
     );
-    let r = query_meta_read_only_timeout(state, kind, id, &sql, DISTINCT_MAX as u32 + 1, DISTINCT_TIMEOUT_MS).await?;
+    let max = DISTINCT_MAX as u32 + 1;
+    let r = if *kind == DbKind::Sqlite {
+        let id = id.to_string();
+        state.sqlite_pool.blocking(move |p| p.query_meta_read_only(&id, &sql, Some(max), Some(DISTINCT_TIMEOUT_MS))).await?
+    } else {
+        query_meta_read_only_timeout(state, kind, id, &sql, max, DISTINCT_TIMEOUT_MS).await?
+    };
     let mut values: Vec<String> = r.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect();
     if values.len() > DISTINCT_MAX || values.iter().any(|v| v.chars().count() > DISTINCT_MAX_CHARS || v.contains('\n')) {
         return Ok(None);
@@ -797,7 +1213,7 @@ pub async fn distinct_values(
     if policy.column_kind(Some(table), column, values.iter().map(String::as_str)).is_some() {
         return Ok(None);
     }
-    values.sort_by(|a, b| crate::grid::compare_cells(a, b));
+    crate::grid::sort_values(&mut values);
     Ok(Some(values))
 }
 
@@ -852,9 +1268,10 @@ pub async fn export_database(
         .await
         {
             Ok(r) => {
-                parts.push(
-                    t!("core.export.table_rows", table = t, count = r.rows.len()).to_string(),
-                );
+                parts.push(format!(
+                    "-- {}",
+                    crate::sql::comment_text(&t!("core.export.table_rows", table = t, count = r.rows.len()))
+                ));
                 if !r.rows.is_empty() {
                     parts.push(
                         r.rows
@@ -866,23 +1283,35 @@ pub async fn export_database(
                 }
             }
             Err(e) => parts
-                .push(t!("core.export.table_failed", table = t, error = e.display()).to_string()),
+                .push(format!("-- {}", crate::sql::comment_text(&t!("core.export.table_failed", table = t, error = e.display())))),
         }
     }
     parts.join("\n\n")
 }
 
-/// 把一条查询的结果逐行写进 `sink`(导出用;PG 走辅助会话、MySQL 走连接池,不挡编辑器)。
+/// 把一条查询的结果逐行写进 `sink`(导出用;PG 另开会话、MySQL 走连接池,不挡编辑器与元数据查询)。
 /// sink 用完交还给调用方(收尾或丢弃由它决定)。
 pub async fn stream_query<S: crate::export::RowSink + 'static>(
     state: &AppState,
     kind: &DbKind,
     id: &str,
     sql: &str,
+    sink: S,
+) -> (S, AppResult<()>) {
+    stream_query_on(state, kind, id, &mut None, sql, sink).await
+}
+
+/// 同 [`stream_query`];`pg` 存着这次导出用的 PG 会话,整库导出逐表复用,不必每张表建一次连接。
+async fn stream_query_on<S: crate::export::RowSink + 'static>(
+    state: &AppState,
+    kind: &DbKind,
+    id: &str,
+    pg: &mut Option<tokio_postgres::Client>,
+    sql: &str,
     mut sink: S,
 ) -> (S, AppResult<()>) {
     let r = match kind {
-        DbKind::Pg => state.pg_pool.stream_meta(id, sql, &mut sink).await,
+        DbKind::Pg => state.pg_pool.stream_dedicated(id, pg, sql, &mut sink).await,
         DbKind::Mysql => state.my_pool.stream_pool(id, sql, &mut sink).await,
         DbKind::Sqlite => {
             let (id, sql) = (id.to_string(), sql.to_string());
@@ -933,10 +1362,11 @@ pub async fn export_database_to_file(
 ) -> AppResult<()> {
     let dialect = Dialect::from_kind(kind).ok_or_else(unsupported)?;
     let mut sink = crate::export::DatabaseSink::create(path, dialect)?;
+    let mut pg = None;
     for t in tables {
         sink.begin_table(t)?;
         let sql = format!("SELECT * FROM {}", ident(t, dialect));
-        let (back, r) = stream_query(state, kind, id, &sql, sink).await;
+        let (back, r) = stream_query_on(state, kind, id, &mut pg, &sql, sink).await;
         sink = back;
         match r {
             Ok(()) => sink.end_table()?,
@@ -1060,10 +1490,11 @@ pub async fn sqlite_session_flags(state: &AppState, id: &str) -> AppResult<sqlit
     state.sqlite_pool.blocking(move |p| p.session_flags(&id)).await
 }
 
-/// SQLite:多语句执行出错停下后,回滚未结束的事务并恢复执行前的设置;返回是否回滚了事务。
+/// SQLite:多语句执行出错停下后,回滚脚本自己开的未结束事务并恢复执行前的设置;返回是否回滚了事务。
+/// 排在别的语句后面时可以停止等待,善后仍会在轮到时执行。
 pub async fn sqlite_recover(state: &AppState, id: &str, before: &sqlite::client::SessionFlags) -> AppResult<bool> {
     let (id, before) = (id.to_string(), *before);
-    state.sqlite_pool.blocking(move |p| p.recover(&id, &before)).await
+    state.sqlite_pool.blocking_always(move |p| p.recover(&id, &before)).await
 }
 
 /// SQLite 改表结构:读出表的现状(列、外键、相关对象),界面据此填表单。
@@ -1262,4 +1693,45 @@ pub async fn diag_act(
     args: &[String],
 ) -> AppResult<()> {
     crate::diag::act(state, kind, id, action, args).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(new_value: Option<&str>) -> CellEdit {
+        CellEdit {
+            table: "t".into(),
+            pk: vec![("id".into(), "1".into())],
+            column: "c".into(),
+            new_value: new_value.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn grid_statements_write_null_unquoted() {
+        for kind in [DbKind::Pg, DbKind::Mysql, DbKind::Sqlite] {
+            let null = grid_statements(&kind, &[edit(None)], &[]);
+            assert_eq!(null.len(), 1);
+            assert!(null[0].contains(" = NULL WHERE "), "{kind:?}: {}", null[0]);
+            let empty = grid_statements(&kind, &[edit(Some(""))], &[]);
+            assert!(empty[0].contains(" = '' WHERE "), "{kind:?}: {}", empty[0]);
+            let text = grid_statements(&kind, &[edit(Some("NULL"))], &[]);
+            assert!(text[0].contains(" = 'NULL' WHERE "), "{kind:?}: {}", text[0]);
+        }
+    }
+
+    #[test]
+    fn cell_edit_null_round_trips_json() {
+        let e: CellEdit = serde_json::from_str(
+            r#"{"table":"t","pk":[["id","1"]],"column":"c","newValue":null}"#,
+        )
+        .unwrap();
+        assert_eq!(e.new_value, None);
+        let e: CellEdit = serde_json::from_str(
+            r#"{"table":"t","pk":[["id","1"]],"column":"c","newValue":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(e.new_value.as_deref(), Some("x"));
+    }
 }

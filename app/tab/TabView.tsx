@@ -15,7 +15,7 @@ import { CellDialog } from "./CellDialog";
 import { RowDetailDialog } from "./DetailDialogs";
 import { FilterBar } from "./FilterBar";
 import { conns, refreshTables } from "../store/conns";
-import { closeTab } from "../store/workspace";
+import { dropTab, takeKeyboardTabSwitch } from "../store/workspace";
 import { ErrorText } from "../ui/error";
 import { openTable } from "./index";
 import { modelOf, refresh, refreshRedisKey, type TabModel } from "./model";
@@ -50,12 +50,12 @@ export function Placeholder(props: { icon: IconName; text: string }) {
   );
 }
 
-function QueryBody(props: { m: TabModel }) {
+function QueryBody(props: { m: TabModel; focusEditor: boolean }) {
   return (
     <ResizablePanelGroup axis="vertical" class="flex-1" handleClass="bg-border">
       <ResizablePanel size={220} minSize={90}>
         <View class="flex-1">
-          <SqlEditor m={props.m} autoFocus />
+          <SqlEditor m={props.m} autoFocus={props.focusEditor} />
           <Toolbar m={props.m} />
         </View>
       </ResizablePanel>
@@ -88,7 +88,7 @@ function RedisKeyBody(props: { m: TabModel; tabId: string }) {
           reload={() => refreshRedisKey(m, key)}
           onRenamed={(next) => {
             // 新名字开一个标签页,关掉旧名字的;侧栏的 key 列表重读
-            closeTab(props.tabId);
+            dropTab(props.tabId);
             openTable(m.connId, next);
             void refreshTables(m.connId);
           }}
@@ -98,7 +98,7 @@ function RedisKeyBody(props: { m: TabModel; tabId: string }) {
   );
 }
 
-function ModelView(props: { m: TabModel; tabId: string }) {
+function ModelView(props: { m: TabModel; tabId: string; focusEditor: boolean }) {
   const m = props.m;
   // 恢复会话的表浏览 tab:显示出来且连接就绪后才去查数据
   effect(() => {
@@ -117,7 +117,7 @@ function ModelView(props: { m: TabModel; tabId: string }) {
           when={m.kind === "query"}
           else={m.dbKind === "redis" ? <RedisKeyBody m={m} tabId={props.tabId} /> : <Results m={m} />}
         >
-          <QueryBody m={m} />
+          <QueryBody m={m} focusEditor={props.focusEditor} />
         </If>
       </View>
       <RiskDialog m={m} />
@@ -130,6 +130,8 @@ function ModelView(props: { m: TabModel; tabId: string }) {
 }
 
 export function TabBody(props: { tab: WorkTab }) {
+  // 标签栏方向键切来的查询 / Lua tab 不自动聚焦编辑器,否则焦点被抢走、下一次方向键变成移动光标
+  const keyboardSwitched = takeKeyboardTabSwitch(props.tab.id);
   const erd = erdModelOf(props.tab.state);
   if (erd) return <ErdView m={erd} />;
   const m = modelOf(props.tab);
@@ -137,7 +139,7 @@ export function TabBody(props: { tab: WorkTab }) {
   if (props.tab.kind === "rlive") return <RedisLive connId={props.tab.connId} />;
   if (props.tab.kind === "rlua") {
     const lm = luaModelOf(props.tab);
-    return lm ? <RedisLua m={lm} /> : <Placeholder icon="code-xml" text={t("erd.wip")} />;
+    return lm ? <RedisLua m={lm} focusEditor={!keyboardSwitched} /> : <Placeholder icon="code-xml" text={t("erd.wip")} />;
   }
   if (props.tab.kind === "diag") return <Diagnostics connId={props.tab.connId} />;
   if (props.tab.kind === "diff") return <SchemaDiff connId={props.tab.connId} />;
@@ -149,5 +151,5 @@ export function TabBody(props: { tab: WorkTab }) {
   }
   if (props.tab.kind === "journal") return <JournalView connId={props.tab.connId} />;
   if (!m) return <Placeholder icon="network" text={t("erd.wip")} />;
-  return <ModelView m={m} tabId={props.tab.id} />;
+  return <ModelView m={m} tabId={props.tab.id} focusEditor={!keyboardSwitched} />;
 }

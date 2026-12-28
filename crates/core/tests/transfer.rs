@@ -716,3 +716,50 @@ async fn sqlite_recreate_with_cascade_fk_keeps_child_rows() {
     assert_eq!(lite_rows(&dst, "SELECT count(*) FROM orders"), vec![vec!["2"]]);
     assert_eq!(lite_rows(&dst, "SELECT count(*) FROM customers"), vec![vec!["2"]]);
 }
+
+/// MySQL 删除重建:数据先写临时表,复制失败时旧表原样保留、临时表删掉;成功后换成新表。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn mysql_recreate_failure_keeps_old_table() {
+    let c = ctx();
+    let tag = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let src = c.sqlite(
+        "src",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, v VARCHAR(3));
+         INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'too long for varchar 3');",
+        Env::Local,
+    );
+    let my = my_db(&c, &format!("xfer_myr_{tag}")).await;
+    c.q(DbKind::Mysql, &my, "CREATE TABLE items (id INT PRIMARY KEY, old_col TEXT)").await;
+    c.q(DbKind::Mysql, &my, "INSERT INTO items VALUES (9, 'keep')").await;
+
+    // 预览按真实顺序:先写临时表,最后删旧表、改名
+    let plan = service::transfer_plan(&c.st, &opts("src", &my, &["items"], Mode::Recreate)).await.unwrap();
+    let at = |needle: &str| plan.sql.find(needle).unwrap_or_else(|| panic!("{needle} not in {}", plan.sql));
+    assert!(at("CREATE TABLE `items__datum_new`") < at("DROP TABLE IF EXISTS `items`"));
+    assert!(at("DROP TABLE IF EXISTS `items`") < at("RENAME TABLE `items__datum_new` TO `items`"));
+
+    // 第 2 批写入时超长报错(MySQL 8 默认严格模式):旧表和数据都还在,临时表已删
+    let p = transfer(&c.st, opts("src", &my, &["items"], Mode::Recreate)).await;
+    assert_eq!(p.tables[0].status, Status::Failed, "{:?}", p.tables[0]);
+    let s = |v: &[&str]| v.iter().map(|x| Some(x.to_string())).collect::<Vec<_>>();
+    assert_eq!(c.q(DbKind::Mysql, &my, "SELECT CAST(id AS CHAR), old_col FROM items").await, vec![s(&["9", "keep"])]);
+    let tables = format!("SELECT table_name FROM information_schema.tables WHERE table_schema = '{my}' ORDER BY table_name");
+    assert_eq!(c.q(DbKind::Mysql, &my, &tables).await, vec![s(&["items"])]);
+
+    // 源数据改好后再来:换成新表
+    lite(&src).execute_batch("UPDATE items SET v = 'c' WHERE id = 3").unwrap();
+    let p = transfer(&c.st, opts("src", &my, &["items"], Mode::Recreate)).await;
+    assert_all_done(&p);
+    assert_eq!(
+        c.q(DbKind::Mysql, &my, "SELECT CAST(id AS CHAR), v FROM items ORDER BY id").await,
+        vec![s(&["1", "a"]), s(&["2", "b"]), s(&["3", "c"])]
+    );
+    assert_eq!(c.q(DbKind::Mysql, &my, &tables).await, vec![s(&["items"])]);
+
+    // 临时表名已被占用:规划时就报错,那张表不会被删
+    c.q(DbKind::Mysql, &my, "CREATE TABLE items__datum_new (id INT)").await;
+    let plan = service::transfer_plan(&c.st, &opts("src", &my, &["items"], Mode::Recreate)).await.unwrap();
+    assert!(plan.tables[0].error.as_deref().is_some_and(|e| e.contains("items__datum_new")), "{:?}", plan.tables[0].error);
+    my_drop(&c, &my).await;
+}

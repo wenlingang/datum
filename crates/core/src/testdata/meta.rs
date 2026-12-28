@@ -407,8 +407,8 @@ pub fn columns_sql(d: Dialect, table: &str) -> String {
              (SELECT string_agg(e.enumlabel, E'\\x1f' ORDER BY e.enumsortorder) FROM pg_enum e WHERE e.enumtypid = a.atttypid) \
              FROM pg_attribute a \
              LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-             WHERE a.attrelid = {}::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
-            lit(&format!("public.\"{}\"", table.replace('"', "\"\"")))
+             WHERE a.attrelid = {} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+            crate::pg::browse::regclass(table)
         ),
         Dialect::Mysql => format!(
             "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, IF(COLUMN_DEFAULT IS NULL, '0', '1'), COALESCE(COLUMN_DEFAULT, ''), \
@@ -429,8 +429,8 @@ pub fn columns_sql(d: Dialect, table: &str) -> String {
 pub fn checks_sql(d: Dialect, table: &str) -> String {
     match d {
         Dialect::Pg => format!(
-            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND conrelid = {}::regclass",
-            lit(&format!("public.\"{}\"", table.replace('"', "\"\"")))
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c' AND conrelid = {}",
+            crate::pg::browse::regclass(table)
         ),
         Dialect::Mysql => format!(
             "SELECT cc.CHECK_CLAUSE FROM information_schema.TABLE_CONSTRAINTS tc \

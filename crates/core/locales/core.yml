@@ -5,6 +5,10 @@ core:
       en: "Redis didn't answer within 60 seconds"
       zh-CN: "Redis 命令超过 60 秒没有响应"
       zh-TW: "Redis 指令超過 60 秒沒有回應"
+    redis_session_command:
+      en: "%{cmd} changes the state of the shared connection (database, transaction, subscription) and isn't run here; switch databases in the connection settings, use the Lua tab for transactions, Pub/Sub for subscriptions"
+      zh-CN: "%{cmd} 会改变共用连接的状态(当前库、事务、订阅),这里不执行;切换库请改连接设置,事务请用 Lua 脚本,订阅请用 Pub/Sub"
+      zh-TW: "%{cmd} 會改變共用連線的狀態(目前資料庫、交易、訂閱),這裡不執行;切換資料庫請改連線設定,交易請用 Lua 腳本,訂閱請用 Pub/Sub"
     connection_lost:
       en: "Connection lost"
       zh-CN: "连接已断开"
@@ -73,6 +77,10 @@ core:
       en: Not connected. Please connect first
       zh-CN: 连接未建立,请先连接
       zh-TW: 尚未建立連線,請先連線
+    sqlite_txn_open:
+      en: The user has an open transaction on this SQLite database; nothing was executed. Try again after it is committed or rolled back
+      zh-CN: 用户在这个 SQLite 库上有未提交的事务,语句没有执行;等事务提交或回滚后再试
+      zh-TW: 使用者在這個 SQLite 資料庫上有未提交的交易,語句沒有執行;等交易提交或復原後再試
     export_write_failed:
       en: Failed to write the export file
       zh-CN: 写入导出文件失败
@@ -85,6 +93,14 @@ core:
       en: "Failed to connect to %{db}"
       zh-CN: "连接 %{db} 失败"
       zh-TW: "連線至 %{db} 失敗"
+    cancel_failed:
+      en: Failed to stop the running statement
+      zh-CN: 停止语句失败
+      zh-TW: 停止陳述式失敗
+    cancelled:
+      en: Cancelled
+      zh-CN: 已取消
+      zh-TW: 已取消
     query_failed:
       en: Query failed
       zh-CN: 查询失败
@@ -97,6 +113,18 @@ core:
       en: Failed to read results
       zh-CN: 读取结果失败
       zh-TW: 讀取結果失敗
+    edit_row_missing:
+      en: "The row was not changed (it is gone, its primary key changed, or a trigger or permission blocked it); nothing was committed"
+      zh-CN: "没有改到这一行(已不存在、主键已变,或被触发器 / 权限拦下),本次修改全部未提交"
+      zh-TW: "沒有改到這一列(已不存在、主鍵已變,或被觸發器 / 權限攔下),本次修改全部未提交"
+    edit_row_ambiguous:
+      en: "The primary key matched %{n} rows instead of one; nothing was committed"
+      zh-CN: "主键匹配到 %{n} 行而不是 1 行,本次修改全部未提交"
+      zh-TW: "主鍵符合 %{n} 列而不是 1 列,本次修改全部未提交"
+    edit_no_key:
+      en: "Cannot commit without a primary key"
+      zh-CN: "没有主键,不能提交修改"
+      zh-TW: "沒有主鍵,不能提交修改"
     update_failed:
       en: Update failed
       zh-CN: 更新失败
@@ -153,6 +181,10 @@ core:
       en: "The list has changed: index %{index} no longer holds the value shown. Refresh and try again"
       zh-CN: "列表已被改动:下标 %{index} 处已不是显示的值。刷新后再试"
       zh-TW: "清單已被變動:索引 %{index} 處已不是顯示的值。重新整理後再試"
+    redis_string_changed:
+      en: "The value of key %{key} has changed since you started editing, so nothing was saved. Refresh, then revert to load the current value"
+      zh-CN: "key %{key} 的值在你编辑期间已被改动,没有保存。刷新后点「还原」载入当前值再改"
+      zh-TW: "key %{key} 的值在你編輯期間已被變動,沒有儲存。重新整理後點「還原」載入目前的值再改"
     redis_bad_score:
       en: "Score must be a number (inf / -inf allowed): %{score}"
       zh-CN: "分数须为数字(可用 inf / -inf):%{score}"
@@ -391,13 +423,13 @@ core:
       zh-TW: "檔案過大(%{size} MB),匯入上限為 %{limit} MB"
   export:
     table_rows:
-      en: "-- %{table} (%{count} rows)"
-      zh-CN: "-- %{table} (%{count} 行)"
-      zh-TW: "-- %{table} (%{count} 列)"
+      en: "%{table} (%{count} rows)"
+      zh-CN: "%{table} (%{count} 行)"
+      zh-TW: "%{table} (%{count} 列)"
     table_failed:
-      en: "-- %{table}: export failed · %{error}"
-      zh-CN: "-- %{table}: 导出失败 · %{error}"
-      zh-TW: "-- %{table}: 匯出失敗 · %{error}"
+      en: "%{table}: export failed · %{error}"
+      zh-CN: "%{table}: 导出失败 · %{error}"
+      zh-TW: "%{table}: 匯出失敗 · %{error}"
   filter:
     contains:
       en: Contains
@@ -597,6 +629,62 @@ core:
       en: "The trigger body has several statements (BEGIN … END), so it is commented out; run it by hand in a client that supports DELIMITER"
       zh-CN: "触发器体里有多条语句(BEGIN … END),已注释;请在支持 DELIMITER 的客户端里手动执行"
       zh-TW: "觸發器本體有多條語句(BEGIN … END),已註解;請在支援 DELIMITER 的用戶端手動執行"
+    check_added:
+      en: "CHECK constraint only in the source: %{def}"
+      zh-CN: "只在源库有的 CHECK 约束:%{def}"
+      zh-TW: "只在來源庫有的 CHECK 限制:%{def}"
+    check_removed:
+      en: "CHECK constraint only in the target: %{def}"
+      zh-CN: "只在目标库有的 CHECK 约束:%{def}"
+      zh-TW: "只在目標庫有的 CHECK 限制:%{def}"
+    sequence:
+      en: "Sequence"
+      zh-CN: "序列"
+      zh-TW: "序列"
+    sequence_added:
+      en: "Sequence only in the source"
+      zh-CN: "只在源库有的序列"
+      zh-TW: "只在來源庫有的序列"
+    sequence_removed:
+      en: "Sequence only in the target"
+      zh-CN: "只在目标库有的序列"
+      zh-TW: "只在目標庫有的序列"
+    sequence_changed:
+      en: "Sequence options: %{from} → %{to}"
+      zh-CN: "序列选项:%{from} → %{to}"
+      zh-TW: "序列選項:%{from} → %{to}"
+    routine:
+      en: "Routine"
+      zh-CN: "函数 / 存储过程"
+      zh-TW: "函式 / 預存程序"
+    routine_added:
+      en: "Function or procedure only in the source"
+      zh-CN: "只在源库有的函数或存储过程"
+      zh-TW: "只在來源庫有的函式或預存程序"
+    routine_removed:
+      en: "Function or procedure only in the target"
+      zh-CN: "只在目标库有的函数或存储过程"
+      zh-TW: "只在目標庫有的函式或預存程序"
+    routine_changed:
+      en: "Function or procedure definition differs"
+      zh-CN: "函数或存储过程的定义不同"
+      zh-TW: "函式或預存程序的定義不同"
+    routine_replace:
+      en: "If the return type or parameter names changed, CREATE OR REPLACE fails: run the commented DROP below first"
+      zh-CN: "返回类型或参数名变了时 CREATE OR REPLACE 会失败:先执行下面注释掉的 DROP"
+      zh-TW: "回傳型別或參數名稱變了時 CREATE OR REPLACE 會失敗:先執行下面註解掉的 DROP"
+    routine_secdef:
+      en: "SECURITY DEFINER function: once created anyone can execute it, and the source's EXECUTE grants aren't migrated, so it is commented out; set up privileges (e.g. REVOKE ALL ON FUNCTION … FROM PUBLIC) and run it by hand"
+      zh-CN: "SECURITY DEFINER 函数:建出来后所有人都能执行,源库的 EXECUTE 授权不会随脚本迁移,已注释;请配好权限(如 REVOKE ALL ON FUNCTION … FROM PUBLIC)后手动执行"
+      zh-TW: "SECURITY DEFINER 函式:建立後所有人都能執行,來源庫的 EXECUTE 授權不會隨腳本遷移,已註解;請設定好權限(如 REVOKE ALL ON FUNCTION … FROM PUBLIC)後手動執行"
+    routine_definer:
+      en: "DEFINER is removed: the account running this script becomes the definer, and the routine runs with its privileges"
+      zh-CN: "已去掉 DEFINER:执行脚本的账号会成为定义者,例程以它的权限运行"
+      zh-TW: "已移除 DEFINER:執行腳本的帳號會成為定義者,常式以它的權限執行"
+    routine_manual:
+      en: "The definition contains semicolons (several statements), so it is commented out to keep it from being split; uncomment and run it as one piece (MySQL needs a client that supports DELIMITER)"
+      zh-CN: "定义里有分号(多条语句),为免被按分号拆开已注释;请取消注释后整段手动执行(MySQL 需在支持 DELIMITER 的客户端里执行)"
+      zh-TW: "定義裡有分號(多條語句),為免被依分號拆開已註解;請取消註解後整段手動執行(MySQL 需在支援 DELIMITER 的用戶端執行)"
     col_comment:
       en: "Column %{col} comment: %{from} → %{to}"
       zh-CN: "列 %{col} 的注释:%{from} → %{to}"
@@ -942,6 +1030,14 @@ core:
       en: "Couldn't tell which columns the UPDATE changes, so it can't be undone"
       zh-CN: 看不出这条 UPDATE 改了哪些列,不能撤销
       zh-TW: 看不出這條 UPDATE 改了哪些欄,無法復原
+    no_table_detail:
+      en: "Couldn't read the structure of the table in the given database or schema, so it can't be undone"
+      zh-CN: 读不到指定库或 schema 里这张表的结构,不能撤销
+      zh-TW: 讀不到指定庫或 schema 中這張表的結構,無法復原
+    cascades:
+      en: "Other tables have foreign keys that cascade on delete; their rows can't be restored, so this can't be undone"
+      zh-CN: 有别的表通过外键级联删除或置空,子表的行恢复不了,不能撤销
+      zh-TW: 有其他表透過外鍵級聯刪除或設為空值,子表的列無法還原,無法復原
   journal:
     write_failed:
       en: "Couldn't write the write journal"
@@ -1201,6 +1297,14 @@ core:
       en: "Transfer cancelled"
       zh-CN: "迁移已取消"
       zh-TW: "遷移已取消"
+    staging_exists:
+      en: "%{table} already exists in the target; Drop and recreate copies into this temporary table first. Rename or remove it, or pick another target name"
+      zh-CN: "目标库里已有 %{table}:删除重建要先把数据写进这个临时表名。请改名或删除它,或换个目标表名"
+      zh-TW: "目標資料庫裡已有 %{table}:刪除重建要先把資料寫進這個臨時表名。請改名或刪除它,或換個目標表名"
+    staging_rename_failed:
+      en: "The old table was replaced, but renaming the new data from %{table} failed (the data is still in %{table}): %{error}"
+      zh-CN: "旧表已删除，但把 %{table} 改回原表名失败(数据还在 %{table} 里):%{error}"
+      zh-TW: "舊表已刪除，但把 %{table} 改回原表名失敗(資料還在 %{table} 裡):%{error}"
     index_failed:
       en: "Couldn't create an index: %{error}"
       zh-CN: "建索引失败:%{error}"

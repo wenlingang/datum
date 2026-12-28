@@ -10,9 +10,72 @@ import { mcpQueue, respondMcp } from "../store/mcp";
 import { EnvBadge, Icon } from "../ui/kit";
 import { FS } from "../ui/text";
 
+/** SQL 框最多显示的行数;超过时框内滚动,并提示还有没显示的部分。 */
+const MAX_ROWS = 10;
+/** 按 560 宽的弹窗、13px 等宽字估一行能放的字符数,往少里估:宁可框高一些,也不能把内容藏在框外。 */
+const ROW_CHARS = 52;
+
+/** 字符的显示宽度:制表符按 4;拉丁/希腊/西里尔字母和中日韩全角按 2;
+ *  其余字符(⸻、﷽ 这类一个字形能占好几列的,以及 emoji)宽度没法估,按占满一整行算,往多里估。 */
+function charWidth(c: number): number {
+  if (c <= 0x7f) return c === 9 ? 4 : 1;
+  if (
+    c <= 0x52f ||
+    (c >= 0x1100 && c <= 0x115f) ||
+    (c >= 0x2e80 && c <= 0x9fff) ||
+    (c >= 0xac00 && c <= 0xd7af) ||
+    (c >= 0xf900 && c <= 0xfaff) ||
+    (c >= 0xff00 && c <= 0xffef)
+  )
+    return 2;
+  return ROW_CHARS;
+}
+
+/** 开着自动换行时 SQL 实际占的行数:按词折行(放不下的词整个挪到下一行,超长的词再硬切),
+ *  一长串空格同样占宽度;续行可能带悬挂缩进,按缩进后剩下的宽度算。往多里估。 */
+function sqlRows(sql: string): number {
+  let rows = 0;
+  // 编辑器可能认作换行的字符都算换行(多算行只会让框更高)
+  for (const line of sql.split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/)) {
+    const indent = (line.match(/^[ \t]*/)?.[0] ?? "").split("").reduce((w, ch) => w + charWidth(ch.charCodeAt(0)), 0);
+    // 续行的可用宽度:扣掉悬挂缩进,但不少于半行
+    const rest = Math.max(Math.floor(ROW_CHARS / 2), ROW_CHARS - indent);
+    let cap = ROW_CHARS;
+    let used = 0;
+    let lineRows = 1;
+    const wrap = () => {
+      lineRows++;
+      cap = rest;
+    };
+    // 按空白切成「词 + 其后的空白」,逐个往行里放
+    for (const piece of line.match(/\S*\s*/g) ?? []) {
+      if (!piece) continue;
+      let word = 0;
+      let space = 0;
+      for (let i = 0; i < piece.length; i++) {
+        const c = piece.charCodeAt(i);
+        if (c === 32 || c === 9) space += charWidth(c);
+        else word += charWidth(c);
+      }
+      if (used > 0 && used + word > cap) {
+        wrap();
+        used = 0;
+      }
+      used += word + space;
+      while (used > cap) {
+        used -= cap;
+        wrap();
+      }
+    }
+    rows += lineRows;
+  }
+  return rows;
+}
+
 function Body(props: { r: McpRequest }) {
   const r = () => props.r;
-  const lines = () => Math.min(10, Math.max(1, r().sql.split("\n").length));
+  const rows = () => sqlRows(r().sql);
+  const lines = () => Math.min(MAX_ROWS, rows());
   return (
     <View class="min-h-0 shrink gap-3">
       <View class="flex-row flex-wrap items-center gap-1.5">
@@ -60,6 +123,14 @@ function Body(props: { r: McpRequest }) {
           language="sql"
           fontSize={13}
         />
+        <If when={rows() > MAX_ROWS}>
+          <View class="flex-row items-center gap-1.5 border-t border-border bg-background px-2.5 py-2">
+            <Icon name="triangle-alert" size={12} color="warning" />
+            <Text testID="mcp-confirm-long" class={`${FS.xs} text-warning`}>
+              {t("mcp.confirm_long")}
+            </Text>
+          </View>
+        </If>
         <If when={r().affected !== null}>
           <View class="flex-row items-center gap-1.5 border-t border-border bg-background px-2.5 py-2">
             <Icon name="table" size={12} color="muted-foreground" />

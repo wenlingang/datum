@@ -18,9 +18,9 @@ pub fn sqlite_file_path(state: &AppState, id: &str) -> AppResult<String> {
 }
 
 /// 用连接 id 找到配置中的文件路径,打开 SQLite 数据库。
-pub async fn sqlite_connect(state: &AppState, id: String) -> AppResult<()> {
+pub async fn sqlite_connect(state: &AppState, id: String, key: &str) -> AppResult<()> {
     let path = sqlite_file_path(state, &id)?;
-    state.sqlite_pool.connect(&id, &path)
+    state.sqlite_pool.connect(key, &path)
 }
 
 pub async fn sqlite_list_objects(state: &AppState, id: String) -> AppResult<Vec<String>> {
@@ -45,8 +45,9 @@ pub async fn sqlite_import_sql(
     state: &AppState,
     id: String,
     statements: Vec<String>,
+    ctl: Option<std::sync::Arc<crate::sql_import::Control>>,
 ) -> AppResult<usize> {
-    state.sqlite_pool.blocking(move |p| p.import_sql(&id, &statements)).await
+    state.sqlite_pool.blocking(move |p| p.import_sql(&id, &statements, ctl.as_deref())).await
 }
 
 pub async fn sqlite_table_detail(

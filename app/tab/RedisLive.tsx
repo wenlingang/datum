@@ -88,7 +88,14 @@ function Row(props: { mode: Mode; item: RedisLiveItem; onOpen: () => void }) {
     <View
       class="min-h-[26px] flex-row items-center gap-3 border-b border-border px-3 hover:bg-list-hover"
       onPress={props.onOpen}
+      role="button"
       accessibilityLabel={`${t("rlive.view")} ${it().seq}`}
+      // 名字之后读出这条的内容:频道 + 消息 / 完整命令
+      accessibilityDescription={
+        props.mode === "pubsub"
+          ? `${it().channel} ${it().binary ? t("rlive.binary") : it().text.slice(0, ROW_CHARS)}`
+          : it().text.slice(0, ROW_CHARS)
+      }
     >
       <Text class={`${FS.xs} ${MONO} w-[92px] text-muted-foreground`}>{clock(it().time)}</Text>
       <If
@@ -180,6 +187,8 @@ function ConfirmDialog(props: {
   /** prod 上开 MONITOR:勾选后才能确认 */
   ack?: string;
   okLabel: string;
+  /** 确认按钮用红色(破坏性);发布消息不是破坏性操作,传 false */
+  danger?: boolean;
   onClose: () => void;
   onConfirm: () => void;
 }) {
@@ -200,7 +209,7 @@ function ConfirmDialog(props: {
       cancelTestID={`${props.testID}-cancel`}
       confirmLabel={props.okLabel}
       confirmTestID={`${props.testID}-ok`}
-      confirmVariant="danger"
+      confirmVariant={props.danger === false ? "primary" : "danger"}
       confirmDisabled={!!props.ack && !acked()}
       onConfirm={() => {
         acked.set(false);
@@ -316,7 +325,13 @@ export function RedisLive(props: { connId: string }) {
   async function stopSession() {
     const sid = session();
     if (!sid) return;
-    await db.redisLiveStop(sid).catch(() => {});
+    error.set(null);
+    try {
+      await db.redisLiveStop(sid);
+    } catch (e) {
+      // 停止失败要写出来:会话可能仍在接收,状态行照实显示「接收中」
+      if (alive && session() === sid) error.set(t("rlive.stop_failed", { error: errorText(e) }));
+    }
     // 轮询拿到「已结束」后自己停
     paused.set(false);
     void poll();
@@ -762,6 +777,7 @@ export function RedisLive(props: { connId: string }) {
         detail={pubMessage().slice(0, 300)}
         prodNote={t("rlive.prod_note")}
         okLabel={t("rlive.publish")}
+        danger={false}
         onClose={() => confirmPublish.set(false)}
         onConfirm={() => void publish()}
       />

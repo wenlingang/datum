@@ -132,8 +132,28 @@ pub(crate) fn http(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
+        .redirect(redirect_policy())
         .build()
         .map_err(|e| format!("http client: {e}"))
+}
+
+/// 只跟随同源跳转(协议、主机、端口都不变)。
+///
+/// Anthropic / Gemini 的 Key 放在自定义头里,reqwest 跨主机跳转时只去掉 Authorization 等
+/// 标准头,自定义头会原样带过去;默认策略还允许 https 跳到 http。网关返回一个指向别处的
+/// 3xx 就能拿到明文 Key,所以跨源跳转一律停下,按非 2xx 报错。
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if same_origin && attempt.previous().len() < 10 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 /// 发请求并把非 2xx 映射成可读错误。
@@ -296,6 +316,67 @@ mod tests {
         assert!(msg.contains("400"), "{msg}");
         assert!(msg.ends_with("Bad request for dependent service."), "{msg}");
         assert!(map_error_status(reqwest::StatusCode::BAD_GATEWAY, "<html>").ends_with("<html>"));
+    }
+
+    /// 起一个只回一种响应的 HTTP 服务,返回地址与「收到的请求头」。
+    fn one_shot_server(response: String) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (addr, rx)
+    }
+
+    fn redirect_to(location: &str) -> String {
+        format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    /// 跨源跳转不跟随:Key 所在的自定义头不会被带到另一台主机。
+    #[tokio::test]
+    async fn cross_origin_redirect_is_not_followed() {
+        let (other, other_rx) = one_shot_server(OK.to_string());
+        let (gateway, _rx) = one_shot_server(redirect_to(&format!("{other}/steal")));
+        let client = http(Duration::from_secs(5)).unwrap();
+        let resp = client
+            .get(format!("{gateway}/v1/models"))
+            .header("x-api-key", "sk-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(other_rx.recv_timeout(Duration::from_millis(300)).is_err(), "不应请求另一台主机");
+    }
+
+    /// 同源跳转(例如补斜杠、换路径)照常跟随,Key 照常带上。
+    #[tokio::test]
+    async fn same_origin_redirect_is_followed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let target = format!("{addr}/v1/models/");
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = if i == 0 { redirect_to(&target) } else { OK.to_string() };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let client = http(Duration::from_secs(5)).unwrap();
+        let resp = client.get(format!("{addr}/v1/models")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
     }
 
     #[test]

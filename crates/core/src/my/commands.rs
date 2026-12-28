@@ -7,7 +7,7 @@ use crate::pg::client::QueryResult;
 use crate::pg::edit::{CellEdit, RowDelete};
 use rust_i18n::t;
 
-pub async fn my_connect(state: &AppState, id: String) -> AppResult<()> {
+pub async fn my_connect(state: &AppState, id: String, key: &str) -> AppResult<()> {
     let conns = crate::core::repository::ConnectionRepo::new(&state.config_dir).load()?;
     let conn = conns
         .into_iter()
@@ -17,9 +17,9 @@ pub async fn my_connect(state: &AppState, id: String) -> AppResult<()> {
     let (target, tunnel) = crate::ssh::resolve(&conn, &state.ssh_context(&conn)?).await?;
     state
         .my_pool
-        .connect(&id, &target, &conn.user, &password, &conn.database, conn.ssl_mode)
+        .connect(key, &target, &conn.user, &password, &conn.database, conn.ssl_mode)
         .await?;
-    state.tunnels.set(&id, tunnel).await;
+    state.tunnels.set(key, tunnel).await;
     Ok(())
 }
 
@@ -49,8 +49,9 @@ pub async fn my_import_sql(
     state: &AppState,
     id: String,
     statements: Vec<String>,
+    ctl: Option<std::sync::Arc<crate::sql_import::Control>>,
 ) -> AppResult<usize> {
-    state.my_pool.import_sql(&id, &statements).await
+    state.my_pool.import_sql(&id, &statements, ctl.as_deref()).await
 }
 
 pub async fn my_table_detail(

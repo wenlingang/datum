@@ -10,11 +10,21 @@ const desktop = { platform: "macos", width: 1280, height: 800, locale: "en-US" }
 function fakes(queryMs: number) {
   const shown: { id: string; title: string; body?: string | null }[] = [];
   const ref: { app: App | null; error: string | null } = { app: null, error: null };
+  /** 导入 SQL 后台任务的替身:默认一开始就完成;`hold` 为真时停在第 1 条,取消后报已取消 */
+  const imp = { hold: false, cancelled: false };
   const modules = {
     "datum/native": {
       "Db.connect": () => null,
       "Db.listObjects": () => ["orders"],
-      "Db.importSql": () => 2,
+      "Db.importSqlStart": () => null,
+      "Db.importSqlProgress": () =>
+        imp.hold && !imp.cancelled
+          ? { doneStatements: 1, total: 2, done: false, cancelled: false, error: null, count: null }
+          : { doneStatements: imp.cancelled ? 1 : 2, total: 2, done: true, cancelled: imp.cancelled, error: null, count: imp.cancelled ? null : 2 },
+      "Db.importSqlCancel": () => {
+        imp.cancelled = true;
+        return null;
+      },
 
       "Db.query": () => {
         const clock = ref.app?.clock;
@@ -33,7 +43,7 @@ function fakes(queryMs: number) {
       "Notifications.on": () => () => {},
     },
   };
-  return { shown, ref, modules };
+  return { shown, ref, imp, modules };
 }
 
 async function openQuery(f: ReturnType<typeof fakes>) {
@@ -98,7 +108,8 @@ test("导入 SQL 在后台完成:发系统通知(只写连接名与条数)", asy
   await app.press("id:rail-c-a");
   await app.waitFor("id:table-list >> label:orders");
   await app.press("label:Connection Actions");
-  await app.press("label:Import Database (SQL)");
+  await app.press("text:Import / Export");
+  await app.press("label:Import Database (SQL)…");
   await app.waitFor("id:import");
   await app.type("id:import-sql", "INSERT INTO orders VALUES (1); INSERT INTO orders VALUES (2);");
   await app.setLifecycle("background");
@@ -106,6 +117,26 @@ test("导入 SQL 在后台完成:发系统通知(只写连接名与条数)", asy
   await app.waitUntil(() => f.shown.length === 1);
   expect(f.shown[0].title).toBe("Import finished");
   expect(f.shown[0].body).toBe("a · 2 statements");
+  app.dispose();
+});
+
+test("导入 SQL 进行中显示第 n / 共 m 条,可取消;取消后中性提示、不发通知", async () => {
+  const f = fakes(0);
+  f.imp.hold = true;
+  const app = await open("../App.tsx", { ...desktop, modules: f.modules });
+  await app.press("id:rail-c-a");
+  await app.waitFor("id:table-list >> label:orders");
+  await app.press("label:Connection Actions");
+  await app.press("text:Import / Export");
+  await app.press("label:Import Database (SQL)…");
+  await app.waitFor("id:import");
+  await app.type("id:import-sql", "INSERT INTO orders VALUES (1); INSERT INTO orders VALUES (2);");
+  await app.press("id:import-run");
+  await app.waitFor("text:1 of 2 statements executed");
+  await app.press("id:import-cancel");
+  await app.waitFor("text:Import cancelled; the transaction was rolled back (DDL already run on MySQL is committed implicitly and stays)");
+  expect(app.shows("id:import-close")).toBe(true);
+  expect(f.shown.length).toBe(0);
   app.dispose();
 });
 

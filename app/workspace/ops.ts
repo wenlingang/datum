@@ -19,7 +19,7 @@ import {
 } from "../store/conns";
 import { privacy } from "../store/privacy";
 import { toast } from "../store/toast";
-import { closeConnTabs, workspace } from "../store/workspace";
+import { closeConnTabs, stagedTabNames, workspace } from "../store/workspace";
 import type { TableDetailView } from "../tab";
 
 /** 导出格式,菜单顺序与 GPUI 版一致。 */
@@ -49,7 +49,7 @@ export async function copyText(text: string) {
     await Clipboard.writeText(text);
     toast.success(t("workspace.copied"));
   } catch (e) {
-    toast.error(errorText(e));
+    toast.error(t("ops.copy_failed", { error: errorText(e) }));
   }
 }
 
@@ -111,11 +111,15 @@ export async function exportTable(connId: string, table: string, format: ExportF
     if (done.rows === 0) toast.info(t("ops.table_empty"));
     else toast.success(t("ops.exported_rows", { format: SHORT[format], count: done.rows }));
   } catch (e) {
-    toast.error(errorText(e));
+    toast.error(t("ops.export_failed", { error: errorText(e) }));
   } finally {
     exportingDb = false;
   }
 }
+
+/** 连接正在被用:侧栏聚焦着、加载过(导出自己不经侧栏加载),或开着它的 tab。 */
+const inUse = (id: string) =>
+  conns.activeId() === id || conns.state(id) !== undefined || conns.isLoading(id) || workspace.tabs().some((x) => x.connId === id);
 
 /** 导出整个数据库:逐表查询全部行,合成一个 SQL 文件。`cleanup`:完成后删除的临时克隆连接。 */
 export async function exportDatabase(connId: string, cleanup?: string) {
@@ -142,10 +146,11 @@ export async function exportDatabase(connId: string, cleanup?: string) {
     const path = await shell.exportDatabase(conn.kind, connId, tables, `${conn.name}_${shell.fileTimestamp()}.sql`);
     if (path) toast.success(t("ops.exported_db", { count: n }));
   } catch (e) {
-    toast.error(errorText(e));
+    toast.error(t("ops.export_failed", { error: errorText(e) }));
   } finally {
     exportingDb = false;
-    if (cleanup) {
+    // 导出期间用户点进了这个库:连接已经在用,留着
+    if (cleanup && !inUse(cleanup)) {
       try {
         deleteConnection(cleanup);
       } catch {
@@ -205,11 +210,12 @@ export async function dropDbByName(database: string) {
   if (!supportsSql(active.kind)) return;
   const statement = `DROP DATABASE ${sql.ident(database, active.kind)}`;
   const { action } = await AlertDialog.show({
-    title: t("risk.title"),
-    description: `${t("risk.target_conn", { target: active.name, count: 1 })}\n\n${statement}\n\n${t("risk.irreversible")}`,
+    title: t("risk.drop_db_title", { name: database }),
+    // 第一行写明在哪个连接(带环境)上删:prod 和 staging 的库常常同名
+    description: `${t("risk.drop_db_desc", { conn: active.name, env: active.env.toUpperCase() })}\n\n${statement}\n\n${t("risk.irreversible")}`,
     actions: [
       { id: "cancel", label: t("risk.cancel"), role: "cancel" },
-      { id: "confirm", label: t("risk.confirm"), role: "destructive" },
+      { id: "confirm", label: t("risk.drop_db_confirm"), role: "destructive" },
     ],
     closeOnEscape: true,
   });
@@ -221,7 +227,7 @@ export async function dropDbByName(database: string) {
     await db.query(active.kind, active.id, statement, null);
   } catch (e) {
     reportError(active.id, e);
-    toast.error(errorText(e));
+    toast.error(t("ops.drop_db_failed", { error: errorText(e) }));
     return;
   }
   for (const s of stale) {
@@ -253,7 +259,7 @@ export async function showTableDetail(connId: string, table: string) {
     tableDetailView.set({ table, kind: conn.kind, detail });
   } catch (e) {
     reportError(connId, e);
-    toast.error(errorText(e));
+    toast.error(t("ops.table_detail_failed", { error: errorText(e) }));
   }
 }
 
@@ -277,7 +283,7 @@ export async function showDdl(connId: string, table: string) {
     ddlView.set({ table, ddl });
   } catch (e) {
     reportError(connId, e);
-    toast.error(errorText(e));
+    toast.error(t("ops.ddl_failed", { error: errorText(e) }));
   }
 }
 
@@ -291,9 +297,15 @@ export async function confirmDeleteConnection(conn: Connection) {
     .then((l) => l.length > 0)
     .catch(() => false);
   const base = conn.env !== "local" ? t("ops.delete_conn_desc_keychain") : t("ops.delete_conn_desc");
+  const staged = stagedTabNames(conn.id);
+  const notes = [
+    base,
+    staged ? t("ops.delete_conn_staged", { tabs: staged }) : null,
+    hasJournal ? t("journal.delete_conn_journal_note") : null,
+  ];
   const { action } = await AlertDialog.show({
     title: t("ops.delete_conn_title", { name: conn.name }),
-    description: hasJournal ? `${base}\n\n${t("journal.delete_conn_journal_note")}` : base,
+    description: notes.filter((x) => x !== null).join("\n\n"),
     actions: hasJournal
       ? [
           { id: "cancel", label: t("ops.cancel"), role: "cancel" },
@@ -312,7 +324,7 @@ export async function confirmDeleteConnection(conn: Connection) {
     closeConnTabs(conn.id);
     if (action === "delete-all") await journal.clear(conn.id);
   } catch (e) {
-    toast.error(errorText(e));
+    toast.error(t("ops.delete_conn_failed", { error: errorText(e) }));
   }
 }
 

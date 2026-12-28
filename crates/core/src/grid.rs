@@ -3,41 +3,92 @@
 use crate::json::{self, Kind, Node, PathSeg};
 use rust_i18n::t;
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 pub type Cell = Option<String>;
 
 // ---------------------------------------------------------------- 排序
 
-/// 单元格比较:两边都能解析为数字时按数值,其余按字符串。NULL 由调用方单独处理。
-pub fn compare_cells(a: &str, b: &str) -> Ordering {
-    let (ta, tb) = (a.trim(), b.trim());
-    if !ta.is_empty() && !tb.is_empty() {
-        if let (Ok(na), Ok(nb)) = (ta.parse::<f64>(), tb.parse::<f64>()) {
-            return na.partial_cmp(&nb).unwrap_or(Ordering::Equal);
-        }
-    }
-    a.cmp(b)
+/// 单元格按数字解析;空白、文本与 NaN 为 None(NaN 和谁都比不出大小,只能当文本)。
+fn cell_number(v: &str) -> Option<f64> {
+    v.trim().parse::<f64>().ok().filter(|n| !n.is_nan())
 }
 
-/// 按某列排序后的行下标(稳定排序)。NULL 始终排在最后,与方向无关。
+/// 数字文本的精确形式:(数量级, 去掉首尾零的有效数字)。零为 None 数量级;`inf` 比任何有限值都大。
+fn exact_magnitude(v: &str) -> (Option<i64>, String) {
+    let t = v.trim().trim_start_matches(['+', '-']);
+    if !t.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return (Some(i64::MAX), String::new());
+    }
+    let (mantissa, exp) = t.split_once(['e', 'E']).unwrap_or((t, "0"));
+    let exp = exp.parse::<i64>().unwrap_or(if exp.starts_with('-') { i64::MIN / 2 } else { i64::MAX / 2 });
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{int}{frac}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return (None, String::new());
+    }
+    let leading_zeros = digits.len() - significant.len();
+    let magnitude = (int.len() as i64 - leading_zeros as i64).saturating_add(exp);
+    (Some(magnitude), significant.trim_end_matches('0').to_string())
+}
+
+/// 数字比较:先比 f64;相等时再按原文精确比(超过 2^53 的相邻整数转成 f64 后分不出大小)。
+fn compare_numbers(a: &str, na: f64, b: &str, nb: f64) -> Ordering {
+    na.partial_cmp(&nb).unwrap_or(Ordering::Equal).then_with(|| {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let (ea, eb) = (exact_magnitude(a), exact_magnitude(b));
+        if ea.0.is_none() && eb.0.is_none() {
+            return Ordering::Equal;
+        }
+        // 溢出成 ±inf、下溢成 ±0 时 f64 看不出符号的差别,以原文为准
+        let negative = |v: &str, e: &(Option<i64>, String)| e.0.is_some() && v.trim().starts_with('-');
+        match (negative(a, &ea), negative(b, &eb)) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (true, true) => eb.cmp(&ea),
+            (false, false) => ea.cmp(&eb),
+        }
+    })
+}
+
+/// 单元格比较(筛选用):两边都能解析为数字时按数值,其余按字符串。NULL 由调用方单独处理。
+/// 数字与文本混排时它不是全序(`10` < `9a`、`9` < `10`、`9a` > `9`……会成环),排序用 [`sort_order`]。
+pub fn compare_cells(a: &str, b: &str) -> Ordering {
+    match (cell_number(a), cell_number(b)) {
+        (Some(na), Some(nb)) => compare_numbers(a, na, b, nb),
+        _ => a.cmp(b),
+    }
+}
+
+/// 排序用的比较:数字按数值、统一排在文本前,是全序。`na` / `nb` 为预先解析好的数值。
+fn compare_for_sort(a: &str, na: Option<f64>, b: &str, nb: Option<f64>) -> Ordering {
+    match (na, nb) {
+        (Some(na), Some(nb)) => compare_numbers(a, na, b, nb),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
+/// 给一组值排序:数字按数值、排在文本前。
+pub fn sort_values(values: &mut [String]) {
+    values.sort_by(|a, b| compare_for_sort(a, cell_number(a), b, cell_number(b)));
+}
+
+/// 按某列排序后的行下标(稳定排序)。数字按数值、统一排在文本前;NULL 始终排在最后,与方向无关。
 pub fn sort_order(rows: &[Vec<Cell>], col_ix: usize, descending: bool) -> Vec<usize> {
-    // 每行的数值先解析一次(规则同 compare_cells):以前每次比较都解析两边,10 万行要解析几百万次
-    let nums: Vec<Option<f64>> = rows
-        .iter()
-        .map(|r| {
-            r[col_ix].as_deref().map(str::trim).filter(|t| !t.is_empty()).and_then(|t| t.parse::<f64>().ok())
-        })
-        .collect();
+    // 每行的数值先解析一次:以前每次比较都解析两边,10 万行要解析几百万次
+    let nums: Vec<Option<f64>> = rows.iter().map(|r| r[col_ix].as_deref().and_then(cell_number)).collect();
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by(|&ia, &ib| match (&rows[ia][col_ix], &rows[ib][col_ix]) {
         (None, None) => Ordering::Equal,
         (None, _) => Ordering::Greater,
         (_, None) => Ordering::Less,
         (Some(a), Some(b)) => {
-            let o = match (nums[ia], nums[ib]) {
-                (Some(na), Some(nb)) => na.partial_cmp(&nb).unwrap_or(Ordering::Equal),
-                _ => a.cmp(b),
-            };
+            let o = compare_for_sort(a, nums[ia], b, nums[ib]);
             if descending {
                 o.reverse()
             } else {
@@ -276,15 +327,44 @@ pub fn filter_indices(
 
 // ---------------------------------------------------------------- 导出
 
-/// 查询结果 → CSV。含分隔符/引号/换行的字段用双引号包裹并转义。
-pub fn to_csv(columns: &[String], rows: &[&Vec<Cell>]) -> String {
-    fn esc(v: &str) -> String {
-        if v.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", v.replace('"', "\"\""))
-        } else {
-            v.to_string()
-        }
+/// 导出 CSV 时是否防止表格软件执行公式(设置 › 数据与隐私,默认关闭)。由界面偏好在启动和修改时写入。
+static CSV_FORMULA_GUARD: AtomicBool = AtomicBool::new(false);
+
+pub fn set_csv_formula_guard(on: bool) {
+    CSV_FORMULA_GUARD.store(on, AtomicOrdering::Relaxed);
+}
+
+pub fn csv_formula_guard() -> bool {
+    CSV_FORMULA_GUARD.load(AtomicOrdering::Relaxed)
+}
+
+/// 防公式:以 `= + - @`、制表符或回车开头且不是数字的值前加一个单引号,Excel / Numbers 打开时
+/// 按文本显示、不当公式执行;纯数字(如 `-5`)不动。
+pub fn csv_guarded(v: &str) -> std::borrow::Cow<'_, str> {
+    let formula_like = v.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        && v.trim().parse::<f64>().map_or(true, |n| !n.is_finite());
+    if formula_like { format!("'{v}").into() } else { v.into() }
+}
+
+/// CSV 的一个字段:`guard` 开启时先按 [`csv_guarded`] 处理;含分隔符 / 引号 / 换行的字段用双引号包裹并转义。
+/// 开启时含 `;` 的字段也加引号:分号做列表分隔符的区域(德、法等)里 Excel 会在 `;` 处切列,
+/// `x;=HYPERLINK(…)` 的后半段就成了一个独立的公式单元格。
+pub fn csv_cell(v: &str, guard: bool) -> String {
+    let v = if guard { csv_guarded(v) } else { v.into() };
+    if v.contains([',', '"', '\n', '\r']) || (guard && v.contains(';')) {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v.into_owned()
     }
+}
+
+/// 查询结果 → CSV(按当前设置决定是否防公式,见 [`csv_cell`])。
+pub fn to_csv(columns: &[String], rows: &[&Vec<Cell>]) -> String {
+    to_csv_with(columns, rows, csv_formula_guard())
+}
+
+pub fn to_csv_with(columns: &[String], rows: &[&Vec<Cell>], guard: bool) -> String {
+    let esc = |v: &str| csv_cell(v, guard);
     let mut lines = vec![columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(",")];
     for row in rows {
         lines.push(
@@ -492,13 +572,14 @@ pub enum CellTier {
     Strong,
     /// 软值(enum、bool-true、默认)
     Normal,
-    /// 次级(数字、时间)
+    /// 次级(数字、时间、bool-false)
     Dim,
     /// 不透明哈希块(uuid/bytea)
     Hash,
     /// 凹陷(NULL、0001- 空时间戳)
     Null,
-    /// 唯一语义色:bool-false
+    /// 语义色(红)。bool-false 已改用中性的 Dim:红色在产品里表示 prod / 错误 / 断开,
+    /// 用来表示「假」容易误读;保留变体只为不破坏绑定层的映射,classify_cell 不再产出
     Negative,
 }
 
@@ -517,13 +598,10 @@ pub fn classify_cell(value: Option<&str>, data_type: Option<&str>) -> CellStyle 
     };
     let t = data_type.unwrap_or("").to_lowercase();
     if t.contains("bool") || value == "true" || value == "false" {
-        let truthy = value == "true" || value == "t";
+        // SQLite / MySQL 的布尔列存的是 1 / 0
+        let truthy = ["true", "t", "1"].iter().any(|k| value.eq_ignore_ascii_case(k));
         return CellStyle {
-            tier: if truthy {
-                CellTier::Normal
-            } else {
-                CellTier::Negative
-            },
+            tier: if truthy { CellTier::Normal } else { CellTier::Dim },
             mono: true,
         };
     }
@@ -576,24 +654,64 @@ pub fn classify_cell(value: Option<&str>, data_type: Option<&str>) -> CellStyle 
 mod tests {
     use super::*;
 
-    /// 预解析数值的排序与逐对 compare_cells 的结果一致(数字、文本、空白、NULL 混在一起)。
+    fn col(vals: &[&str]) -> Vec<Vec<Cell>> {
+        vals.iter().map(|v| vec![Some(v.to_string())]).collect()
+    }
+
+    fn sorted(vals: &[&str], descending: bool) -> Vec<String> {
+        sort_rows(&col(vals), 0, descending).into_iter().map(|r| r[0].clone().unwrap()).collect()
+    }
+
+    /// 数字与文本混排:数字统一在前。以前的规则会成环,标准库排序直接 panic。
     #[test]
-    fn sort_order_matches_pairwise_compare() {
+    fn sort_mixed_numbers_and_text_is_total_order() {
+        assert_eq!(sorted(&["9a", "10", "abc", "9", ""], false), ["9", "10", "", "9a", "abc"]);
+        assert_eq!(sorted(&["9a", "10", "abc", "9"], true), ["abc", "9a", "10", "9"]);
+        let mut seed = 12345u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200 {
+            let rows: Vec<Vec<Cell>> = (0..500)
+                .map(|_| {
+                    let x = next() % 2000;
+                    vec![Some(match next() % 5 {
+                        0 => format!("{x}a"),
+                        1 => ["NaN", "inf", "-inf", "1e400", "-0", " 7 ", "1e-400"][(x % 7) as usize].into(),
+                        _ => x.to_string(),
+                    })]
+                })
+                .collect();
+            assert_eq!(sort_order(&rows, 0, false).len(), 500);
+        }
+    }
+
+    /// 超过 2^53 的相邻大整数按原文精确比较;写法不同但数值相同的仍算相等。
+    #[test]
+    fn sort_large_adjacent_integers_exactly() {
+        assert_eq!(
+            sorted(&["9007199254740993", "9007199254740992", "9007199254740994", "-9007199254740993", "-9007199254740992"], false),
+            ["-9007199254740993", "-9007199254740992", "9007199254740992", "9007199254740993", "9007199254740994"]
+        );
+        assert_eq!(compare_cells("9007199254740993", "9007199254740993.0"), Ordering::Equal);
+        assert_eq!(compare_cells("9007199254740993", "9.007199254740992e15"), Ordering::Greater);
+        for (a, b) in [("1.0", "1"), ("100", "1e2"), ("0.5", ".50"), ("-0", "0"), ("0012", "12"), ("+3", "3")] {
+            assert_eq!(compare_cells(a, b), Ordering::Equal, "{a} {b}");
+        }
+        assert_eq!(compare_cells("0.10000000000000000001", "0.1"), Ordering::Greater);
+        assert_eq!(compare_cells("1e400", "inf"), Ordering::Less);
+    }
+
+    /// 数字(含前后空白、科学计数)按数值排在前,文本与 NaN 按字典序在后,NULL 最后。
+    #[test]
+    fn sort_order_groups_numbers_text_null() {
         let vals = ["10", " 2 ", "abc", "", "1e3", "-5", "0010", "b", "  ", "3.5", "NaN", "Ab"];
         let rows: Vec<Vec<Cell>> = vals.iter().map(|v| vec![Some(v.to_string())]).chain([vec![None]]).collect();
-        for desc in [false, true] {
-            let mut expected: Vec<usize> = (0..rows.len()).collect();
-            expected.sort_by(|&a, &b| match (&rows[a][0], &rows[b][0]) {
-                (None, None) => Ordering::Equal,
-                (None, _) => Ordering::Greater,
-                (_, None) => Ordering::Less,
-                (Some(x), Some(y)) => {
-                    let o = compare_cells(x, y);
-                    if desc { o.reverse() } else { o }
-                }
-            });
-            assert_eq!(sort_order(&rows, 0, desc), expected, "desc={desc}");
-        }
+        assert_eq!(sort_order(&rows, 0, false), [5, 1, 9, 0, 6, 4, 3, 8, 11, 10, 2, 7, 12]);
+        assert_eq!(sort_order(&rows, 0, true), [7, 2, 10, 11, 8, 3, 4, 0, 6, 9, 1, 5, 12]);
     }
 
     fn s(v: &str) -> Cell {
@@ -735,6 +853,21 @@ mod tests {
     }
 
     #[test]
+    fn csv_formula_guard_prefixes_only_formula_like_text() {
+        let cols = vec!["=hdr".to_string()];
+        let r1 = vec![Some("=HYPERLINK(\"http://x\",\"y\")".to_string()), Some("-5".into()), Some("+1.5e3".into())];
+        let r2 = vec![Some("@SUM(A1)".into()), Some("-inf".into()), Some("\tcmd".into())];
+        let r3 = vec![Some("a=b".into()), Some("x;=1+1".into()), Some("-- note".into())];
+        let rows = [&r1, &r2, &r3];
+        assert_eq!(
+            to_csv_with(&cols, &rows, true),
+            "'=hdr\r\n\"'=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\",-5,+1.5e3\r\n'@SUM(A1),'-inf,'\tcmd\r\na=b,\"x;=1+1\",'-- note"
+        );
+        // 默认关闭:原样导出
+        assert_eq!(to_csv_with(&cols, &rows[..1], false), "=hdr\r\n\"=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\",-5,+1.5e3");
+    }
+
+    #[test]
     fn csv_and_markdown_escape() {
         let cols = vec!["a".to_string(), "b".to_string()];
         let r1 = vec![s("x,y"), s("say \"hi\"")];
@@ -782,10 +915,14 @@ mod tests {
     #[test]
     fn classifies_cells() {
         assert_eq!(classify_cell(None, None).tier, CellTier::Null);
+        // 布尔:真为软值,假为中性的次级灰(不用红色);SQLite / MySQL 的 1 / 0 同样认
         assert_eq!(
             classify_cell(Some("false"), Some("boolean")).tier,
-            CellTier::Negative
+            CellTier::Dim
         );
+        assert_eq!(classify_cell(Some("true"), Some("boolean")).tier, CellTier::Normal);
+        assert_eq!(classify_cell(Some("1"), Some("BOOLEAN")).tier, CellTier::Normal);
+        assert_eq!(classify_cell(Some("0"), Some("BOOLEAN")).tier, CellTier::Dim);
         assert_eq!(classify_cell(Some("-3.5"), None).tier, CellTier::Dim);
         assert_eq!(
             classify_cell(Some("0001-01-01"), Some("timestamp")).tier,

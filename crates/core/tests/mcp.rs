@@ -202,6 +202,16 @@ fn server_db_flow(kind: DbKind, port: u16, user: &str, db: &str) {
     let log = commands::journal_list(&st, &prod_id, &JournalFilter::default());
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].source, "mcp");
+    // 执行后的行在辅助会话上抓了指纹;别人再改这一行,撤销前核对能发现
+    let d = commands::journal_get(&st, &prod_id, &log[0].id).unwrap();
+    let undo = d.entry.undo.as_ref().expect("有撤销数据");
+    assert!(undo.after_meta && undo.snapshots[0].after.len() == 1, "{undo:?}");
+    let check = rt.block_on(datum_core::service::journal_undo_check(&st, &kind, &prod_id, &log[0].id)).unwrap();
+    assert_eq!((check.missing, check.changed), (0, 0), "{check:?}");
+    rt.block_on(datum_core::service::query(&st, &kind, &prod_id, "UPDATE mcp_beans SET stock = 7 WHERE id = 2", None)).unwrap();
+    let check = rt.block_on(datum_core::service::journal_undo_check(&st, &kind, &prod_id, &log[0].id)).unwrap();
+    assert_eq!((check.missing, check.changed), (0, 1), "{check:?}");
+    rt.block_on(datum_core::service::query(&st, &kind, &prod_id, "UPDATE mcp_beans SET stock = 0 WHERE id = 2", None)).unwrap();
     let (_, text) = c.call("run_query", json!({ "connection": "ro", "sql": "SELECT stock FROM mcp_beans WHERE id = 2" }));
     assert!(text.contains("\n0"), "{text}");
 
@@ -312,6 +322,16 @@ fn mcp_end_to_end_over_http() {
     let log = commands::journal_list(&st, "mcp-dev", &JournalFilter::default());
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].source, "mcp");
+    // 执行后的行在辅助会话上抓了指纹;别人再改这一行,撤销前核对能发现
+    let d = commands::journal_get(&st, "mcp-dev", &log[0].id).unwrap();
+    let undo = d.entry.undo.as_ref().expect("有撤销数据");
+    assert!(undo.after_meta && undo.snapshots[0].after.len() == 1, "{undo:?}");
+    let kind = datum_core::core::connection::DbKind::Sqlite;
+    let check = rt.block_on(datum_core::service::journal_undo_check(&st, &kind, "mcp-dev", &log[0].id)).unwrap();
+    assert_eq!((check.missing, check.changed), (0, 0), "{check:?}");
+    rt.block_on(datum_core::service::query(&st, &kind, "mcp-dev", "UPDATE beans SET stock = 7 WHERE id = 1", None)).unwrap();
+    let check = rt.block_on(datum_core::service::journal_undo_check(&st, &kind, "mcp-dev", &log[0].id)).unwrap();
+    assert_eq!((check.missing, check.changed), (0, 1), "{check:?}");
 
     // 生产库:要确认,用户拒绝 → 不执行
     let (err, text) = c.call("execute_sql", json!({ "connection": "prod", "sql": "DELETE FROM beans" }));
@@ -325,6 +345,34 @@ fn mcp_end_to_end_over_http() {
     let (_, text) = c.call("run_query", json!({ "connection": "prod", "sql": "SELECT count(*) FROM beans" }));
     assert!(text.contains("\n2"), "{text}");
 
+    rt.shutdown_background();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// SQLite 只有一条连接:用户开着事务时 MCP 不写入(否则会跟着用户的回滚一起消失);事务结束后照常。
+#[test]
+fn sqlite_write_is_refused_while_user_transaction_is_open() {
+    let dir = temp_dir();
+    let st = Arc::new(AppState::new(dir.clone()));
+    let c = sqlite(&dir, "dev", Env::Local, McpAccess::AutoWrite);
+    let id = c.id.clone();
+    commands::save_connection(&st, c, Some(String::new())).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let port = free_port();
+    start(&rt, &st, port, Arc::new(Scripted { answer: true, seen: Mutex::default() }));
+    let mut client = handshake(port);
+    let user = |sql: &str| rt.block_on(datum_core::service::query(&st, &DbKind::Sqlite, &id, sql, None)).unwrap();
+    let insert = json!({ "connection": "dev", "sql": "INSERT INTO beans VALUES (3,'kona',1)" });
+
+    rt.block_on(datum_core::service::connect(&st, &DbKind::Sqlite, &id)).unwrap();
+    user("BEGIN");
+    let (err, text) = client.call("execute_sql", insert.clone());
+    assert!(err && text.contains("open transaction"), "{text}");
+    user("ROLLBACK");
+    assert!(commands::journal_list(&st, &id, &JournalFilter::default()).is_empty());
+    let (err, text) = client.call("execute_sql", insert);
+    assert!(!err, "{text}");
+    assert_eq!(user("SELECT count(*) FROM beans").rows[0][0].as_deref(), Some("3"));
     rt.shutdown_background();
     std::fs::remove_dir_all(dir).ok();
 }

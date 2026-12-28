@@ -3,6 +3,7 @@
 // 行操作(取消 / 终止会话、KILL、VACUUM)与整库操作(SQLite VACUUM / ANALYZE)都先弹确认框。
 
 import { cleanup, Clipboard, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { Tab, Tabs } from "nsh/base";
 import { t } from "nsh/i18n";
 import { askAiReviewSql } from "../chat/index";
 import { db, errorText, sql as sqlNative } from "../lib/native";
@@ -10,7 +11,7 @@ import { tDyn } from "../lib/i18n";
 import type { DbKind, DiagAction, DiagResult, DiagSection } from "../lib/types";
 import { conns, loadTables, reportError } from "../store/conns";
 import { toast } from "../store/toast";
-import { Btn, EnvBadge, Hint, Icon, EmptyState, ToggleBtn } from "../ui/kit";
+import { Btn, EnvBadge, Hint, Icon, EmptyState, Loading, tip, ToggleBtn } from "../ui/kit";
 import { FS, MONO } from "../ui/text";
 import { formatBytes } from "./RedisInsight";
 import { ErrorText } from "../ui/error";
@@ -202,13 +203,13 @@ function Table(props: { r: DiagResult; section: DiagSection; connId: string; kin
             {(row) => (
               <View class="flex-row items-start gap-3 border-b border-hairline px-3 py-1 hover:bg-list-hover">
                 <If when={hasActions()}>
-                  <View class={`${actionsWidth()} flex-row gap-1`}>
+                  <View class={`${actionsWidth()} flex-row gap-3`}>
                     <Each of={props.section.rowActions}>
                       {(a) => (
                         <Btn
                           testID={`diag-${a()}`}
                           small
-                          variant="ghost"
+                          variant={a() === "terminate" || a() === "kill" ? "danger-ghost" : "outline"}
                           icon={ACTION_ICON[a()]}
                           label={t(`diag.action.${a()}`)}
                           onPress={() =>
@@ -239,19 +240,27 @@ function Table(props: { r: DiagResult; section: DiagSection; connId: string; kin
                   </View>
                 </If>
                 <Each of={shown()}>
-                  {(c) => (
-                    <Text
-                      class={`${FS.xs} ${colWidth(c())} ${WIDE.has(c()) ? `${MONO} line-clamp-3` : PROSE.has(c()) ? "line-clamp-3" : "line-clamp-1"} text-foreground`}
-                      classList={{
-                        "text-right": isNumeric(c()),
-                        [MONO]: isNumeric(c()),
-                        "text-warning": warn(c(), row()[idx(c())] ?? null),
-                      }}
-                      onPress={(WIDE.has(c()) || PROSE.has(c())) && row()[idx(c())] ? () => void copy(row()[idx(c())] ?? "") : undefined}
-                    >
-                      {cellText(c(), row()[idx(c())] ?? null)}
-                    </Text>
-                  )}
+                  {(c) => {
+                    // SQL / 长文本格子点一下复制:悬停给出提示,键盘可 Tab 聚焦后回车 / 空格复制
+                    const copyable = () => (WIDE.has(c()) || PROSE.has(c())) && !!row()[idx(c())];
+                    return (
+                      <Text
+                        class={`${FS.xs} ${colWidth(c())} ${WIDE.has(c()) ? `${MONO} line-clamp-3` : PROSE.has(c()) ? "line-clamp-3" : "line-clamp-1"} text-foreground`}
+                        classList={{
+                          "text-right": isNumeric(c()),
+                          [MONO]: isNumeric(c()),
+                          "text-warning": warn(c(), row()[idx(c())] ?? null),
+                        }}
+                        onPress={copyable() ? () => void copy(row()[idx(c())] ?? "") : undefined}
+                        focusable={copyable() ? true : undefined}
+                        role={copyable() ? "button" : undefined}
+                        accessibilityHint={copyable() ? t("diag.click_to_copy") : undefined}
+                        tooltip={copyable() ? tip(t("diag.click_to_copy")) : undefined}
+                      >
+                        {cellText(c(), row()[idx(c())] ?? null)}
+                      </Text>
+                    );
+                  }}
                 </Each>
               </View>
             )}
@@ -422,31 +431,33 @@ export function Diagnostics(props: { connId: string }) {
           />
         </View>
         <Scroll horizontal class="shrink-0">
-          <View class="flex-row gap-1 border-b border-border">
+          <Tabs
+            testID="diag-tabs"
+            class="flex-row items-center gap-1 py-1"
+            indicatorClass="inset-y-1 rounded-(--radius) bg-raised"
+          >
             <Each of={sections}>
-              {(s) => (
-                <View
-                  testID={`diag-tab-${s().key}`}
-                  class="relative -mb-px px-3 py-1.5"
-                  onPress={() => select(s().key)}
-                >
-                  {/* 选中下划线:与主标签栏一致的品牌渐变 */}
-                  <If when={active() === s().key}>
-                    <View class="pointer-events-none absolute bottom-0 left-0 right-0 h-0.5 bg-linear-to-r from-primary to-ai" />
-                  </If>
-                  <Text
-                    class={`${FS.sm} font-medium`}
-                    classList={{
-                      "text-foreground": active() === s().key,
-                      "text-muted-foreground": active() !== s().key,
-                    }}
+              {(s) => {
+                const on = () => active() === s().key;
+                return (
+                  <Tab
+                    testID={`diag-tab-${s().key}`}
+                    selected={on()}
+                    onPress={() => select(s().key)}
+                    class="h-7 flex-row items-center rounded-(--radius) px-3"
+                    classList={{ "hover:bg-list-hover": !on() }}
                   >
-                    {tDyn(`diag.section.${s().key}`)}
-                  </Text>
-                </View>
-              )}
+                    <Text
+                      class={`${FS.sm} font-medium`}
+                      classList={{ "text-foreground": on(), "text-muted-foreground": !on() }}
+                    >
+                      {tDyn(`diag.section.${s().key}`)}
+                    </Text>
+                  </Tab>
+                );
+              }}
             </Each>
-          </View>
+          </Tabs>
         </Scroll>
       </View>
 
@@ -487,13 +498,35 @@ export function Diagnostics(props: { connId: string }) {
                   <If
                     when={errors()[s().key]}
                     else={
-                      <Hint>
-                        {!conns.isConnected(id)
-                          ? t("diag.connecting")
-                          : s().manual && loading() !== s().key
-                            ? t("diag.manual_hint")
-                            : t("diag.loading")}
-                      </Hint>
+                      // 没连上:连接中转圈;连接失败写明原因 + 重试(不再一直显示「正在连接…」)
+                      <If
+                        when={!conns.isConnected(id) && !conns.isLoading(id) ? conns.loadError(id) : undefined}
+                        else={
+                          <If
+                            when={!conns.isConnected(id) || !s().manual || loading() === s().key}
+                            else={<Hint>{t("diag.manual_hint")}</Hint>}
+                          >
+                            <Loading
+                              testID="diag-loading"
+                              label={!conns.isConnected(id) ? t("diag.connecting") : t("diag.loading")}
+                            />
+                          </If>
+                        }
+                      >
+                        {(err) => (
+                          <View testID="diag-connect-error" class="items-start gap-2">
+                            <ErrorText class="self-stretch" text={t("diag.connect_failed", { error: err() })} />
+                            <Btn
+                              testID="diag-retry"
+                              small
+                              variant="outline"
+                              icon="refresh-cw"
+                              label={t("diag.retry")}
+                              onPress={() => void load(s().key)}
+                            />
+                          </View>
+                        )}
+                      </If>
                     }
                   >
                     {(e) => <ErrorText text={e()} />}

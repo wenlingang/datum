@@ -13,8 +13,8 @@
 //! 结构对比(`schema_diff`)里 SQLite 需要重建的表也用 [`generate`] 生成脚本。
 
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::sql::build::ident as quote_ident;
-use crate::sql::Dialect;
+use crate::sql::build::{ident as quote_ident, literal};
+use crate::sql::{comment_text, Dialect};
 use rusqlite::Connection;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -815,7 +815,7 @@ fn column_def(c: &ColumnSpec) -> String {
 }
 
 fn script_text(header: &str, pre: &[String], body: &[String], checks: &[String], post: &[String]) -> String {
-    let mut lines = vec![format!("-- {header}")];
+    let mut lines = vec![format!("-- {}", comment_text(header))];
     lines.extend(pre.iter().map(|s| format!("{s};")));
     lines.push("BEGIN;".into());
     lines.extend(body.iter().map(|s| format!("{};", s.trim_end_matches(';'))));
@@ -910,6 +910,10 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
     let column_pk = !table_level_pk_kept && new_pk.len() == 1;
 
     let mut defs = vec![];
+    // 新表沿用了 AUTOINCREMENT:DROP 旧表会连带删掉它在 sqlite_sequence 里的计数
+    let mut autoinc = false;
+    // 新表有没有 rowid 别名列(唯一主键、类型恰好是 INTEGER):有的话 rowid 就是这列的值,跟着列复制
+    let mut new_alias = false;
     for c in &plan.columns {
         let mut s = ident(&c.name);
         let p = c.orig.as_deref().and_then(pcol);
@@ -921,13 +925,27 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
             s.push(' ');
             s.push_str(&ty);
         }
+        let integer_pk = c.pk && new_pk.len() == 1 && ty.eq_ignore_ascii_case("INTEGER");
         let seg = |k: Seg| p.and_then(|p| p.segs.iter().find(|(x, _)| *x == k).map(|(_, t)| t.clone()));
         if c.pk && column_pk {
             // 原来就是唯一的列主键:沿用原写法(保留 AUTOINCREMENT、排序、冲突子句)
             match seg(Seg::Primary).filter(|_| old_pk_count == 1 && c.orig.as_ref().is_some_and(|o| cx.old[&lc(o)].pk)) {
-                Some(t) => s.push_str(&format!(" {}", rename_text(&t, &cx.rename))),
-                None => s.push_str(" PRIMARY KEY"),
+                Some(t) => {
+                    let upper = t.to_ascii_uppercase();
+                    autoinc |= upper.contains("AUTOINCREMENT");
+                    // 列上写 INTEGER PRIMARY KEY DESC 不是 rowid 别名(SQLite 的历史怪癖;表约束里写 DESC 仍是)
+                    if integer_pk && !upper.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| w == "DESC") {
+                        new_alias = true;
+                    }
+                    s.push_str(&format!(" {}", rename_text(&t, &cx.rename)));
+                }
+                None => {
+                    new_alias |= integer_pk;
+                    s.push_str(" PRIMARY KEY");
+                }
             }
+        } else {
+            new_alias |= integer_pk;
         }
         if c.not_null {
             s.push(' ');
@@ -1005,12 +1023,19 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
 
     let mut body = vec!["PRAGMA legacy_alter_table = ON".to_string(), create];
     if !copy.is_empty() {
-        body.push(format!(
-            "INSERT INTO {} ({}) SELECT {} FROM {tq}",
-            ident(&tmp),
-            copy.iter().map(|c| ident(&c.name)).collect::<Vec<_>>().join(", "),
-            copy.iter().map(|c| ident(c.orig.as_deref().unwrap_or_default())).collect::<Vec<_>>().join(", ")
-        ));
+        // 普通 rowid 表(没有 INTEGER PRIMARY KEY 别名列)不带上 rowid 复制,新表会从 1 重新编号,
+        // 别处按 rowid 记的引用(应用里存的 rowid、外部内容的 FTS 表)就对不上了。
+        // rowid 的三个名字都被列名占用时没法引用它,只能照旧;WITHOUT ROWID 表或解析不了原表时不处理。
+        let rowid_table = parsed.is_some_and(|p| !p.options.to_ascii_uppercase().contains("WITHOUT"));
+        let used: HashSet<String> = snap.columns.iter().chain(&plan.columns).map(|c| lc(&c.name)).collect();
+        let rowid = ["rowid", "_rowid_", "oid"].into_iter().find(|n| !used.contains(*n)).filter(|_| rowid_table && !new_alias);
+        let mut into: Vec<String> = copy.iter().map(|c| ident(&c.name)).collect();
+        let mut from: Vec<String> = copy.iter().map(|c| ident(c.orig.as_deref().unwrap_or_default())).collect();
+        if let Some(r) = rowid {
+            into.insert(0, r.to_string());
+            from.insert(0, r.to_string());
+        }
+        body.push(format!("INSERT INTO {} ({}) SELECT {} FROM {tq}", ident(&tmp), into.join(", "), from.join(", ")));
     }
 
     // 受列改名 / 删列影响的视图:先删,改完再按原定义(跟着改名)重建
@@ -1024,6 +1049,17 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
         .collect();
     for v in &views {
         body.push(format!("DROP VIEW {}", ident(&v.name)));
+    }
+    if autoinc {
+        // 把旧表的计数搬到新表(只往大里改):否则删过尾部行的表重建后会复用旧 id。
+        // 新表建表时带 AUTOINCREMENT,sqlite_sequence 一定已经存在;改名时它的计数跟着改名。
+        let (old_n, new_n) = (literal(table, Dialect::Sqlite), literal(&tmp, Dialect::Sqlite));
+        let old_seq = format!("(SELECT seq FROM sqlite_sequence WHERE name = {old_n})");
+        body.push(format!("UPDATE sqlite_sequence SET seq = {old_seq} WHERE name = {new_n} AND seq < {old_seq}"));
+        body.push(format!(
+            "INSERT INTO sqlite_sequence (name, seq) SELECT {new_n}, seq FROM sqlite_sequence WHERE name = {old_n} \
+             AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = {new_n})"
+        ));
     }
     body.push(format!("DROP TABLE {tq}"));
     body.push(format!("ALTER TABLE {} RENAME TO {tq}", ident(&tmp)));
@@ -1090,8 +1126,8 @@ fn rebuild(cx: &Ctx, parsed: Option<&ParsedTable>, mut warnings: Vec<String>) ->
     if !commented.is_empty() {
         sql.push_str(&format!("\n-- {}", t!("core.alter.commented_objects")));
         for c in &commented {
-            for line in c.lines() {
-                sql.push_str(&format!("\n-- {line}"));
+            for line in c.split(['\n', '\r']) {
+                sql.push_str(&format!("\n-- {}", comment_text(line)));
             }
         }
     }

@@ -87,15 +87,16 @@ function addTabFocus(tab: WorkTab) {
   focusTab(tab);
 }
 
-/** 在当前连接下新开查询 tab,可预填 SQL。未选连接时提示并返回 undefined。 */
+/** 在当前连接下新开查询 tab,可预填 SQL。未选连接时提示(还没有连接时指向新建连接)并返回 undefined。 */
 export function newQueryTab(sql?: string): WorkTab | undefined {
   const conn = workspace.headConn();
   if (!conn) {
-    toast.error(t("workspace.select_conn_first"));
+    // 引导而非报错:用中性提示
+    toast.info(t(conns.list().length === 0 ? "workspace.create_conn_first" : "workspace.select_conn_first"));
     return undefined;
   }
   const n = workspace.tabs().filter((x) => x.kind === "query" && x.connId === conn.id).length;
-  const base = "SQL Query";
+  const base = t("workspace.query_tab_title");
   const tab = makeTab("query", conn.id, null, n === 0 ? base : `${base} ${n + 1}`);
   if (!tab) return undefined;
   addTab(tab);
@@ -312,7 +313,8 @@ export function insertAndRun(sql: string, connId: string, confirmed: boolean) {
     return;
   }
   let tab: WorkTab | undefined = workspace.tabs().find((x) => x.id === workspace.activeTab()?.id);
-  if (!tab || tab.kind !== "query" || tab.connId !== connId) {
+  // 当前 tab 正在执行时也新开一个:不覆盖正在跑的语句原文,也不会因 run() 的防重直接被忽略
+  if (!tab || tab.kind !== "query" || tab.connId !== connId || modelOf(tab)?.running()) {
     // 先聚焦目标连接,newQueryTab 才会建在它下面
     activate(connId);
     tab = newQueryTab();
@@ -324,8 +326,10 @@ export function insertAndRun(sql: string, connId: string, confirmed: boolean) {
   // 未经确认的(静态检查判定为只读而免确认)在只读模式下执行:
   // 静态检查看不穿视图里的写函数等副作用,由数据库兜底拒绝写入
   m.readOnlyNext = !confirmed;
-  // 仅当卡片已弹过破坏性确认时跳过审查;其余一律走审查门
-  run(m, sql, false, confirmed);
+  // 仅当卡片已弹过破坏性确认时跳过审查;其余一律走审查门。
+  // prod 连接上不跳过:卡片的确认没有编辑器对 prod 的影响范围预估与 MySQL 改表评估
+  const skipRisk = confirmed && conns.get(connId)?.env !== "prod";
+  run(m, sql, false, skipRisk);
 }
 
 /** 当前 tab 编辑器里选中的文本(引用给 AI)。 */

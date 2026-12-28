@@ -16,7 +16,7 @@ use crate::pg::client::QueryResult;
 use crate::schema::{ColumnBrief, ColumnsByTable};
 use crate::sql::alter::{Flavor, Server};
 use crate::sql::build::{ident, literal};
-use crate::sql::Dialect;
+use crate::sql::{comment_text, Dialect};
 use rust_i18n::t;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -498,7 +498,7 @@ fn conversion_sql(ctx: &Ctx, c: &Conversion) -> String {
     for i in &c.index_issues {
         out += &comment(&format!("{} {}", t!("core.charset.warning"), index_text(i)));
         if i.row_format_fix {
-            out += &format!("-- ALTER TABLE {} ROW_FORMAT=DYNAMIC;\n", ctx.table_sql(&c.table.schema, &c.table.name));
+            out += &format!("-- {}\n", comment_text(&format!("ALTER TABLE {} ROW_FORMAT=DYNAMIC;", ctx.table_sql(&c.table.schema, &c.table.name))));
         }
     }
     if !c.other_columns.is_empty() {

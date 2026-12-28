@@ -134,7 +134,7 @@ export function installFakes(o: FakeOptions = {}) {
   chatDeps.writeImpact = async (_k, _id, sql) =>
     o.impact
       ? o.impact(sql)
-      : { count: 3, wholeTable: false, columns: ["id", "name"], rows: [["1", "a"], ["2", "b"], ["3", "c"]] };
+      : { count: 3, wholeTable: false, columns: ["id", "name"], rows: [["1", "a"], ["2", "b"], ["3", "c"]], tables: [] };
   chatDeps.openQuery = (sql, connId) => toast.info(`openQuery ${connId} ${sql}`);
   const undone = o.undone ?? [];
   chatDeps.undoPrepare = async (_k, _id, sql) =>

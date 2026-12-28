@@ -170,18 +170,20 @@ export interface ErdBuildOptions {
   inferred?: boolean;
 }
 
+/** 一行的全部主键列:[列名, 值](联合主键有多项) */
+export type RowKey = [string, string][];
+
 export interface CellEdit {
   table: string;
-  pkCol: string;
-  pkValue: string;
+  pk: RowKey;
   column: string;
-  newValue: string;
+  /** 新值;`null` 写成 SQL NULL */
+  newValue: string | null;
 }
 
 export interface RowDelete {
   table: string;
-  pkCol: string;
-  pkValue: string;
+  pk: RowKey;
 }
 
 export interface RiskFinding {
@@ -245,6 +247,8 @@ export interface WriteImpact {
   wholeTable: boolean;
   columns: string[];
   rows: (string | null)[][];
+  /** 一次改多张表(MySQL)时每张表各自匹配的行数,count 为合计,不带预览行;单表时为空 */
+  tables: { table: string; count: number }[];
 }
 
 export type ThemePreference = "light" | "dark" | "system";
@@ -262,6 +266,8 @@ export interface Prefs {
   keymap?: Record<string, string | null>;
   /** 跳过的版本号:后台发现的新版本等于它时不提示;更高版本照常提示。 */
   skippedUpdate?: string | null;
+  /** 导出 / 复制 CSV 时防止表格软件执行公式;默认关闭 */
+  csvFormulaGuard?: boolean;
 }
 
 export type Protocol = "openai" | "anthropic" | string;
@@ -464,7 +470,7 @@ export interface RedisDecoded {
 
 /** Redis key 的一次元素级编辑(core 的 `KeyEdit`);分数用文本,允许 inf / -inf。 */
 export type RedisEdit =
-  | { op: "stringSet"; value: string }
+  | { op: "stringSet"; old: string; value: string }
   | { op: "hashAdd"; field: string; value: string }
   | { op: "hashSet"; field: string; value: string; oldField: string | null }
   | { op: "hashDel"; field: string }
@@ -954,6 +960,8 @@ export interface UndoCheck {
   checked: boolean;
   missing: number;
   existing: number;
+  /** UPDATE:执行后又被改过的行数(撤销会覆盖那些改动) */
+  changed: number;
   error: string | null;
 }
 
@@ -1097,7 +1105,7 @@ export interface IndexAdvice {
 
 /** 表结构对比的一张表。 */
 export interface TableDiff {
-  kind: "table" | "view" | "trigger";
+  kind: "table" | "view" | "trigger" | "sequence" | "routine";
   name: string;
   status: "added" | "removed" | "changed";
   changes: string[];
@@ -1283,6 +1291,8 @@ export interface TransferProgress {
 export interface SqliteSessionFlags {
   legacyAlterTable: boolean;
   foreignKeys: boolean;
+  /** 当时已经在事务里:不是脚本开的,善后时不回滚 */
+  inTransaction: boolean;
 }
 
 /** SQLite 改表结构:一列。`orig` 是原表里的列名(新加的列为 null),改名 / 删列 / 调顺序靠它对应。 */
@@ -1404,6 +1414,19 @@ export interface ImportProgress {
   error: string | null;
   /** 追加时表里没有、被跳过的列 */
   skipped: string[];
+}
+
+/** 导入 SQL 后台任务的进度(`db.importSqlProgress`)。 */
+export interface SqlImportProgress {
+  /** 已执行(未提交)的语句数 */
+  doneStatements: number;
+  total: number;
+  done: boolean;
+  /** 用户取消,整个事务已回滚 */
+  cancelled: boolean;
+  error: string | null;
+  /** 成功提交的语句数 */
+  count: number | null;
 }
 
 // ==== 测试数据生成 ====

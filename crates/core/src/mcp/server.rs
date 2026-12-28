@@ -58,7 +58,11 @@ impl Server {
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
         loop {
-            let Ok((stream, _)) = listener.accept().await else { continue };
+            let Ok((stream, _)) = listener.accept().await else {
+                // 文件描述符用尽等持续性错误:稍等再接,别空转占满一个核
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            };
             let me = self.clone();
             let permits = permits.clone();
             tokio::spawn(async move {

@@ -65,6 +65,7 @@ import type {
   ImportPlan,
   ImportPreview,
   ImportProgress,
+  SqlImportProgress,
   ImportSource,
   TdAiSuggestion,
   TdAnalysis,
@@ -120,7 +121,7 @@ async function withHostTrust<T>(run: () => Promise<T>): Promise<T> {
 export const store = {
   connections: () => Store.connections() as Connection[],
   saveConnection: (conn: Connection, password: string | null) =>
-    Store.saveConnection(conn, password) as Connection,
+    Store.saveConnection(conn, password) as Connection & { sessionChanged: boolean },
   deleteConnection: (id: string) => Store.deleteConnection(id),
   switchDatabase: (id: string, database: string) => Store.switchDatabase(id, database) as Connection,
   testConnection: (conn: Connection, password: string | null) =>
@@ -154,14 +155,16 @@ export const db = {
   /** 补全用的整库结构:列与外键一次取齐(列只查一遍) */
   completionSchema: async (kind: DbKind, id: string) =>
     (await Db.completionSchema(kind, id)) as { columns: ColumnsByTable; foreignKeys: ForeignKey[] },
-  query: async (kind: DbKind, id: string, sql: string, maxRows: number | null) =>
-    (await Db.query(kind, id, sql, maxRows)) as QueryResult,
-  queryReadOnly: async (kind: DbKind, id: string, sql: string, maxRows: number | null) =>
-    (await Db.queryReadOnly(kind, id, sql, maxRows)) as QueryResult,
-  /** 停止该连接上编辑器正在执行的语句(PG / MySQL);返回是否发出了有效的取消 */
-  cancelQuery: (kind: DbKind, id: string) => Db.cancelQuery(kind, id) as Promise<boolean>,
+  /** `run` 是这次执行的 id(见 cancelQuery),不需要能停止的不用给 */
+  query: async (kind: DbKind, id: string, sql: string, maxRows: number | null, run: string | null = null) =>
+    (await Db.query(kind, id, sql, maxRows, run)) as QueryResult,
+  queryReadOnly: async (kind: DbKind, id: string, sql: string, maxRows: number | null, run: string | null = null) =>
+    (await Db.queryReadOnly(kind, id, sql, maxRows, run)) as QueryResult,
+  /** 停止 `run` 这次执行:在跑就中止,在排队就不再执行;同一连接上别的执行不受影响 */
+  cancelQuery: (kind: DbKind, id: string, run: string) => Db.cancelQuery(kind, id, run) as Promise<boolean>,
   /** 执行写语句前的撤销准备(抓快照、生成反向语句) */
-  undoPrepare: async (kind: DbKind, id: string, sql: string) => (await Db.undoPrepare(kind, id, sql)) as UndoPrep,
+  undoPrepare: async (kind: DbKind, id: string, sql: string, run: string | null = null) =>
+    (await Db.undoPrepare(kind, id, sql, run)) as UndoPrep,
   /** 表格提交前的撤销准备:暂存的改动写成等价 SQL 抓快照。 */
   gridUndoPrepare: async (kind: DbKind, id: string, edits: CellEdit[], deletes: RowDelete[]) =>
     (await Db.gridUndoPrepare(kind, id, edits, deletes)) as { statements: string[]; undo: UndoPrep },
@@ -169,17 +172,21 @@ export const db = {
   writeImpact: async (kind: DbKind, id: string, sql: string) =>
     (await Db.writeImpact(kind, id, sql)) as WriteImpact | null,
   /** MySQL 改表结构的风险评估(只读版本与表信息,不执行 ALTER);不是 MySQL 或不是改表结构的语句为 null。 */
-  alterAssess: async (kind: DbKind, id: string, sql: string) =>
-    (await Db.alterAssess(kind, id, sql)) as AlterAssessment | null,
+  alterAssess: async (kind: DbKind, id: string, sql: string, run: string | null = null) =>
+    (await Db.alterAssess(kind, id, sql, run)) as AlterAssessment | null,
   tableDetail: async (kind: DbKind, id: string, table: string) =>
     (await Db.tableDetail(kind, id, table)) as TableDetail,
   commitEdits: (kind: DbKind, id: string, edits: CellEdit[], deletes: RowDelete[]) =>
     Db.commitEdits(kind, id, edits, deletes),
   importSql: (kind: DbKind, id: string, statements: string[]) => Db.importSql(kind, id, statements),
+  /** 导入 SQL:后台开始(单事务);用 importSqlProgress 轮询,importSqlCancel 取消(整体回滚)。 */
+  importSqlStart: (kind: DbKind, id: string, statements: string[]) => Db.importSqlStart(kind, id, statements) as Promise<void>,
+  importSqlProgress: (id: string) => Db.importSqlProgress(id) as SqlImportProgress | null,
+  importSqlCancel: (id: string) => Db.importSqlCancel(id),
   /** SQLite:记下连接上 legacy_alter_table / foreign_keys 的当前值(多语句执行前)。 */
-  sqliteSessionFlags: async (id: string) => (await Db.sqliteSessionFlags(id)) as SqliteSessionFlags,
+  sqliteSessionFlags: async (id: string, run: string | null = null) => (await Db.sqliteSessionFlags(id, run)) as SqliteSessionFlags,
   /** SQLite:多语句执行出错后回滚未结束的事务并恢复设置;返回是否回滚了事务。 */
-  sqliteRecover: (id: string, before: SqliteSessionFlags) => Db.sqliteRecover(id, before) as Promise<boolean>,
+  sqliteRecover: (id: string, before: SqliteSessionFlags, run: string | null = null) => Db.sqliteRecover(id, before, run) as Promise<boolean>,
   /** SQLite 改表结构:读出表的现状。 */
   sqliteAlterLoad: async (id: string, table: string) => (await Db.sqliteAlterLoad(id, table)) as AlterSnapshot,
   /** SQLite 改表结构:生成脚本(不执行);目标结构不合法时报错。 */
@@ -271,8 +278,8 @@ export const db = {
   transferProgress: (job: string) => Db.transferProgress(job) as TransferProgress | null,
   transferCancel: (job: string) => Db.transferCancel(job) as void,
   /** 执行计划(树 + 原始输出);`analyze` 会真正执行,只接受只读语句。 */
-  explainPlan: async (kind: DbKind, id: string, sql: string, analyze: boolean) =>
-    (await Db.explainPlan(kind, id, sql, analyze)) as Plan,
+  explainPlan: async (kind: DbKind, id: string, sql: string, analyze: boolean, run: string | null = null) =>
+    (await Db.explainPlan(kind, id, sql, analyze, run)) as Plan,
   /** 索引建议:规则候选(`withAi` 时再请 AI 补充)并验证;只读 / 回滚,不建任何东西。 */
   indexAdvise: async (kind: DbKind, id: string, sql: string, withAi: boolean) =>
     (await Db.indexAdvise(kind, id, sql, withAi)) as IndexAdvice,
@@ -317,8 +324,9 @@ export const erd = {
 
 export const sql = {
   format: (s: string) => Sql.format(s),
-  statements: (doc: string) => Sql.statements(doc),
-  currentStatement: (doc: string, caret: number) => Sql.currentStatement(doc, caret),
+  /** 按连接所用数据库的词法切分(注释、引号规则各不相同) */
+  statements: (doc: string, kind: DbKind) => Sql.statements(doc, kind),
+  currentStatement: (doc: string, caret: number, kind: DbKind) => Sql.currentStatement(doc, caret, kind),
   isQuery: (s: string) => Sql.isQuery(s),
   isReadOnly: (doc: string) => Sql.isReadOnly(doc),
   /** 一条 Redis 命令会不会改数据(认不出的按会写处理) */
@@ -327,6 +335,8 @@ export const sql = {
   analyze: (doc: string, strict = false) => Sql.analyze(doc, strict) as RiskFinding[],
   /** MySQL:另把改表结构的语句列出(带 schemaChange / assessOnly),执行前评估锁表与重建风险 */
   analyzeMysql: (doc: string, strict = false) => Sql.analyzeMysql(doc, strict) as RiskFinding[],
+  /** 整份脚本从严审查(导入到 prod 前),后台线程上算,不冻界面 */
+  reviewScript: async (doc: string, kind: DbKind) => (await Sql.reviewScript(doc, kind === "mysql")) as RiskFinding[],
   analyzeRedis: (cmd: string, strict: boolean) => Sql.analyzeRedis(cmd, strict) as RiskFinding[],
   analyzeLua: (script: string) => Sql.analyzeLua(script) as TabTypes.LuaAnalysis,
   keySlots: (keys: string[]) => Sql.keySlots(keys) as TabTypes.LuaSlotCheck,
@@ -497,6 +507,30 @@ type GridCell = string | null;
 const sentSchemas = new Map<string, { tables: string[]; columns: ColumnsByTable | null; fks: ForeignKey[] | null; rev: number }>();
 let schemaRev = 0;
 
+/** 各份列结构的表名(小写 + 是否只含字母数字下划线),按引用缓存。 */
+const tableNames = new WeakMap<ColumnsByTable, { name: string; lower: string; plain: boolean }[]>();
+
+/** 只留语句里提到过名字的表。取值 / JSON 键名位置只会用到语句引用的表,
+ *  不必每敲一个字都把整库列结构传给原生侧再解析一遍。 */
+export function mentionedTables(text: string, columns: ColumnsByTable): ColumnsByTable {
+  let names = tableNames.get(columns);
+  if (!names) {
+    names = Object.keys(columns).map((name) => {
+      const lower = name.toLowerCase();
+      return { name, lower, plain: /^[a-z0-9_]+$/.test(lower) };
+    });
+    tableNames.set(columns, names);
+  }
+  // 名字里的引号在 SQL 里写成两个
+  const lowerText = text.toLowerCase().replaceAll('""', '"').replaceAll("``", "`");
+  const words = new Set(lowerText.match(/[a-z0-9_]+/g) ?? []);
+  const out: ColumnsByTable = {};
+  for (const { name, lower, plain } of names) {
+    if (plain ? words.has(lower) : lowerText.includes(lower)) out[name] = columns[name];
+  }
+  return out;
+}
+
 export const grid = {
   classifyCell: (value: GridCell, dataType: string | null) =>
     Grid.classifyCell(value, dataType) as TabTypes.CellStyle,
@@ -548,10 +582,13 @@ export const grid = {
   ) => Grid.filteredPageSql(table, page, pageSize, kind, sortCol, desc, filters, conj, types) as string,
   /** 光标是否在某列的取值位置(`col = '…`、`col IN (…`)。 */
   valueContext: (text: string, caret: number, columns: ColumnsByTable | null) =>
-    Grid.valueContext(text, caret, columns) as ValueContext | null,
+    Grid.valueContext(text, caret, columns && mentionedTables(text, columns)) as ValueContext | null,
   /** 光标是否在 JSON 列的键名位置(`col->'…`)。 */
   jsonKeyContext: (text: string, caret: number, columns: ColumnsByTable | null) =>
-    Grid.jsonKeyContext(text, caret, columns) as TabTypes.JsonKeyContext | null,
+    // 没有 `->` 就不可能在键名位置
+    (columns && text.includes("->")
+      ? Grid.jsonKeyContext(text, caret, mentionedTables(text, columns))
+      : null) as TabTypes.JsonKeyContext | null,
   /** 无损解析 JSON(保留键顺序与数字原文);失败给出位置与原因。 */
   jsonParse: (text: string) => Grid.jsonParse(text) as TabTypes.JsonParse,
   /** 以 `{` / `[` 开头且能解析:没有列类型时据此判断是否 JSON 文档。 */

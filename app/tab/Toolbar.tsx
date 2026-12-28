@@ -102,8 +102,10 @@ export function Toolbar(props: { m: TabModel }) {
         <Button
           testID="run"
           tooltip={tip(t("toolbar.run_tooltip"))}
+          // 执行中禁用:防止慢语句没返回时再点一次,写语句跑两遍(停止用旁边独立的按钮,避免连点误触停止)
+          disabled={m.running()}
           onPress={() => run(m)}
-          class="flex-row items-center gap-1.5 px-2 hover:bg-primary-hover active:bg-primary-active"
+          class="flex-row items-center gap-1.5 px-2 hover:bg-primary-hover active:bg-primary-active disabled:opacity-60"
         >
           <Icon name={m.running() ? "loader-circle" : "play"} size={13} color="primary-foreground" />
           <Text class={`${FS.xs} font-medium text-primary-foreground`}>
@@ -153,9 +155,11 @@ export function Toolbar(props: { m: TabModel }) {
           variant="ghost"
           testID="explain"
           icon="list-tree"
-          label="Explain"
+          label={t("toolbar.explain")}
           kbd={shortcutLabel("tab::Explain")}
           tooltip={t("toolbar.explain_tooltip")}
+          // 执行中禁用:先返回的 EXPLAIN 会把「执行中」清掉,运行按钮又能点
+          disabled={m.running()}
           onPress={() => explain(m)}
         />
       </If>

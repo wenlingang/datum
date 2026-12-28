@@ -71,23 +71,24 @@ fn normalize_base(protocol: Protocol, base: &str) -> String {
 /// API Key 与对话内容(可能含表结构、查询结果)不走明文公网:
 /// 公网地址必须 https;本机、局域网 / 内网地址(自建 Ollama、内部网关)允许 http。
 fn transport_ok(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else { return true };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(v6) = host_port.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".lan") {
+    // 按 WHATWG 规则解析后再看主机:`http://134744072/`(= 8.8.8.8)、`http://evil.com\@10.0.0.1/`
+    // (主机其实是 evil.com)这类写法,手工切字符串会误判成内网
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else { return true };
+    if parsed.scheme() != "http" {
         return true;
     }
-    match host.parse::<std::net::IpAddr>() {
+    // host_str 已规范化:IPv4 写成点分十进制,IPv6 带方括号,域名小写
+    let host = parsed.host_str().unwrap_or("");
+    let ip_text = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    match ip_text.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
-        // 没有点的主机名(内网短名)视为内网
-        Err(_) => !host.contains('.'),
+        Err(_) => {
+            host == "localhost"
+                || [".localhost", ".local", ".internal", ".lan"].iter().any(|s| host.ends_with(s))
+                // 没有点的主机名(内网短名)视为内网
+                || (!host.is_empty() && !host.contains('.'))
+        }
     }
 }
 
@@ -115,7 +116,18 @@ mod tests {
         ] {
             assert!(transport_ok(ok), "{ok}");
         }
-        for bad in ["http://api.example.com/v1", "http://8.8.8.8/v1", "HTTP://gw.example.com", "http://172.32.0.1"] {
+        for bad in [
+            "http://api.example.com/v1",
+            "http://8.8.8.8/v1",
+            "HTTP://gw.example.com",
+            "http://172.32.0.1",
+            // 十进制 / 十六进制写法的公网 IP
+            "http://134744072/v1",
+            "http://0x08080808/v1",
+            // 反斜杠在 WHATWG 里是路径分隔,真正的主机是 evil.com
+            "http://evil.com\\@10.0.0.1/v1",
+            " http://api.example.com/v1",
+        ] {
             assert!(!transport_ok(bad), "{bad}");
         }
     }

@@ -2,6 +2,7 @@
 // SQL 卡片的直接执行(结果以隐藏消息回灌对话)与「编辑器运行」。对应 GPUI 版 chat/mod.rs 的逻辑部分。
 
 import { signal } from "nsh";
+import { AlertDialog } from "nsh/base";
 import { t } from "nsh/i18n";
 import { chat as chatNative, errorText, sql as sqlNative } from "../lib/native";
 import { notifyWhenAway, onNotificationPress } from "../lib/notify";
@@ -13,6 +14,7 @@ import {
   type BoundConn,
   deleteConvo,
   newConvo,
+  noteSqlError,
   type ReplyOutcome,
   selectConvo,
   sendMessage,
@@ -22,7 +24,7 @@ import {
 import { hideInDemo } from "../store/privacy";
 import { toast } from "../store/toast";
 import { setAiOpen } from "../store/workspace";
-import { clearCards } from "./cards";
+import { clearCardsOf } from "./cards";
 import { chatDeps } from "./deps";
 
 /** 执行结果在对话里保留的行数。 */
@@ -31,6 +33,26 @@ const RESULT_ROWS = 200;
 const details = new Map<string, TableDetail>();
 /** 发送前在拉表结构:此时不允许再发。 */
 const preparing = signal(false);
+/** 正在拉表结构、还没交给 AI 的那条消息:用户消息先上屏,下方显示「正在读取表结构…」。
+ *  交给 sendMessage(由它正式追加用户消息)前清掉。 */
+const pendingSend = signal<{ key: string; text: string } | null>(null);
+/** 准备失败时要放回输入框的原文(输入文本 + 引用);ChatPanel 取走后清掉。 */
+const restore = signal<{ typed: string; quoted: string | null } | null>(null);
+
+/** 会话 `key` 正在准备发送的消息正文;没有为 null。 */
+export function preparingText(key: string | null): string | null {
+  const p = pendingSend();
+  return p && p.key === key ? p.text : null;
+}
+
+/** 准备失败、待放回输入框的原文。 */
+export const restoreDraft = () => restore();
+export const clearRestoreDraft = () => restore.set(null);
+
+/** 正在拉表结构或接收回复:此时不能开新对话、切历史。 */
+export function generating(): boolean {
+  return preparing() || aiStore.streamingKey() !== null;
+}
 
 /** 「连接名 / 库名」;SQLite 显示文件名。 */
 export function connLabel(c: Connection): string {
@@ -50,11 +72,18 @@ export function convoKey(): string | null {
   return c ? aiStore.activeKey(c.id) : null;
 }
 
+/** 会话绑定的连接。类型、名称、库名按连接现在的配置写:绑定时存下的在改过连接后就不对了。 */
+export function boundOf(key: string | null): BoundConn | null {
+  const bound = aiStore.convo(key)?.bound ?? null;
+  const conn = chatDeps.headConn();
+  return bound && conn?.id === bound.connId ? { ...bound, kind: conn.kind, label: connLabel(conn) } : bound;
+}
+
 /** SQL 的目标连接:会话已绑定的连接,否则当前的关系库连接。 */
 export function target(): BoundConn | null {
   const key = convoKey();
   if (!key) return null;
-  const bound = aiStore.convo(key)?.bound;
+  const bound = boundOf(key);
   if (bound) return bound;
   const conn = chatDeps.headConn();
   if (!conn || !supportsSql(conn.kind)) return null;
@@ -86,34 +115,37 @@ export function sendText(typed: string): boolean {
   if (!aiStore.convo(key)?.bound) bindConvo(key, to);
   setPendingRef(null);
   preparing.set(true);
-  void prepareAndSend(key, to, finalText).finally(() => preparing.set(false));
+  void prepareAndSend(key, to, finalText, { typed: text, quoted: pending }).finally(() => preparing.set(false));
   return true;
 }
 
-async function prepareAndSend(key: string, to: BoundConn, text: string) {
-  let tables: string[] = [];
-  try {
-    tables = await chatDeps.tables(to.connId);
-  } catch {
-    tables = [];
-  }
-  const current = chatDeps.currentTable();
-  const wanted = chatNative.mentionedTables(text, tables);
-  if (current && current.connId === to.connId && !wanted.includes(current.table)) wanted.unshift(current.table);
-  for (const name of wanted) {
-    const k = `${to.connId}:${name}`;
-    if (details.has(k)) continue;
-    try {
-      details.set(k, await chatDeps.tableDetail(to.kind, to.connId, name));
-    } catch {
-      // 拉不到的表结构跳过,不影响对话
-    }
-  }
-  const prefix = `${to.connId}:`;
-  const own: Record<string, TableDetail> = {};
-  for (const [k, d] of details) if (k.startsWith(prefix)) own[k.slice(prefix.length)] = d;
+/** `original`:准备失败时放回输入框的原文。 */
+async function prepareAndSend(key: string, to: BoundConn, text: string, original: { typed: string; quoted: string | null }) {
+  // 先把用户消息上屏(拉表结构在大库上要好几秒)
+  pendingSend.set({ key, text });
   let prompt: string;
   try {
+    let tables: string[] = [];
+    try {
+      tables = await chatDeps.tables(to.connId);
+    } catch {
+      tables = [];
+    }
+    const current = chatDeps.currentTable();
+    const wanted = chatNative.mentionedTables(text, tables);
+    if (current && current.connId === to.connId && !wanted.includes(current.table)) wanted.unshift(current.table);
+    for (const name of wanted) {
+      const k = `${to.connId}:${name}`;
+      if (details.has(k)) continue;
+      try {
+        details.set(k, await chatDeps.tableDetail(to.kind, to.connId, name));
+      } catch {
+        // 拉不到的表结构跳过,不影响对话
+      }
+    }
+    const prefix = `${to.connId}:`;
+    const own: Record<string, TableDetail> = {};
+    for (const [k, d] of details) if (k.startsWith(prefix)) own[k.slice(prefix.length)] = d;
     prompt = chatDeps.systemPrompt({
       kind: to.kind,
       database: to.label,
@@ -122,9 +154,13 @@ async function prepareAndSend(key: string, to: BoundConn, text: string) {
       columns: chatDeps.columns(to.connId),
     });
   } catch (e) {
-    toast.error(errorText(e));
+    // 没发出去:撤下上屏的消息,原文放回输入框,不让用户重打
+    pendingSend.set(null);
+    restore.set(original);
+    toast.error(t("chat.prepare_failed", { error: errorText(e) }));
     return;
   }
+  pendingSend.set(null);
   // 关系库:AI 可以自己列表、看表结构、跑只读查询
   const outcome = await sendMessage(key, prompt, text, supportsSql(to.kind) ? { kind: to.kind, connId: to.connId } : undefined);
   replyFinished(key, to, outcome);
@@ -162,13 +198,13 @@ export function regenerate() {
   const text = takeLastUserTurn(key);
   if (text === null) return;
   preparing.set(true);
-  void prepareAndSend(key, to, text).finally(() => preparing.set(false));
+  void prepareAndSend(key, to, text, { typed: text, quoted: null }).finally(() => preparing.set(false));
 }
 
 /** 开一段新对话:当前对话留在历史里;表结构缓存重新按需加载。 */
 export function newConversation() {
   const c = chatDeps.headConn();
-  if (!c || aiStore.streamingKey() !== null) return;
+  if (!c || generating()) return;
   newConvo(c.id);
   details.clear();
 }
@@ -176,17 +212,33 @@ export function newConversation() {
 /** 切到历史里的某段对话。 */
 export function openConversation(key: string) {
   const c = chatDeps.headConn();
-  if (!c || aiStore.streamingKey() !== null) return;
+  if (!c || generating()) return;
   selectConvo(c.id, key);
   details.clear();
 }
 
-/** 删除一段对话(连同它的卡片状态)。 */
-export function removeConversation(key: string) {
+/** 这段对话正在准备或接收回复:不能删。 */
+const busyConvo = (key: string) => aiStore.streamingKey() === key || pendingSend()?.key === key;
+
+/** 删除一段对话:先确认(写明对话标题),只清掉它自己的卡片状态,其他对话的「已执行」「撤销」不受影响。 */
+export async function removeConversation(key: string) {
   const c = chatDeps.headConn();
-  if (!c || aiStore.streamingKey() === key) return;
+  if (!c || busyConvo(key)) return;
+  const title = aiStore.convo(key)?.title || t("chat.untitled");
+  const { action } = await AlertDialog.show({
+    title: t("chat.delete_convo_title", { title }),
+    description: t("chat.delete_convo_desc"),
+    actions: [
+      { id: "cancel", label: t("ops.cancel"), role: "cancel" },
+      { id: "delete", label: t("chat.delete_convo"), role: "destructive" },
+    ],
+    closeOnEscape: true,
+  });
+  // 确认期间开始了回复:不删
+  if (action !== "delete" || busyConvo(key)) return;
+  const ids = (aiStore.convo(key)?.messages ?? []).map((m) => m.id);
   deleteConvo(c.id, key);
-  clearCards();
+  clearCardsOf(ids);
 }
 
 
@@ -217,9 +269,9 @@ function truncateSql(s: string): string {
  */
 export async function executeSql(sql: string): Promise<{ ok: boolean; summary: string; undo: UndoPrep | null }> {
   const key = convoKey();
-  const bound = key ? aiStore.convo(key)?.bound : null;
+  const bound = boundOf(key);
   if (!key || !bound) return { ok: false, summary: t("chat.not_bound"), undo: null };
-  const stmts = sqlNative.statements(sql);
+  const stmts = sqlNative.statements(sql, bound.kind);
   const readOnly = sqlNative.isReadOnly(sql);
   // 写语句:先抓会被改动的原始行,生成撤销用的反向语句
   const undo: UndoPrep | null = readOnly
@@ -251,6 +303,7 @@ export async function executeSql(sql: string): Promise<{ ok: boolean; summary: s
     } catch (e) {
       parts.push(t("chat.failed", { label: label || t("chat.execution"), error: errorText(e) }));
       failure = errorText(e);
+      noteSqlError(failure, stmt);
       ok = false;
       break;
     }
@@ -286,7 +339,7 @@ export async function executeSql(sql: string): Promise<{ ok: boolean; summary: s
 /** 撤销某张卡片执行过的写操作:在一个事务里执行反向语句,并告知 AI。 */
 export async function undoCard(cardKeyValue: string, undo: UndoPrep): Promise<boolean> {
   const key = convoKey();
-  const bound = key ? aiStore.convo(key)?.bound : null;
+  const bound = boundOf(key);
   if (!key || !bound) return false;
   const sql = undo.statements.join(";\n");
   const undoes = chatDeps.journalIdsOf(undo);
@@ -306,7 +359,7 @@ export async function undoCard(cardKeyValue: string, undo: UndoPrep): Promise<bo
 /** 「编辑器运行」:只在会话绑定的连接上执行。`confirmed` 为卡片已做过破坏性确认。 */
 export function runInEditor(sql: string, confirmed: boolean) {
   const key = convoKey();
-  const bound = key ? aiStore.convo(key)?.bound : null;
+  const bound = boundOf(key);
   if (!bound) {
     toast.error(t("chat.not_bound"));
     return;
@@ -339,6 +392,7 @@ export function askAiReviewSql(sql: string, context: string) {
 
 /** 编辑器执行报错:请 AI 说明原因并给出修正后的 SQL。 */
 export function askAiFixError(sql: string, error: string) {
+  noteSqlError(error, sql);
   askAiAbout(sql, `${t("chat.fix_error_prompt")}\n\n${t("chat.error_label")}\n\`\`\`\n${error}\n\`\`\``);
 }
 

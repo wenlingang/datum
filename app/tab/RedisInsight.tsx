@@ -14,7 +14,7 @@ import type {
   RedisReport,
   RedisSlowEntry,
 } from "../lib/types";
-import { conns } from "../store/conns";
+import { conns, reportError } from "../store/conns";
 import { recordWrite } from "../store/journal";
 import { toast } from "../store/toast";
 import { Btn, Hint, Icon, IconButton, SectionLabel, Loading } from "../ui/kit";
@@ -158,7 +158,9 @@ function KeyTable(props: {
           <View
             class="flex-row items-center gap-3 px-3 py-0.5 hover:bg-list-hover"
             onPress={() => props.onView(k())}
+            role="button"
             accessibilityLabel={k().key}
+            accessibilityHint={t("rinsight.view_key_hint")}
           >
             <Text class={`${FS.sm} ${MONO} min-w-0 flex-1 text-foreground line-clamp-1`}>{k().key}</Text>
             <If when={cluster()}>
@@ -230,7 +232,14 @@ function PrefixTree(props: { r: RedisReport }) {
               <View class="flex-row items-start gap-1" style={{ paddingLeft: lp.depth * 16 }}>
                 <View class="w-[16px] pt-0.5">
                   <If when={kids()}>
-                    <View testID={`ri-prefix-toggle:${g().name}`} onPress={() => toggle(g().name)}>
+                    <View
+                      testID={`ri-prefix-toggle:${g().name}`}
+                      onPress={() => toggle(g().name)}
+                      role="button"
+                      accessibilityLabel={label(g())}
+                      accessibilityHint={t("rinsight.toggle_prefix_hint")}
+                      accessibilityState={{ expanded: open().has(g().name) }}
+                    >
                       <Icon name={open().has(g().name) ? "chevron-down" : "chevron-right"} size={13} />
                     </View>
                   </If>
@@ -333,8 +342,8 @@ function DeleteDialog(props: {
       open={k() !== null}
       onClose={props.onClose}
       title={t("rinsight.delete_title", { key: k()?.key ?? "" })}
-      icon="triangle-alert"
-      iconColor="warning"
+      icon="trash"
+      iconColor="destructive"
       width={520}
       cancelLabel={t("rinsight.cancel")}
       cancelTestID="ri-delete-cancel"
@@ -437,6 +446,8 @@ export function RedisInsight(props: { connId: string }) {
   const slowlog = signal<Load<RedisSlowEntry[]>>({ state: "loading" });
   const report = signal<RedisReport | null>(null);
   const startError = signal<string | null>(null);
+  /** 读取扫描进度失败(连接断开等):停止轮询,在页面里写明原因。 */
+  const pollError = signal<string | null>(null);
   const viewing = signal<{ node: string; key: string } | null>(null);
   const deleting = signal<RedisKeyStat | null>(null);
   const busy = signal(false);
@@ -473,12 +484,18 @@ export function RedisInsight(props: { connId: string }) {
         if (timer) clearInterval(timer);
         timer = undefined;
       }
-    } catch {
-      // 轮询失败(连接断开等)下次再试
+    } catch (e) {
+      // 轮询失败(连接断开等):停止轮询并写明原因,不再一直显示「扫描中…」;后台轮询不弹 Toast
+      if (timer) clearInterval(timer);
+      timer = undefined;
+      if (!alive) return;
+      reportError(id, e, { silent: true });
+      pollError.set(errorText(e));
     }
   }
 
   function startPolling() {
+    pollError.set(null);
     if (timer) clearInterval(timer);
     timer = setInterval(() => void poll(), POLL_MS);
     void poll();
@@ -494,13 +511,23 @@ export function RedisInsight(props: { connId: string }) {
     }
   }
 
+  /** 取消扫描:失败时写明原因(以前没接住,按了没反应也不知道为什么)。 */
+  async function cancel() {
+    startError.set(null);
+    try {
+      await db.redisAnalysisCancel(id);
+    } catch (e) {
+      if (alive) startError.set(t("rinsight.cancel_failed", { error: errorText(e) }));
+    }
+  }
+
   void loadOverview();
   // 之前开始过(离开再回来):接着显示 / 轮询
   startPolling();
 
   const running = () => {
     const r = report();
-    return r !== null && !r.done;
+    return r !== null && !r.done && !pollError();
   };
   const progress = () => {
     const r = report();
@@ -577,12 +604,13 @@ export function RedisInsight(props: { connId: string }) {
                 />
               }
             >
-              <Btn testID="ri-cancel" small icon="square" label={t("rinsight.cancel")} onPress={() => void db.redisAnalysisCancel(id)} />
+              <Btn testID="ri-cancel" small icon="square" label={t("rinsight.cancel")} onPress={() => void cancel()} />
             </If>
           }
         >
           <Hint class={FS.xs}>{t("rinsight.scan_hint", { max: (200000).toLocaleString() })}</Hint>
           <If when={startError()}>{(e) => <ErrorText text={e()} />}</If>
+          <If when={pollError()}>{(e) => <ErrorText testID="ri-poll-error" text={t("rinsight.poll_failed", { error: e() })} />}</If>
           <If when={report()}>
             {(r) => (
               <View class="gap-5">
@@ -594,7 +622,9 @@ export function RedisInsight(props: { connId: string }) {
                     indicatorClass="h-1.5 rounded-full bg-primary"
                   />
                   <Text testID="ri-progress" class={`${FS.xs} text-muted-foreground`}>
-                    {r().done
+                    {!r().done && pollError()
+                      ? t("rinsight.scan_stalled", { scanned: r().scanned.toLocaleString(), total: r().total.toLocaleString() })
+                      : r().done
                       ? r().error
                         ? t("rinsight.scan_failed", { error: r().error ?? "" })
                         : r().cancelled

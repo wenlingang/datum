@@ -62,11 +62,21 @@ export function recordWrite(r: WriteRecord): string {
     undoReason: r.undo && !usable ? (r.undo.reason ?? null) : null,
     undoes: r.undoes ?? [],
   };
-  void journal
+  // 记录前 Rust 侧会在同一会话上重读改过的行(撤销前核对用),批量执行要等它写完再跑下一条
+  const done = journal
     .record(entry)
     .then(() => bumpJournal())
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => pending.delete(id));
+  pending.set(id, done);
   return id;
+}
+
+const pending = new Map<string, Promise<void>>();
+
+/** 等这条记录写完(含抓执行后的行);不存在或已写完立即返回,失败也算写完。 */
+export function journalSettled(id: string | null): Promise<void> {
+  return (id && pending.get(id)) || Promise.resolve();
 }
 
 /** 撤销对应的记录 id(合成的整体撤销取各部分的)。 */

@@ -102,6 +102,20 @@ async fn check_counts_and_leaves_data_alone(st: &AppState, kind: DbKind, id: &st
         let i = service::write_impact(st, &kind, id, sql).await.unwrap().unwrap_or_else(|| panic!("{sql}"));
         assert_eq!(i.count, 10, "{sql}");
     }
+    if kind == DbKind::Mysql {
+        // 一次改多张表:每张表各数各的(impact_items 10 行,impact_refs 20 行),合计 30,不带预览
+        for sql in [
+            "UPDATE impact_items i JOIN impact_refs r ON r.item_id = i.id SET i.status = 'x', r.item_id = 0",
+            "DELETE i, r FROM impact_items i JOIN impact_refs r ON r.item_id = i.id",
+        ] {
+            let i = service::write_impact(st, &kind, id, sql).await.unwrap().unwrap_or_else(|| panic!("{sql}"));
+            let per: Vec<(String, u64)> = i.tables.iter().map(|t| (t.table.clone(), t.count)).collect();
+            assert_eq!(per, [("impact_items".to_string(), 10), ("impact_refs".to_string(), 20)], "{sql}");
+            assert_eq!(i.count, 30, "{sql}");
+            assert!(i.rows.is_empty(), "{sql}");
+        }
+        assert_eq!(count_rows(st, kind, id, "impact_refs").await, "20");
+    }
     let i = service::write_impact(
         st,
         &kind,

@@ -1,5 +1,6 @@
 use crate::core::connection::SslMode;
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::exec::{self, Run};
 use crate::pg::client::QueryResult;
 use crate::ssh::Target;
 use mysql_async::prelude::Queryable;
@@ -17,6 +18,8 @@ struct Session {
     conn: Arc<Mutex<Option<mysql_async::Conn>>>,
     /// 会话连接的服务器线程号(「停止」时 KILL QUERY 它,不用拿会话锁)
     thread: std::sync::atomic::AtomicU32,
+    /// 最近一次占着会话的执行(见 [`crate::exec`]);停止时持着它发 KILL QUERY,换人要等 KILL 发完
+    holder: exec::Holder,
     /// 会话已断开:之后一直报「连接已断开」,直到重新连接(不悄悄从池里换一条,免得事务、变量、临时表无声丢失)
     lost: std::sync::atomic::AtomicBool,
 }
@@ -63,8 +66,10 @@ fn lost_from(e: AppError) -> AppError {
 
 #[derive(Default)]
 pub struct MyPool {
-    pools: Mutex<HashMap<String, Pool>>,
+    pools: std::sync::Mutex<HashMap<String, Pool>>,
     sessions: std::sync::Mutex<HashMap<String, Arc<Session>>>,
+    /// 建连时所在的运行时:保存连接配置(同步调用)时要在后台关掉旧连接
+    rt: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
 /// 在给定连接上只读执行。`guard`:切成只读会话,由服务器拒绝写入(事务进行中时做不到,传 false)。
@@ -75,23 +80,49 @@ async fn read_only_on(
     max_rows: Option<u32>,
     timeout_ms: Option<u32>,
     guard: bool,
+    stop: Option<&Pool>,
+    holder: Option<&exec::Holder>,
 ) -> AppResult<QueryResult> {
-    if guard {
-        conn.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(qerr)?;
-    }
+    let prepared = match guard {
+        true => conn.query_drop("SET SESSION TRANSACTION READ ONLY").await.map_err(qerr),
+        false => Ok(()),
+    };
     let limited = match timeout_ms {
         Some(ms) => conn.query_drop(format!("SET SESSION max_execution_time = {ms}")).await.is_ok(),
         None => false,
     };
-    let result = MyPool::run_capped(conn, sql, max_rows).await;
+    // 只有语句本身可以被停止,前后切换与恢复会话设置的语句不接受取消
+    let result = match prepared {
+        Ok(()) => exec::stoppable(holder, MyPool::run_stoppable(conn, sql, max_rows, stop)).await,
+        Err(e) => Err(e),
+    };
+    let mut restore = vec![];
     if limited {
-        conn.query_drop("SET SESSION max_execution_time = DEFAULT").await.map_err(qerr)?;
+        restore.push("SET SESSION max_execution_time = DEFAULT");
     }
     if guard {
-        conn.query_drop("SET SESSION TRANSACTION READ WRITE").await.map_err(qerr)?;
-        conn.query_drop("SET TRANSACTION READ WRITE").await.map_err(qerr)?;
+        restore.extend(["SET SESSION TRANSACTION READ WRITE", "SET TRANSACTION READ WRITE"]);
     }
-    result
+    let restored = restore_all(conn, &restore).await;
+    let r = result?;
+    restored?;
+    Ok(r)
+}
+
+/// 逐条执行恢复语句:一条失败也接着执行后面的,最后报第一个错误。
+/// 取消可能在语句刚结束时才到,落在紧接着的恢复语句上(1317),重试一次即可。
+async fn restore_all(conn: &mut mysql_async::Conn, statements: &[&str]) -> AppResult<()> {
+    let mut first = Ok(());
+    for sql in statements {
+        let mut r = conn.query_drop(*sql).await;
+        if matches!(&r, Err(mysql_async::Error::Server(e)) if e.code == 1317) {
+            r = conn.query_drop(*sql).await;
+        }
+        if first.is_ok() {
+            first = r.map_err(qerr);
+        }
+    }
+    first
 }
 
 /// 建连(含 TLS 握手与认证)最多等多久。
@@ -104,7 +135,7 @@ fn connerr(e: impl std::fmt::Display) -> AppError {
     )
     .with_detail(e.to_string())
 }
-fn qerr(e: impl std::fmt::Display) -> AppError {
+pub(super) fn qerr(e: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Query, t!("core.err.query_failed")).with_detail(e.to_string())
 }
 fn ederr(e: impl std::fmt::Display) -> AppError {
@@ -281,31 +312,49 @@ impl MyPool {
         ssl: SslMode,
     ) -> AppResult<()> {
         let pool = open_pool(target, user, pass, db, ssl).await?;
+        let _ = self.rt.set(tokio::runtime::Handle::current());
         // 换掉旧的会话与连接池(重新连接后从干净的会话开始),旧的在后台关掉
-        let old_session = self.sessions.lock().unwrap().remove(id);
-        let old_pool = self.pools.lock().await.insert(id.to_string(), pool);
-        tokio::spawn(async move {
-            if let Some(s) = old_session {
+        self.detach(id);
+        self.pools.lock().unwrap().insert(id.to_string(), pool);
+        Ok(())
+    }
+
+    /// 把 `from` 名下的连接池挪到 `to`(替换原有的);见 [`crate::service::connect`]。
+    pub(crate) fn adopt(&self, from: &str, to: &str) {
+        let pool = self.pools.lock().unwrap().remove(from);
+        if let Some(pool) = pool {
+            self.detach(to);
+            self.pools.lock().unwrap().insert(to.to_string(), pool);
+        }
+    }
+
+    /// 立即移除会话与连接池,在后台关掉,不等手上的语句:之后的请求都报「未连接」。
+    pub(crate) fn detach(&self, id: &str) {
+        let pool = self.pools.lock().unwrap().remove(id);
+        let session = self.sessions.lock().unwrap().remove(id);
+        // 连过才有运行时;没连过就没有要关的
+        let Some(rt) = self.rt.get() else { return };
+        rt.spawn(async move {
+            if let Some(s) = session {
                 if let Some(conn) = s.conn.lock().await.take() {
                     let _ = conn.disconnect().await;
                 }
             }
-            if let Some(p) = old_pool {
+            if let Some(p) = pool {
                 let _ = p.disconnect().await;
             }
         });
-        Ok(())
     }
 
     /// 该连接是否已建立(在池里)。
     pub async fn is_connected(&self, id: &str) -> bool {
-        self.pools.lock().await.contains_key(id)
+        self.pools.lock().unwrap().contains_key(id)
     }
 
     async fn pool(&self, id: &str) -> AppResult<Pool> {
         self.pools
             .lock()
-            .await
+            .unwrap()
             .get(id)
             .cloned()
             .ok_or_else(|| AppError::new(ErrorKind::Connection, t!("core.err.not_connected")))
@@ -320,7 +369,7 @@ impl MyPool {
     /// 服务器侧会话随之结束 —— 删库前强制断开残留连接用。
     pub async fn disconnect(&self, id: &str) {
         let session = self.sessions.lock().unwrap().remove(id);
-        let pool = self.pools.lock().await.remove(id);
+        let pool = self.pools.lock().unwrap().remove(id);
         // 等手上的语句结束;会话连接随之关闭(不归还连接池,池马上也要断开),再关连接池(它要等借出的连接都还回来)。
         // 在后台任务里做,这里最多等 DISCONNECT_WAIT:半开连接上挂住的查询不能把断开也一起挂住,超时就让它在后台收尾
         let closing = tokio::spawn(async move {
@@ -348,7 +397,8 @@ impl MyPool {
         if session.lost.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(AppError::connection_lost("connection closed"));
         }
-        let mut guard = SessionGuard::lock(session).await;
+        let run = exec::current();
+        let mut guard = exec::wait(&run, SessionGuard::lock(session)).await?;
         // 排队等锁期间前一条语句可能已发现会话断了(在持锁时置上标记):不能拿一条新连接接着执行
         if guard.session.lost.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(AppError::connection_lost("connection closed"));
@@ -358,6 +408,7 @@ impl MyPool {
             guard.session.thread.store(conn.id(), std::sync::atomic::Ordering::Relaxed);
             *guard = Some(conn);
         }
+        exec::claim(&guard.session.holder).await?;
         Ok(guard)
     }
 
@@ -438,6 +489,10 @@ impl MyPool {
         timeout_ms: Option<u32>,
     ) -> AppResult<QueryResult> {
         let mut guard = self.session(id).await?;
+        let stop = self.pool(id).await?;
+        let session = guard.session.clone();
+        // 切只读与恢复期间不接受停止(见 read_only_on)
+        exec::release(&session.holder).await;
         let conn = guard.as_mut().expect("会话已建立");
         // 事务进行中时 SET TRANSACTION 报 1568;不在事务里则只作用于下一个事务(之后会恢复)
         let in_txn = match conn.query_drop("SET TRANSACTION READ ONLY").await {
@@ -455,12 +510,11 @@ impl MyPool {
             // 事务里改不了只读属性:放进保存点执行,结束后回到保存点 ——
             // 语句看得到事务里未提交的改动,而它自己造成的写入(如视图里调用的写函数)被撤销
             conn.query_drop("SAVEPOINT datum_ro").await.map_err(qerr)?;
-            let r = read_only_on(conn, sql, max_rows, timeout_ms, false).await;
-            let _ = conn.query_drop("ROLLBACK TO SAVEPOINT datum_ro").await;
-            let _ = conn.query_drop("RELEASE SAVEPOINT datum_ro").await;
+            let r = read_only_on(conn, sql, max_rows, timeout_ms, false, Some(&stop), Some(&session.holder)).await;
+            let _ = restore_all(conn, &["ROLLBACK TO SAVEPOINT datum_ro", "RELEASE SAVEPOINT datum_ro"]).await;
             r
         } else {
-            read_only_on(conn, sql, max_rows, timeout_ms, true).await
+            read_only_on(conn, sql, max_rows, timeout_ms, true, Some(&stop), Some(&session.holder)).await
         };
         match result {
             Err(e) if Self::drop_if_dead(&mut guard).await => Err(lost_from(e)),
@@ -478,7 +532,7 @@ impl MyPool {
     ) -> AppResult<QueryResult> {
         let pool = self.pool(id).await?;
         let mut conn = pool.get_conn().await.map_err(qerr)?;
-        read_only_on(&mut conn, sql, max_rows, timeout_ms, true).await
+        read_only_on(&mut conn, sql, max_rows, timeout_ms, true, None, None).await
     }
 
     /// 从连接池取一条连接独占使用(数据迁移);调用方用完应 `disconnect`,
@@ -518,7 +572,7 @@ impl MyPool {
 
     /// 在会话上执行(编辑器):结果行数不超过 max_rows(None = 不限)。
     /// 逐行流式读取:上限之内才转换存储,之后的行读完即丢(排空结果集保持协议干净、
-    /// affected_rows 可靠),峰值内存 O(max_rows)。
+    /// affected_rows 可靠),峰值内存 O(max_rows)。确定只读的单条查询读满上限后提前结束(见 `my::row_cap`)。
     pub async fn query_capped(
         &self,
         id: &str,
@@ -526,7 +580,8 @@ impl MyPool {
         max_rows: Option<u32>,
     ) -> AppResult<QueryResult> {
         let mut guard = self.session(id).await?;
-        let result = Self::run_capped(guard.as_mut().expect("会话已建立"), sql, max_rows).await;
+        let stop = self.pool(id).await?;
+        let result = Self::run_stoppable(guard.as_mut().expect("会话已建立"), sql, max_rows, Some(&stop)).await;
         match result {
             Err(e) if Self::drop_if_dead(&mut guard).await => Err(lost_from(e)),
             r => r,
@@ -548,6 +603,34 @@ impl MyPool {
         let mut conn = pool.get_conn().await.map_err(qerr)?;
         // 1094 Unknown thread id:语句刚好结束、连接已关闭
         Ok(conn.query_drop(format!("KILL QUERY {thread}")).await.is_ok())
+    }
+
+    /// 执行一条语句;`stop` 给定且语句确定只读时,读满上限就提前结束(另取连接结束它)。
+    async fn run_stoppable(
+        conn: &mut mysql_async::Conn,
+        sql: &str,
+        max_rows: Option<u32>,
+        stop: Option<&Pool>,
+    ) -> AppResult<QueryResult> {
+        match stop.zip(max_rows).filter(|_| crate::sql::row_cap::can_stop_early(sql)) {
+            Some((pool, cap)) => super::row_cap::run_killing(conn, pool, sql, cap).await,
+            None => Self::run_capped(conn, sql, max_rows).await,
+        }
+    }
+
+    /// 停止某一次执行:只在它正占着会话时 `KILL QUERY`,别的执行占着时什么都不做。
+    pub async fn cancel_run(&self, id: &str, run: &Arc<Run>) -> AppResult<bool> {
+        let Some(session) = self.sessions.lock().unwrap().get(id).cloned() else {
+            return Ok(false);
+        };
+        let holder = session.holder.lock().await;
+        if !exec::holds(&holder, run) {
+            return Ok(false);
+        }
+        match tokio::time::timeout(CONNECT_TIMEOUT, self.cancel(id)).await {
+            Ok(r) => r,
+            Err(_) => Err(AppError::new(ErrorKind::Query, t!("core.err.cancel_failed")).with_detail(t!("core.err.connect_timeout"))),
+        }
     }
 
     async fn run_capped(
@@ -577,7 +660,13 @@ impl MyPool {
 
     /// 在单事务里逐条执行导入 SQL:全成功提交,任一失败回滚(错误标注第几条)。
     /// 注意 MySQL 的 DDL 会隐式提交,含 DDL 的导入无法保证整体原子。
-    pub async fn import_sql(&self, id: &str, statements: &[String]) -> AppResult<usize> {
+    /// 带 `ctl` 时每条语句前检查取消(取消则回滚),执行后更新进度。
+    pub async fn import_sql(
+        &self,
+        id: &str,
+        statements: &[String],
+        ctl: Option<&crate::sql_import::Control>,
+    ) -> AppResult<usize> {
         let pool = self.pool(id).await?;
         let mut conn = pool.get_conn().await.map_err(qerr)?;
         let mut tx = conn
@@ -585,6 +674,10 @@ impl MyPool {
             .await
             .map_err(qerr)?;
         for (i, sql) in statements.iter().enumerate() {
+            if let Err(e) = crate::sql_import::check(ctl) {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
             if let Err(e) = tx.query_drop(sql).await {
                 let detail = e.to_string();
                 let _ = tx.rollback().await;
@@ -594,6 +687,7 @@ impl MyPool {
                 )
                 .with_detail(detail));
             }
+            crate::sql_import::step(ctl, i + 1);
         }
         tx.commit().await.map_err(qerr)?;
         Ok(statements.len())
@@ -609,6 +703,8 @@ impl MyPool {
         if edits.is_empty() && deletes.is_empty() {
             return Ok(0);
         }
+        use crate::pg::edit::{RowKey, check_keys, check_one_row, row_edits};
+        check_keys(edits, deletes)?;
         let pool = self.pool(id).await?;
         let mut conn = pool.get_conn().await.map_err(ederr)?;
         let mut tx = conn
@@ -616,20 +712,28 @@ impl MyPool {
             .await
             .map_err(ederr)?;
         let mut n = 0u64;
-        for e in edits {
+        let where_pk = |pk: &RowKey| pk.iter().map(|(c, _)| format!("`{}` = ?", esc_ident(c))).collect::<Vec<_>>().join(" AND ");
+        for e in row_edits(edits, deletes) {
             // 值走参数绑定:不受 NO_BACKSLASH_ESCAPES 等 sql_mode 影响,反斜杠原样写入
-            let sql = format!(
-                "UPDATE `{}` SET `{}` = ? WHERE `{}` = ?",
-                esc_ident(&e.table),
-                esc_ident(&e.column),
-                esc_ident(&e.pk_col),
-            );
-            tx.exec_drop(&sql, (e.new_value.as_str(), e.pk_value.as_str())).await.map_err(ederr)?;
-            n += tx.affected_rows();
+            let sets = e.sets.iter().map(|(c, _)| format!("`{}` = ?", esc_ident(c))).collect::<Vec<_>>().join(", ");
+            let sql = format!("UPDATE `{}` SET {sets} WHERE {}", esc_ident(e.table), where_pk(e.pk));
+            let keys = || e.pk.iter().map(|(_, v)| mysql_async::Value::from(v.as_str()));
+            let params: Vec<mysql_async::Value> = e.sets.iter().map(|(_, v)| mysql_async::Value::from(*v)).chain(keys()).collect();
+            tx.exec_drop(&sql, params).await.map_err(ederr)?;
+            let mut hit = tx.affected_rows();
+            // MySQL 报的是「真的变了」的行数:新值与原值相同时为 0,要另查行还在不在
+            if hit == 0 {
+                let sql = format!("SELECT COUNT(*) FROM `{}` WHERE {} FOR UPDATE", esc_ident(e.table), where_pk(e.pk));
+                hit = tx.exec_first(&sql, keys().collect::<Vec<_>>()).await.map_err(ederr)?.unwrap_or(0);
+            }
+            check_one_row(hit, e.table, e.pk)?;
+            n += hit;
         }
         for d in deletes {
-            let sql = format!("DELETE FROM `{}` WHERE `{}` = ?", esc_ident(&d.table), esc_ident(&d.pk_col));
-            tx.exec_drop(&sql, (d.pk_value.as_str(),)).await.map_err(ederr)?;
+            let sql = format!("DELETE FROM `{}` WHERE {}", esc_ident(&d.table), where_pk(&d.pk));
+            let params: Vec<mysql_async::Value> = d.pk.iter().map(|(_, v)| mysql_async::Value::from(v.as_str())).collect();
+            tx.exec_drop(&sql, params).await.map_err(ederr)?;
+            check_one_row(tx.affected_rows(), &d.table, &d.pk)?;
             n += tx.affected_rows();
         }
         tx.commit().await.map_err(ederr)?;
@@ -718,10 +822,9 @@ mod tests {
 
         let edits = vec![crate::pg::edit::CellEdit {
             table: "my_test".into(),
-            pk_col: "id".into(),
-            pk_value: "2".into(),
+            pk: vec![("id".into(), "2".into())],
             column: "name".into(),
-            new_value: "Bobby".into(),
+            new_value: Some("Bobby".into()),
         }];
         assert_eq!(pool.commit_edits("t", &edits, &[]).await.unwrap(), 1);
         let r2 = pool

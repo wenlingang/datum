@@ -65,14 +65,18 @@ async fn edits_each_type() {
 
     // string:保存保留 TTL;key 换了类型时报错而不是覆盖
     exec(&st, "SET s hello EX 500").await;
-    edit(&st, "s", r#"{"op":"stringSet","value":"二进制\u0000安全"}"#).await.unwrap();
+    edit(&st, "s", r#"{"op":"stringSet","old":"hello","value":"二进制\u0000安全"}"#).await.unwrap();
     assert_eq!(exec(&st, "STRLEN s").await, "16");
     let ttl: i64 = exec(&st, "TTL s").await.parse().unwrap();
     assert!(ttl > 400, "SET 后 TTL 应保留,实际 {ttl}");
+    // 编辑期间被别人改过:不覆盖,TTL 也不动
+    exec(&st, "SET s theirs EX 500").await;
+    assert!(edit(&st, "s", r#"{"op":"stringSet","old":"hello","value":"mine"}"#).await.is_err());
+    assert_eq!(exec(&st, "GET s").await, "theirs");
     exec(&st, "RPUSH notstring a").await;
-    let err = edit(&st, "notstring", r#"{"op":"stringSet","value":"x"}"#).await.unwrap_err();
+    let err = edit(&st, "notstring", r#"{"op":"stringSet","old":"","value":"x"}"#).await.unwrap_err();
     assert!(err.contains("list"), "{err}");
-    assert!(edit(&st, "missing", r#"{"op":"stringSet","value":"x"}"#).await.is_err());
+    assert!(edit(&st, "missing", r#"{"op":"stringSet","old":"","value":"x"}"#).await.is_err());
     assert_eq!(exec(&st, "EXISTS missing").await, "0");
 
     // hash:新增不覆盖、改值、改字段名(新名已存在时报错)、删除
@@ -93,6 +97,9 @@ async fn edits_each_type() {
     edit(&st, "l", r#"{"op":"listDel","index":2,"old":"x"}"#).await.unwrap();
     assert_eq!(exec(&st, "LRANGE l 0 -1").await, "x\ny");
     assert!(edit(&st, "l", r#"{"op":"listSet","index":1,"old":"stale","value":"q"}"#).await.is_err());
+    assert!(edit(&st, "l", r#"{"op":"listDel","index":0,"old":"y"}"#).await.is_err());
+    assert!(edit(&st, "l", r#"{"op":"listSet","index":9,"old":"y","value":"q"}"#).await.is_err());
+    assert_eq!(exec(&st, "LRANGE l 0 -1").await, "x\ny", "核对不过时一格都不改");
     edit(&st, "l", r#"{"op":"listSet","index":1,"old":"y","value":"q"}"#).await.unwrap();
     edit(&st, "l", r#"{"op":"listPush","value":"h","head":true}"#).await.unwrap();
     edit(&st, "l", r#"{"op":"listPush","value":"t","head":false}"#).await.unwrap();
@@ -329,4 +336,90 @@ async fn binary_values_reach_the_decoder_intact() {
     let d = decode_cell(&e.fields[0].1, &e.raw, 0, 1);
     assert_eq!((d.format, d.layers), (Format::Json, vec![Format::Gzip]));
     assert!(!e.raw.iter().any(|c| c.row == 1));
+}
+
+/// 保存字符串用的事务:key 在核对类型后过期时,SET XX 回 nil,要能读出来当成「没保存」。
+#[tokio::test]
+#[ignore]
+async fn string_set_xx_reports_missing_key() {
+    let Ok(port) = std::env::var("DATUM_TEST_REDIS") else {
+        return;
+    };
+    let client = redis::Client::open(format!("redis://127.0.0.1:{port}/15")).unwrap();
+    let mut con = client.get_multiplexed_async_connection().await.unwrap();
+    let () = redis::cmd("FLUSHDB").query_async(&mut con).await.unwrap();
+    let base = con.clone();
+    let run = |key: &'static str| {
+        let mut con = base.clone();
+        async move {
+            let mut p = redis::pipe();
+            p.atomic().cmd("SET").arg(key).arg("v").arg("XX");
+            p.cmd("PEXPIRE").arg(key).arg(100_000).ignore();
+            let (set,): (Option<String>,) = p.query_async(&mut con).await.unwrap();
+            set
+        }
+    };
+    assert_eq!(run("gone").await, None);
+    let () = redis::cmd("SET").arg("here").arg("x").query_async(&mut con).await.unwrap();
+    assert_eq!(run("here").await.as_deref(), Some("OK"));
+}
+
+/// 库里有非 UTF-8 的 key(如 JDK 序列化的 key)时,key 列表照样能打开,只是不列出这些 key。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn scan_skips_non_utf8_keys() {
+    let Some(st) = setup_db("rds-scan", "13").await else {
+        return;
+    };
+    let port: u16 = std::env::var("DATUM_TEST_REDIS").unwrap().parse().unwrap();
+    let mut raw = redis::Client::open(format!("redis://127.0.0.1:{port}/13")).unwrap().get_multiplexed_async_connection().await.unwrap();
+    let () = redis::cmd("SET").arg(b"\xac\xed\x00\x05t\x00\x03key".as_slice()).arg("v").query_async(&mut raw).await.unwrap();
+    let () = redis::cmd("SET").arg("plain").arg("v").query_async(&mut raw).await.unwrap();
+    assert_eq!(st.redis_pool.scan("rds-scan", "*").await.unwrap(), vec!["plain".to_string()]);
+}
+
+/// 实例禁用了 EVAL(ACL 去掉 @scripting)时,保存字符串、列表按下标改 / 删退回 MULTI/EXEC,照样能用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn edit_without_eval() {
+    let Some(admin) = setup_db("rds-acl", "12").await else {
+        return;
+    };
+    service::redis_exec(&admin, "rds-acl", "ACL SETUSER datum_noeval on nopass ~* &* +@all -@scripting").await.unwrap();
+    let port: u16 = std::env::var("DATUM_TEST_REDIS").unwrap().parse().unwrap();
+    let dir = std::env::temp_dir().join(format!("datum-rds-acl-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let st = AppState::new(dir);
+    let c = Connection {
+        id: "rds-noeval".into(),
+        name: "rds".into(),
+        kind: DbKind::Redis,
+        env: Env::Local,
+        host: "127.0.0.1".into(),
+        port,
+        user: "datum_noeval".into(),
+        database: "12".into(),
+        plaintext_password: None,
+        file_path: None,
+        ssl_mode: SslMode::Disable,
+        mcp_access: Default::default(),
+        ssh: None,
+    };
+    commands::save_connection(&st, c, Some("x".into())).unwrap();
+    service::connect(&st, &DbKind::Redis, "rds-noeval").await.unwrap();
+    assert!(service::redis_exec(&st, "rds-noeval", "EVAL \"return 1\" 0").await.is_err(), "EVAL 应被 ACL 拒绝");
+    service::redis_exec(&st, "rds-noeval", "RPUSH l x y x").await.unwrap();
+    let ed = |json: &str| serde_json::from_str::<KeyEdit>(json).unwrap();
+    service::redis_edit(&st, "rds-noeval", None, "l", &ed(r#"{"op":"listDel","index":2,"old":"x"}"#)).await.unwrap();
+    service::redis_edit(&st, "rds-noeval", None, "l", &ed(r#"{"op":"listSet","index":1,"old":"y","value":"q"}"#)).await.unwrap();
+    assert!(service::redis_edit(&st, "rds-noeval", None, "l", &ed(r#"{"op":"listSet","index":1,"old":"y","value":"z"}"#)).await.is_err());
+    assert_eq!(service::redis_exec(&st, "rds-noeval", "LRANGE l 0 -1").await.unwrap(), "x\nq");
+    service::redis_exec(&st, "rds-noeval", "SET s a EX 500").await.unwrap();
+    service::redis_edit(&st, "rds-noeval", None, "s", &ed(r#"{"op":"stringSet","old":"a","value":"b"}"#)).await.unwrap();
+    assert!(service::redis_edit(&st, "rds-noeval", None, "s", &ed(r#"{"op":"stringSet","old":"a","value":"c"}"#)).await.is_err());
+    assert!(service::redis_edit(&st, "rds-noeval", None, "gone", &ed(r#"{"op":"stringSet","old":"a","value":"c"}"#)).await.is_err());
+    assert_eq!(service::redis_exec(&st, "rds-noeval", "GET s").await.unwrap(), "b");
+    let ttl: i64 = service::redis_exec(&st, "rds-noeval", "TTL s").await.unwrap().parse().unwrap();
+    assert!(ttl > 400, "TTL 应保留,实际 {ttl}");
+    service::redis_exec(&admin, "rds-acl", "ACL DELUSER datum_noeval").await.unwrap();
 }

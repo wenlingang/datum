@@ -110,14 +110,18 @@ async fn metadata_does_not_wait_for_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
-async fn session_reconnects_after_being_killed() {
+async fn killed_session_works_after_reconnect() {
     let st = state();
     let id = connect(&st).await;
     let thread = scalar(&st, &id, "SELECT CONNECTION_ID()").await;
-    // 从别的连接把会话杀掉:下一条语句报错,再下一条用新会话
+    // 从别的连接把会话杀掉:语句一直报「连接已断开」(不悄悄换会话),重新连接后用新会话
     let other = connect(&st).await;
     service::query_meta(&st, &MY, &other, &format!("KILL {thread}"), None).await.unwrap();
-    let _ = service::query(&st, &MY, &id, "SELECT 1", None).await;
+    for _ in 0..2 {
+        let e = service::query(&st, &MY, &id, "SELECT 1", None).await.unwrap_err();
+        assert_eq!(e.kind, datum_core::error::ErrorKind::ConnectionLost);
+    }
+    service::connect(&st, &MY, &id).await.unwrap();
     assert_eq!(scalar(&st, &id, "SELECT 1").await, "1");
     assert_ne!(scalar(&st, &id, "SELECT CONNECTION_ID()").await, thread);
 }
@@ -169,12 +173,11 @@ async fn cell_edit_binds_values() {
     exec(&st, &id, &format!("INSERT INTO {t} VALUES (9007199254740992, 'x'), (9007199254740993, 'y'), (1, 'z')")).await;
     let edit = CellEdit {
         table: t.clone(),
-        pk_col: "id".into(),
-        pk_value: "9007199254740993".into(),
+        pk: vec![("id".into(), "9007199254740993".into())],
         column: "v".into(),
-        new_value: r"a\b'c".into(),
+        new_value: Some(r"a\b'c".into()),
     };
-    let del = RowDelete { table: t.clone(), pk_col: "id".into(), pk_value: "1".into() };
+    let del = RowDelete { table: t.clone(), pk: vec![("id".into(), "1".into())] };
     let n = service::commit_edits(&st, &MY, &id, vec![edit], vec![del]).await;
     assert_eq!(n.unwrap(), 2);
     assert_eq!(scalar(&st, &id, &format!("SELECT v FROM {t} WHERE id = 9007199254740993")).await, r"a\b'c");

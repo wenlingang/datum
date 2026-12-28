@@ -269,11 +269,17 @@ async fn load_metas(state: &AppState, kind: &DbKind, id: &str, shape: &Shape) ->
         if out.contains_key(&key) || (t.schema.is_none() && shape.ctes.iter().any(|c| c.eq_ignore_ascii_case(&t.name))) {
             continue;
         }
-        // 表结构只按默认 schema / 当前库取;别的 schema 的表不给候选
-        if t.schema.as_deref().is_some_and(|s| !(*kind == DbKind::Pg && s.eq_ignore_ascii_case("public")) && !(*kind == DbKind::Sqlite && s.eq_ignore_ascii_case("main"))) {
-            continue;
-        }
-        let Ok(detail) = service::table_detail(state, kind, id, &t.name).await else { continue };
+        // PG 写了 schema 就按它取;其余方言只取当前库(SQLite 的 main),别的库的表不给候选
+        let detail = match (kind, t.schema.as_deref()) {
+            // 不带引号的 schema 在 PG 里会折成小写;分析器保留原样大小写,所以原样取不到时再按小写取
+            (DbKind::Pg, Some(s)) => match crate::pg::browse::table_detail_in(&state.pg_pool, id, Some(s), &t.name).await {
+                Err(_) if s != s.to_lowercase() => crate::pg::browse::table_detail_in(&state.pg_pool, id, Some(&s.to_lowercase()), &t.name).await,
+                r => r,
+            },
+            (_, Some(s)) if !(*kind == DbKind::Sqlite && s.eq_ignore_ascii_case("main")) => continue,
+            _ => service::table_detail(state, kind, id, &t.name).await,
+        };
+        let Ok(detail) = detail else { continue };
         if detail.columns.is_empty() {
             continue;
         }

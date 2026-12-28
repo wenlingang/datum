@@ -37,10 +37,7 @@ fn truthy(r: &[Option<String>], i: usize) -> bool {
     matches!(cell(r, i).as_str(), "t" | "true" | "1" | "YES" | "yes")
 }
 
-/// PG:表名 → `'public."t"'::regclass`。
-fn regclass(table: &str) -> String {
-    format!("{}::regclass", literal(&format!("public.\"{}\"", table.replace('"', "\"\"")), Dialect::Pg))
-}
+use crate::pg::browse::regclass;
 
 fn not_found(table: &str) -> AppError {
     AppError::new(ErrorKind::NotFound, t!("core.transfer.table_not_found", table = table))
@@ -67,8 +64,8 @@ async fn read_pg(s: &mut Session, table: &str) -> AppResult<SrcTable> {
     // 表不存在时 regclass 转换会报错:先确认存在
     let exists = s
         .scalar(&format!(
-            "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = {}",
-            literal(table, Dialect::Pg)
+            "SELECT count(*) FROM pg_class WHERE oid = to_regclass({}) AND relkind IN ('r', 'p')",
+            literal(&crate::sql::build::ident(table, Dialect::Pg), Dialect::Pg)
         ))
         .await?;
     if exists.as_deref() == Some("0") {
@@ -358,7 +355,7 @@ pub async fn read_fks(s: &mut Session) -> AppResult<BTreeMap<String, Vec<Fk>>> {
 pub async fn list_tables(s: &mut Session) -> AppResult<Vec<String>> {
     let sql = match s.dialect() {
         Dialect::Pg => "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
+             WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
         Dialect::Mysql => "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
         Dialect::Sqlite => "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')",
     };

@@ -185,6 +185,17 @@ export function ToolCard(props: {
           accessibilityState={{ expanded: open() }}
           onPress={() => toggled.set(!open())}
           accessibilityLabel={h().title}
+          // 名字之后读出参数与结果(运行中 / 失败 / 摘要)
+          accessibilityDescription={[
+            h().detail,
+            props.step.state === "running"
+              ? t("chat.tool_running")
+              : props.step.state === "error"
+                ? t("chat.tool_failed")
+                : props.step.summary,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
         >
           <View class="h-6 w-6 items-center justify-center rounded-(--radius) border border-border bg-raised">
             <Icon name={h().icon} size={12} color="foreground" />

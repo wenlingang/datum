@@ -17,6 +17,6 @@ mountChat({
   // DROP TABLE:表中现有 7 行
   impact: (sql) =>
     sql.toUpperCase().includes("DROP")
-      ? { count: 7, wholeTable: true, columns: ["id"], rows: [["1"], ["2"]] }
+      ? { count: 7, wholeTable: true, columns: ["id"], rows: [["1"], ["2"]], tables: [] }
       : null,
 });

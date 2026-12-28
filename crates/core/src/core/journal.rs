@@ -66,6 +66,10 @@ pub struct UndoSnapshot {
     pub primary_key: Vec<String>,
     /// 每行的主键值(SQL 字面量),与 primary_key 对应
     pub keys: Vec<Vec<String>>,
+    /// UPDATE:执行后这些行的指纹(整行取值的哈希,顺序无关);撤销前比对,发现执行后又被改过的行。
+    /// 空表示没抓到(旧记录、执行后重查失败)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 /// 记录里的撤销数据:反向语句(按执行顺序)+ 快照。
@@ -75,6 +79,10 @@ pub struct UndoData {
     pub statements: Vec<String>,
     pub rows: usize,
     pub snapshots: Vec<UndoSnapshot>,
+    /// 执行后的指纹是在辅助会话上读的(MCP);撤销前核对要在同一种会话上读,
+    /// 否则时区、日期格式等会话设置不同,同样的值会渲染成不同的文本
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after_meta: bool,
 }
 
 /// 一条写操作记录。字段缺失时按默认值读(旧版本 / 手改过的文件不至于整行作废)。
@@ -234,11 +242,11 @@ fn tables_of(e: &JournalEntry) -> Vec<String> {
     let norm = |t: &str| crate::sql::impact::unquote(t.rsplit('.').next().unwrap_or(t)).to_lowercase();
     let mut out: Vec<String> = e.undo.iter().flat_map(|u| u.snapshots.iter().map(|s| norm(&s.table))).collect();
     if out.is_empty() {
-        for stmt in crate::sql::stmt::statements(&e.sql) {
-            for d in [crate::sql::Dialect::Pg, crate::sql::Dialect::Mysql] {
-                if let Some(q) = crate::sql::impact::impact_query(&stmt, d) {
-                    out.push(norm(&q.table));
-                    break;
+        // 记录里没有数据库类型:两种写法各认一遍(只用来提示,多认不碍事)
+        for d in [crate::sql::Dialect::Pg, crate::sql::Dialect::Mysql] {
+            for stmt in crate::sql::stmt::statements(&e.sql, d) {
+                if let Some(qs) = crate::sql::impact::impact_queries(&stmt, d) {
+                    out.extend(qs.iter().map(|q| norm(&q.table)));
                 }
             }
         }
@@ -332,9 +340,9 @@ impl Journal {
     }
 
     /// 被撤销的记录 id → 撤销它的记录 id。
-    fn undone_map(all: &[JournalEntry]) -> std::collections::HashMap<String, String> {
+    fn undone_map<'a>(all: impl Iterator<Item = &'a JournalEntry>) -> std::collections::HashMap<String, String> {
         let mut m = std::collections::HashMap::new();
-        for e in all.iter().filter(|e| e.ok) {
+        for e in all.filter(|e| e.ok) {
             for id in &e.undoes {
                 m.entry(id.clone()).or_insert_with(|| e.id.clone());
             }
@@ -344,64 +352,68 @@ impl Journal {
 
     /// 列表(最新在前),按筛选条件。
     pub fn list(&self, conn_id: &str, filter: &JournalFilter) -> Vec<JournalSummary> {
-        let all = self.read_all(conn_id);
-        let undone = Self::undone_map(&all);
         let cutoff = self.cutoff();
         let limit = filter.limit.unwrap_or(MAX_LIST).min(MAX_LIST);
-        all.iter()
-            .rev()
-            .filter(|e| e.ts >= cutoff && filter.matches(e))
-            .take(limit)
-            .map(|e| JournalSummary {
-                id: e.id.clone(),
-                ts: e.ts,
-                conn_id: e.conn_id.clone(),
-                conn_name: e.conn_name.clone(),
-                env: e.env.clone(),
-                kind: e.kind.clone(),
-                database: e.database.clone(),
-                source: e.source.clone(),
-                batch: e.batch.clone(),
-                sql: head(&e.sql, LIST_SQL_BYTES),
-                truncated: e.truncated,
-                affected: e.affected,
-                ok: e.ok,
-                error: e.error.clone(),
-                elapsed_ms: e.elapsed_ms,
-                undo_rows: e.undo.as_ref().map(|u| u.rows),
-                undo_reason: e.undo_reason.clone(),
-                undoes: e.undoes.clone(),
-                undone_by: undone.get(&e.id).cloned(),
-                previous_session: e.session != session_id(),
-            })
-            .collect()
+        with_index(&self.path(conn_id), |all| {
+            let undone = Self::undone_map(all.iter().map(|x| &x.entry));
+            all.iter()
+                .rev()
+                .filter(|x| x.entry.ts >= cutoff && filter.matches(&x.entry))
+                .take(limit)
+                .map(|Indexed { entry: e, undo_rows, .. }| JournalSummary {
+                    id: e.id.clone(),
+                    ts: e.ts,
+                    conn_id: e.conn_id.clone(),
+                    conn_name: e.conn_name.clone(),
+                    env: e.env.clone(),
+                    kind: e.kind.clone(),
+                    database: e.database.clone(),
+                    source: e.source.clone(),
+                    batch: e.batch.clone(),
+                    sql: head(&e.sql, LIST_SQL_BYTES),
+                    truncated: e.truncated,
+                    affected: e.affected,
+                    ok: e.ok,
+                    error: e.error.clone(),
+                    elapsed_ms: e.elapsed_ms,
+                    undo_rows: *undo_rows,
+                    undo_reason: e.undo_reason.clone(),
+                    undoes: e.undoes.clone(),
+                    undone_by: undone.get(&e.id).cloned(),
+                    previous_session: e.session != session_id(),
+                })
+                .collect()
+        })
     }
 
-    /// 单条完整记录。
+    /// 单条完整记录(撤销数据只从文件里读这一行)。
     pub fn get(&self, conn_id: &str, id: &str) -> Option<JournalDetail> {
-        let all = self.read_all(conn_id);
-        let pos = all.iter().position(|e| e.id == id)?;
-        let entry = all[pos].clone();
-        let undone_by = Self::undone_map(&all).get(id).cloned();
-        let tables = tables_of(&entry);
-        let later_writes = all[pos + 1..]
-            .iter()
-            .filter(|e| e.ok && !e.undoes.iter().any(|u| u == id))
-            .filter(|e| tables_of(e).iter().any(|t| tables.contains(t)))
-            .count();
-        let previous_session = entry.session != session_id();
-        Some(JournalDetail { entry, undone_by, previous_session, later_writes })
+        let path = self.path(conn_id);
+        with_index(&path, |all| {
+            let pos = all.iter().position(|x| x.entry.id == id)?;
+            let entry = all[pos].read_full(&path)?;
+            let undone_by = Self::undone_map(all.iter().map(|x| &x.entry)).get(id).cloned();
+            let tables = all[pos].tables();
+            let later_writes = all[pos + 1..]
+                .iter()
+                .filter(|x| x.entry.ok && !x.entry.undoes.iter().any(|u| u == id))
+                .filter(|x| x.tables().iter().any(|t| tables.contains(t)))
+                .count();
+            let previous_session = entry.session != session_id();
+            Some(JournalDetail { entry, undone_by, previous_session, later_writes })
+        })
     }
 
     /// 还能撤销的记录:id → 会恢复的行数(查询历史重启后靠它恢复「撤销」按钮)。
     pub fn undoable(&self, conn_id: &str) -> Vec<(String, usize)> {
-        let all = self.read_all(conn_id);
-        let undone = Self::undone_map(&all);
         let cutoff = self.cutoff();
-        all.iter()
-            .filter(|e| e.ok && e.ts >= cutoff && !undone.contains_key(&e.id))
-            .filter_map(|e| e.undo.as_ref().map(|u| (e.id.clone(), u.rows)))
-            .collect()
+        with_index(&self.path(conn_id), |all| {
+            let undone = Self::undone_map(all.iter().map(|x| &x.entry));
+            all.iter()
+                .filter(|x| x.entry.ok && x.entry.ts >= cutoff && !undone.contains_key(&x.entry.id))
+                .filter_map(|x| x.undo_rows.map(|rows| (x.entry.id.clone(), rows)))
+                .collect()
+        })
     }
 
     /// 删掉一个连接的写日志(删除连接、清空写日志)。
@@ -451,7 +463,7 @@ impl Journal {
     /// 导出(按筛选):`md` 变更记录 / `csv`。
     pub fn export(&self, conn_id: &str, filter: &JournalFilter, format: &str) -> String {
         let all = self.read_all(conn_id);
-        let undone = Self::undone_map(&all);
+        let undone = Self::undone_map(all.iter());
         let cutoff = self.cutoff();
         let rows: Vec<&JournalEntry> = all.iter().filter(|e| e.ts >= cutoff && filter.matches(e)).collect();
         let time = |ts: i64| {
@@ -471,6 +483,8 @@ impl Journal {
         if format == "csv" {
             let mut w = csv::WriterBuilder::new().from_writer(vec![]);
             let _ = w.write_record(["time", "connection", "env", "database", "source", "status", "affected", "elapsed_ms", "sql", "error"]);
+            let guard = crate::grid::csv_formula_guard();
+            let cell = |v: String| if guard { crate::grid::csv_guarded(&v).into_owned() } else { v };
             for e in rows {
                 let _ = w.write_record([
                     time(e.ts),
@@ -483,7 +497,7 @@ impl Journal {
                     e.elapsed_ms.to_string(),
                     e.sql.clone(),
                     e.error.clone().unwrap_or_default(),
-                ]);
+                ].map(cell));
             }
             return String::from_utf8(w.into_inner().unwrap_or_default()).unwrap_or_default();
         }
@@ -571,6 +585,100 @@ fn read_entries(path: &Path) -> Vec<JournalEntry> {
         .collect()
 }
 
+/// 内存里的一条记录:不带撤销数据(可能有几 MB),要用时按位置回文件读那一行。
+struct Indexed {
+    offset: u64,
+    len: usize,
+    entry: JournalEntry,
+    undo_rows: Option<usize>,
+    /// 撤销快照里的表名;没有快照时要从语句里认,用到才算
+    snapshot_tables: Vec<UndoSnapshot>,
+    tables: std::cell::OnceCell<Vec<String>>,
+}
+
+impl Indexed {
+    fn new(offset: u64, line: &[u8]) -> Option<Self> {
+        let mut entry = serde_json::from_slice::<JournalEntry>(line).ok().filter(|e| !e.id.is_empty())?;
+        let undo = entry.undo.take();
+        let undo_rows = undo.as_ref().map(|u| u.rows);
+        let snapshot_tables = undo
+            .into_iter()
+            .flat_map(|u| u.snapshots)
+            .map(|s| UndoSnapshot { table: s.table, ..Default::default() })
+            .collect();
+        Some(Self { offset, len: line.len(), entry, undo_rows, snapshot_tables, tables: Default::default() })
+    }
+
+    fn tables(&self) -> &[String] {
+        self.tables.get_or_init(|| {
+            let undo = UndoData { snapshots: self.snapshot_tables.clone(), ..Default::default() };
+            tables_of(&JournalEntry { sql: self.entry.sql.clone(), undo: Some(undo), ..Default::default() })
+        })
+    }
+
+    fn read_full(&self, path: &Path) -> Option<JournalEntry> {
+        let mut f = std::fs::File::open(path).ok()?;
+        f.seek(SeekFrom::Start(self.offset)).ok()?;
+        let mut line = vec![0; self.len];
+        f.read_exact(&mut line).ok()?;
+        serde_json::from_slice::<JournalEntry>(&line).ok().filter(|e| e.id == self.entry.id)
+    }
+}
+
+/// 最近看的那个连接的记录:文件只追加,之后只解析新增的部分。
+struct Index {
+    path: PathBuf,
+    /// 已解析到的位置
+    len: u64,
+    /// 这个位置之前的一小段原文:对不上说明文件被重写过(整理、清空后重建),从头解析
+    tail: Vec<u8>,
+    items: Vec<Indexed>,
+}
+
+const INDEX_TAIL: usize = 256;
+static INDEX: std::sync::Mutex<Option<Index>> = std::sync::Mutex::new(None);
+
+impl Index {
+    fn load(path: &Path) -> Self {
+        let mut index = Self { path: path.to_path_buf(), len: 0, tail: vec![], items: vec![] };
+        index.refresh();
+        index
+    }
+
+    /// 读入新增的行;文件被重写过(或读不了)返回 false。
+    fn refresh(&mut self) -> bool {
+        let from = self.len - self.tail.len() as u64;
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(&self.path)
+            .and_then(|mut f| f.seek(SeekFrom::Start(from)).and_then(|_| f.read_to_end(&mut bytes)));
+        if read.is_err() || !bytes.starts_with(&self.tail) {
+            return false;
+        }
+        let mut pos = self.tail.len();
+        let mut parsed = pos;
+        while pos < bytes.len() {
+            let end = bytes[pos..].iter().position(|b| *b == b'\n').map(|n| pos + n);
+            let item = Indexed::new(from + pos as u64, &bytes[pos..end.unwrap_or(bytes.len())]);
+            // 末尾没有换行的半行:完整就收下,不完整留到下次再看
+            if end.is_some() || item.is_some() {
+                parsed = end.map_or(bytes.len(), |e| e + 1);
+            }
+            self.items.extend(item);
+            pos = end.map_or(bytes.len(), |e| e + 1);
+        }
+        self.len = from + parsed as u64;
+        self.tail = bytes[parsed.saturating_sub(INDEX_TAIL)..parsed].to_vec();
+        true
+    }
+}
+
+fn with_index<R>(path: &Path, f: impl FnOnce(&[Indexed]) -> R) -> R {
+    let mut cached = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    let current = cached.take().filter(|i| i.path == path).and_then(|mut i| i.refresh().then_some(i));
+    let index = cached.insert(current.unwrap_or_else(|| Index::load(path)));
+    f(&index.items)
+}
+
 /// 第一条记录的时间(只读第一行)。
 fn first_ts(path: &Path) -> Option<i64> {
     use std::io::BufRead;
@@ -614,6 +722,51 @@ fn compact(path: &Path, cutoff: i64, target: u64) -> AppResult<()> {
 mod tests {
     use super::*;
 
+    /// 缓存的索引与从头解析的结果一致:追加、半行、整理重写、清空后重建、切换连接。
+    #[test]
+    fn cached_index_matches_fresh_parse() {
+        let (dir, j) = temp("index");
+        let check = |conn: &str| {
+            let fresh: Vec<JournalEntry> = j.read_all(conn);
+            with_index(&j.path(conn), |items| {
+                assert_eq!(items.len(), fresh.len());
+                for (x, e) in items.iter().zip(&fresh) {
+                    assert_eq!(x.read_full(&j.path(conn)).as_ref(), Some(e));
+                    assert_eq!(x.undo_rows, e.undo.as_ref().map(|u| u.rows));
+                    assert_eq!(x.tables(), tables_of(e));
+                }
+            });
+        };
+        check("c1");
+        for i in 0..5 {
+            j.append(entry("c1", &format!("UPDATE 表{i} SET a = {i} WHERE id = 1"))).unwrap();
+            j.append(JournalEntry { undo: Some(undo_data(i)), ..entry("c1", "DELETE FROM t WHERE id = 1") }).unwrap();
+            check("c1");
+        }
+        let raw = |bytes: &[u8]| {
+            std::fs::OpenOptions::new().append(true).open(j.path("c1")).unwrap().write_all(bytes).unwrap();
+        };
+        raw(br#"{"id":"half","ts":1,"sql":"UPDA"#);
+        check("c1");
+        j.append(entry("c1", "DELETE FROM u")).unwrap();
+        check("c1");
+        let mut whole = serde_json::to_vec(&JournalEntry { id: "whole".into(), ..entry("c1", "DELETE FROM v") }).unwrap();
+        raw(&whole);
+        check("c1");
+        whole.clear();
+        j.append(entry("c1", "DELETE FROM w")).unwrap();
+        check("c1");
+        j.append(entry("c2", "DELETE FROM other")).unwrap();
+        check("c2");
+        compact(&j.path("c1"), 0, 900).unwrap();
+        check("c1");
+        j.clear("c1").unwrap();
+        check("c1");
+        j.append(entry("c1", "DELETE FROM again")).unwrap();
+        check("c1");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     fn temp(tag: &str) -> (PathBuf, Journal) {
         let dir = std::env::temp_dir().join(format!("datum-journal-{tag}-{}", uuid::Uuid::new_v4()));
         (dir.clone(), Journal::new(&dir))
@@ -638,6 +791,7 @@ mod tests {
             statements: vec!["UPDATE t SET a = '1' WHERE id = 1".into()],
             rows,
             snapshots: vec![UndoSnapshot { table: "t".into(), columns: vec!["id".into(), "a".into()], total: rows, ..Default::default() }],
+            ..Default::default()
         }
     }
 

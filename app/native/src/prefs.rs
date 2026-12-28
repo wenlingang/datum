@@ -27,6 +27,8 @@ struct PrefsData {
     keymap: BTreeMap<String, Option<String>>,
     /// 用户选择跳过的版本号(只屏蔽这一个版本的提示);None 为没有跳过。
     skipped_update: Option<String>,
+    /// 导出 / 复制 CSV 时防止表格软件执行公式(以 = + - @ 开头的文本前加单引号);默认关闭
+    csv_formula_guard: bool,
 }
 
 impl Default for PrefsData {
@@ -41,6 +43,7 @@ impl Default for PrefsData {
             ai_input_height: 44.,
             keymap: BTreeMap::new(),
             skipped_update: None,
+            csv_formula_guard: false,
         }
     }
 }
@@ -64,6 +67,7 @@ impl Prefs {
         if !(1..=MAX_ROWS_CEILING).contains(&p.max_rows) {
             p.max_rows = DEFAULT_MAX_ROWS;
         }
+        datum_core::grid::set_csv_formula_guard(p.csv_formula_guard);
         serde_json::to_value(p).unwrap_or(JsonValue::Null)
     }
 
@@ -72,6 +76,7 @@ impl Prefs {
         let Ok(p) = serde_json::from_value::<PrefsData>(prefs) else {
             return;
         };
+        datum_core::grid::set_csv_formula_guard(p.csv_formula_guard);
         if let Ok(json) = serde_json::to_vec_pretty(&p) {
             let file = path();
             if let Some(dir) = file.parent() {

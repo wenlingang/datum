@@ -1,6 +1,7 @@
 use crate::error::AppResult;
 use crate::pg::client::PgPool;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,12 +44,30 @@ pub async fn list_databases(pool: &PgPool, id: &str) -> AppResult<Vec<String>> {
         .collect())
 }
 
-/// 列出 public schema 下的表名。
+/// 表名的 regclass 表达式。不带 schema 时按 search_path 解析,和打开、编辑表时不带 schema 的 SQL 指向同一张表。
+pub fn regclass(table: &str) -> String {
+    regclass_in(None, table)
+}
+
+/// 同 [`regclass`],显式给了 schema 时就用它。
+pub fn regclass_in(schema: Option<&str>, table: &str) -> String {
+    use crate::sql::{Dialect, build};
+    let name = match schema {
+        Some(s) => format!("{}.{}", build::ident(s, Dialect::Pg), build::ident(table, Dialect::Pg)),
+        None => build::ident(table, Dialect::Pg),
+    };
+    format!("{}::regclass", build::literal(&name, Dialect::Pg))
+}
+
+/// 列出 search_path 上可见的表:和不带 schema 的 SQL 能直接访问的范围一致(默认就是 public;
+/// 同名表只取 search_path 里靠前的那张)。系统 schema 和临时表不列。
 pub async fn list_tables(pool: &PgPool, id: &str) -> AppResult<Vec<String>> {
     let r = pool
         .query_meta(
             id,
-            "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename",
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid) \
+             AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' ORDER BY c.relname",
             None,
         )
         .await?;
@@ -65,58 +84,88 @@ fn truthy(cell: Option<&Option<String>>) -> bool {
 
 /// 表详情:列定义(名/类型/默认值/注释/非空/主键) + 索引(名/列/主键/唯一)。
 pub async fn table_detail(pool: &PgPool, id: &str, table: &str) -> AppResult<TableDetail> {
-    // 表名里的单引号也要转义,否则带 ' 的表打不开(也不能让表名拼出别的 SQL)
-    let reg = format!(
-        "{}::regclass",
-        crate::sql::build::literal(&format!("public.\"{}\"", table.replace('"', "\"\"")), crate::sql::Dialect::Pg)
-    );
+    table_detail_in(pool, id, None, table).await
+}
 
-    let cols_sql = format!(
+/// 同 [`table_detail`],可显式指定 schema。
+pub async fn table_detail_in(pool: &PgPool, id: &str, schema: Option<&str>, table: &str) -> AppResult<TableDetail> {
+    let reg = regclass_in(schema, table);
+    let cr = pool.query_meta(id, &columns_sql("''", &format!("a.attrelid={reg}")), None).await?;
+    let ir = pool.query_meta(id, &indexes_sql("''", &format!("ix.indrelid={reg}")), None).await?;
+    Ok(TableDetail {
+        columns: cr.rows.iter().map(|r| column_info(r)).collect(),
+        indexes: ir.rows.iter().map(|r| index_info(r)).collect(),
+    })
+}
+
+/// [`list_tables`] 列出的全部表的结构,两条查询取回(结构对比用:逐表取在远程库上要几千次往返)。
+pub async fn all_table_details(pool: &PgPool, id: &str) -> AppResult<BTreeMap<String, TableDetail>> {
+    let tables = "(SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                  WHERE c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid) \
+                  AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema')";
+    let name = |oid: &str| format!("(SELECT t.relname FROM pg_class t WHERE t.oid = {oid})");
+    let cr = pool.query_meta(id, &columns_sql(&name("a.attrelid"), &format!("a.attrelid IN {tables}")), None).await?;
+    let ir = pool.query_meta(id, &indexes_sql(&name("ix.indrelid"), &format!("ix.indrelid IN {tables}")), None).await?;
+    let mut out: BTreeMap<String, TableDetail> = BTreeMap::new();
+    let of = |r: &[Option<String>]| r.last().cloned().flatten().unwrap_or_default();
+    for r in &cr.rows {
+        out.entry(of(r)).or_insert_with(|| TableDetail { columns: vec![], indexes: vec![] }).columns.push(column_info(r));
+    }
+    for r in &ir.rows {
+        if let Some(d) = out.get_mut(&of(r)) {
+            d.indexes.push(index_info(r));
+        }
+    }
+    Ok(out)
+}
+
+/// 列查询:`filter` 限定 `a.attrelid`,`table` 是附在最后一列的表名表达式。
+fn columns_sql(table: &str, filter: &str) -> String {
+    format!(
         "SELECT a.attname, format_type(a.atttypid, a.atttypmod), \
          pg_get_expr(d.adbin, d.adrelid), a.attnotnull, \
-         col_description(a.attrelid, a.attnum), COALESCE(i.indisprimary, false) \
+         col_description(a.attrelid, a.attnum), COALESCE(i.indisprimary, false), {table} \
          FROM pg_attribute a \
          LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum \
          LEFT JOIN pg_index i ON i.indrelid=a.attrelid AND a.attnum=ANY(i.indkey) AND i.indisprimary \
-         WHERE a.attrelid={reg} AND a.attnum>0 AND NOT a.attisdropped \
-         ORDER BY a.attnum");
-    let cr = pool.query_meta(id, &cols_sql, None).await?;
-    let columns = cr
-        .rows
-        .into_iter()
-        .map(|r| ColumnInfo {
-            name: r.first().cloned().flatten().unwrap_or_default(),
-            data_type: r.get(1).cloned().flatten().unwrap_or_default(),
-            default: r.get(2).cloned().flatten(),
-            not_null: truthy(r.get(3)),
-            comment: r.get(4).cloned().flatten(),
-            is_pk: truthy(r.get(5)),
-        })
-        .collect();
+         WHERE {filter} AND a.attnum>0 AND NOT a.attisdropped \
+         ORDER BY a.attrelid, a.attnum"
+    )
+}
 
-    let idx_sql = format!(
+fn column_info(r: &[Option<String>]) -> ColumnInfo {
+    ColumnInfo {
+        name: r.first().cloned().flatten().unwrap_or_default(),
+        data_type: r.get(1).cloned().flatten().unwrap_or_default(),
+        default: r.get(2).cloned().flatten(),
+        not_null: truthy(r.get(3)),
+        comment: r.get(4).cloned().flatten(),
+        is_pk: truthy(r.get(5)),
+    }
+}
+
+/// 索引查询:`filter` 限定 `ix.indrelid`,`table` 同 [`columns_sql`]。
+fn indexes_sql(table: &str, filter: &str) -> String {
+    format!(
         "SELECT i.relname, ix.indisprimary, ix.indisunique, \
-         array_to_string(array_agg(a.attname ORDER BY k.ord), ', ') \
+         array_to_string(array_agg(a.attname ORDER BY k.ord), ', '), {table} \
          FROM pg_index ix \
          JOIN pg_class i ON i.oid=ix.indexrelid \
          CROSS JOIN LATERAL unnest(string_to_array(ix.indkey::text, ' ')::int[]) WITH ORDINALITY AS k(attnum, ord) \
          JOIN pg_attribute a ON a.attrelid=ix.indrelid AND a.attnum=k.attnum \
-         WHERE ix.indrelid={reg} \
-         GROUP BY i.relname, ix.indisprimary, ix.indisunique \
-         ORDER BY ix.indisprimary DESC, i.relname");
-    let ir = pool.query_meta(id, &idx_sql, None).await?;
-    let indexes = ir
-        .rows
-        .into_iter()
-        .map(|r| IndexInfo {
-            name: r.first().cloned().flatten().unwrap_or_default(),
-            is_primary: truthy(r.get(1)),
-            is_unique: truthy(r.get(2)),
-            columns: r.get(3).cloned().flatten().unwrap_or_default(),
-        })
-        .collect();
+         WHERE {filter} \
+         GROUP BY ix.indrelid, i.relname, ix.indisprimary, ix.indisunique \
+         ORDER BY ix.indrelid, ix.indisprimary DESC, i.relname"
+    )
+}
 
-    Ok(TableDetail { columns, indexes })
+fn index_info(r: &[Option<String>]) -> IndexInfo {
+    IndexInfo {
+        name: r.first().cloned().flatten().unwrap_or_default(),
+        is_primary: truthy(r.get(1)),
+        is_unique: truthy(r.get(2)),
+        columns: r.get(3).cloned().flatten().unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]

@@ -407,7 +407,7 @@ function ConfirmRun(props: { gate: Gate | null; connName: string; onClose: () =>
   );
 }
 
-export function RedisLua(props: { m: LuaModel }) {
+export function RedisLua(props: { m: LuaModel; focusEditor?: boolean }) {
   const m = props.m;
   const conn = () => conns.get(m.connId);
   const prod = () => conn()?.env === "prod";
@@ -491,7 +491,7 @@ export function RedisLua(props: { m: LuaModel }) {
                   defaultValue={text.defaultValue}
                   language="lua"
                   placeholder={t("rlua.placeholder")}
-                  autoFocus
+                  autoFocus={props.focusEditor ?? true}
                   lineNumbers
                   softWrap={false}
                   fontSize={13}

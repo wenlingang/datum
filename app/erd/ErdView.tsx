@@ -14,7 +14,7 @@ import { errorText, shell } from "../lib/native";
 import { conns } from "../store/conns";
 import { toast } from "../store/toast";
 import { openTable } from "../tab";
-import { Toggle, ToggleGroup, Toolbar as NshToolbar } from "nsh/base";
+import { Button, Toggle, ToggleGroup, Toolbar as NshToolbar } from "nsh/base";
 import { Btn, color, Icon, IconButton, tip, ToggleBtn, SearchField, EmptyState } from "../ui/kit";
 import { FS } from "../ui/text";
 import { renderPng } from "./export";
@@ -277,10 +277,19 @@ function Board(props: { m: ErdModel }) {
 /** 加载中 / 失败 / 空库的居中提示。 */
 function Overlay(props: { m: ErdModel }) {
   const m = props.m;
+  // 空库:加载完成、没出错、一张表都没有(只剩点阵画布时说清楚是「库里没有表」)
+  const emptyDb = () => m.schema() !== null && !m.loading() && !m.error() && !m.focus() && !m.graph().nodes.length;
   return (
-    <If when={m.error() || (m.loading() && !m.graph().nodes.length)}>
+    <If when={m.error() || (m.loading() && !m.graph().nodes.length) || emptyDb()}>
       <View class="absolute inset-0 items-center justify-center gap-3 p-6">
-        <If when={m.error()} else={<Icon name="loader-circle" size={24} color="fg-faint" />}>
+        <If
+          when={m.error()}
+          else={
+            <If when={emptyDb()} else={<Icon name="loader-circle" size={24} color="fg-faint" />}>
+              <EmptyState testID="erd-empty" class="" icon="network" title={t("erd.empty_db")} />
+            </If>
+          }
+        >
           {(e) => (
             <EmptyState class="" icon="circle-alert" iconColor="destructive" title={t("erd.load_failed", { error: e() })}>
               <Btn small variant="outline" icon="refresh-cw" label={t("erd.retry")} onPress={() => void load(m)} class="mt-1" />
@@ -340,7 +349,7 @@ function Minimap(props: { m: ErdModel; grab: () => void }) {
     <If when={m.minimap() && !m.error() && m.graph().nodes.length > 0}>
       <View
         testID="erd-minimap"
-        class="absolute bottom-3 left-3 overflow-hidden rounded-(--radius) border border-border bg-panel shadow-sm"
+        class="absolute bottom-12 right-3 overflow-hidden rounded-(--radius) border border-border bg-panel shadow-sm"
         style={{ width: MINIMAP_W, height: MINIMAP_H, opacity: 0.92 }}
         onPress={() => {}}
         onTouchStart={(e) => {
@@ -606,9 +615,15 @@ function NodeHeader(props: { m: ErdModel; node: () => ErdNode; z: () => number }
         {n().table}
       </Text>
       <If when={!n().isFocus}>
-        <View testID={`erd-focus:${n().table}`} onPress={() => setFocus(props.m, n().table)} hitSlop={4}>
+        <Button
+          testID={`erd-focus:${n().table}`}
+          onPress={() => setFocus(props.m, n().table)}
+          hitSlop={4}
+          accessibilityLabel={t("erd.focus_table", { table: n().table })}
+          tooltip={tip(t("erd.focus_table", { table: n().table }))}
+        >
           <Icon name="crosshair" size={12 * z()} />
-        </View>
+        </Button>
       </If>
     </View>
   );

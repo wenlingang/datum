@@ -28,6 +28,8 @@ export function ModelPicker() {
           role="button"
           testID="ai-model"
           accessibilityLabel={t("chat.switch_model")}
+          // 读屏在「切换模型」之后读出当前模型
+          accessibilityValue={{ text: label() }}
           tooltip={tip(tooltip)}
           class="h-6 flex-row items-center gap-1 rounded-(--radius) px-1.5 hover:bg-list-hover active:bg-secondary-active"
         >

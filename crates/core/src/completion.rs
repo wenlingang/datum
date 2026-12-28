@@ -438,11 +438,11 @@ pub fn sql_completions_in(
         return None;
     }
 
-    let stmt_start = split_statements(text)
+    let stmt_start = split_statements(text, dialect.unwrap_or(Dialect::Pg))
         .into_iter()
         .find(|r| offset <= r.end)
         .map_or(0, |r| r.start);
-    let stmt = current_statement(text, offset);
+    let stmt = current_statement(text, offset, dialect.unwrap_or(Dialect::Pg));
     let stmt_before = &text[stmt_start.min(start)..start];
 
     // 「表.」或「别名.」→ 该表的列
@@ -472,7 +472,12 @@ pub fn sql_completions_in(
         });
     }
 
-    let tail = &stmt_before[stmt_before.len().saturating_sub(40)..];
+    // 取光标前约 40 字节;起点落在多字节字符(中文)中间时往后移到字符边界
+    let mut tail_start = stmt_before.len().saturating_sub(40);
+    while !stmt_before.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = &stmt_before[tail_start..];
     let tail = tail.trim_start_matches(|c: char| !c.is_ascii());
 
     // JOIN 表名之后:按外键给出 ON 条件
@@ -875,7 +880,7 @@ static VALUE_POS: LazyLock<Regex> = LazyLock::new(|| {
 /// 判断光标是否处在某列的取值位置;列需能对应到语句里引用的表(别名 / 表名限定,或在唯一的表里)。
 pub fn value_context(text: &str, offset: usize, columns: &ColumnsByTable) -> Option<ValueContext> {
     let offset = offset.min(text.len());
-    let stmt_start = split_statements(text)
+    let stmt_start = split_statements(text, Dialect::Pg)
         .into_iter()
         .find(|r| offset <= r.end)
         .map_or(0, |r| r.start);
@@ -910,7 +915,7 @@ fn resolve_column(
     col_raw: &str,
     columns: &ColumnsByTable,
 ) -> Option<(String, String)> {
-    let stmt = current_statement(text, offset);
+    let stmt = current_statement(text, offset, Dialect::Pg);
     let refs = table_refs(&stmt, columns);
     let has_col = |t: &str| columns.get(t).and_then(|cs| cs.iter().find(|c| c.name.eq_ignore_ascii_case(col_raw)).map(|c| c.name.clone()));
     match qualifier {
@@ -948,7 +953,7 @@ static JSON_SEG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"->>?\s*(?:'((?
 /// 判断光标是否在 JSON 键名位置;列需能对应到语句里引用的表。是否 JSON 类型由调用方按列类型判断。
 pub fn json_key_context(text: &str, offset: usize, columns: &ColumnsByTable) -> Option<JsonKeyContext> {
     let offset = offset.min(text.len());
-    let stmt_start = split_statements(text)
+    let stmt_start = split_statements(text, Dialect::Pg)
         .into_iter()
         .find(|r| offset <= r.end)
         .map_or(0, |r| r.start);
@@ -1112,6 +1117,18 @@ pub fn redis_completions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 光标前 40 字节的起点落在汉字中间时不能 panic,照常给出补全。
+    #[test]
+    fn multibyte_text_before_cursor_does_not_panic() {
+        let cols: ColumnsByTable =
+            [("t".to_string(), vec![ColumnBrief { name: "code".into(), data_type: "text".into() }])].into_iter().collect();
+        for pad in 0..6 {
+            let text = format!("SELECT '中文中文中文中文中文中文中文中文' AS a{}, co", "x".repeat(pad));
+            let r = sql_completions_in(Some(Dialect::Pg), &text, text.len(), &["t".into()], &cols, &[], true);
+            assert!(r.is_some(), "{text}");
+        }
+    }
     use crate::schema::ColumnBrief;
 
     fn schema() -> (Vec<String>, ColumnsByTable) {

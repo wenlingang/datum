@@ -3,7 +3,7 @@
 // 配置目录里要先放一个 SQLite 文件 test.db(测试连接、保存、导入都只用它)。
 // (TSX 读不到未声明的环境变量,配置目录经原生模块取得。)
 
-import { Db, Journal, Store } from "datum/native";
+import { Db, Grid, Journal, Store } from "datum/native";
 import { describe, expect, open, test } from "nsh/test";
 
 const CONFIG = Store.configDir();
@@ -23,12 +23,20 @@ async function readJson(name: string): Promise<any> {
 }
 
 describe("connection form", () => {
-  test("validates name and SQLite file before saving", async () => {
+  test("validates host, port and SQLite file per field before saving", async () => {
     const app = await start();
     await app.press("id:dev-new-conn");
     await app.waitFor("text:New Connection");
+    await app.clear("id:conn-host");
+    await app.clear("id:conn-port");
+    await app.type("id:conn-port", "abc");
     await app.press("id:conn-save");
-    await app.waitFor("text:Please enter a name");
+    await app.waitFor("id:conn-host-error");
+    await app.waitFor("text:Port must be a whole number from 1 to 65535");
+    // 改了哪格就清掉哪格的旧提示
+    await app.type("id:conn-host", "db.local");
+    await app.waitFor("id:conn-host-error", { state: "gone" });
+    expect(app.shows("id:conn-port-error")).toBe(true);
     // 换成 SQLite,不选文件
     await app.press("label:Type");
     await app.press("text:SQLite");
@@ -36,6 +44,26 @@ describe("connection form", () => {
     await app.press("id:conn-save");
     await app.waitFor("text:Please choose a SQLite database file");
     expect(app.shows("text:New Connection")).toBe(true);
+    app.dispose();
+  });
+
+  test("closing with unsaved edits asks before discarding; untouched form closes directly", async () => {
+    const app = await start();
+    await app.press("id:dev-new-conn");
+    await app.waitFor("id:conn-form");
+    await app.press("id:conn-form-dismiss");
+    await app.waitFor("id:conn-form", { state: "gone" });
+    expect(app.dialogs().length).toBe(0);
+    await app.press("id:dev-new-conn");
+    await app.type("id:conn-name", "draft");
+    // 没设 handler:按「继续编辑」(cancel),表单还在
+    await app.press("id:conn-form-dismiss");
+    await app.waitUntil(() => app.dialogs().length === 1, { timeout: 5000 });
+    expect(app.dialogs()[0]?.title).toBe("Discard changes?");
+    expect(app.shows("id:conn-form")).toBe(true);
+    app.onDialog(() => "Discard");
+    await app.press("id:conn-form-dismiss");
+    await app.waitFor("id:conn-form", { state: "gone" });
     app.dispose();
   });
 
@@ -55,7 +83,8 @@ describe("connection form", () => {
     // 回到本地:回到「优先」
     await app.press("text:LOCAL");
     await app.waitFor("text:/sslmode=prefer/");
-    // 手动选过之后不再跟着环境变
+    // 手动选过之后不再跟着环境变(SSL 在默认收起的「高级」里)
+    await app.press("id:conn-advanced");
     await app.press("label:SSL");
     await app.press("text:Require");
     await app.press("text:STAGING");
@@ -73,10 +102,12 @@ describe("connection form", () => {
     // MySQL:端口与用户换成惯用默认值
     await app.press("label:Type");
     await app.press("text:MySQL");
-    await app.waitFor("text:mysql://root:••••@127.0.0.1:3306/postgres?sslmode=prefer");
+    // MySQL 默认不带库名,预览也不再兜底成 postgres
+    await app.waitFor("text:mysql://root:••••@127.0.0.1:3306/?sslmode=prefer");
     // Redis + Require:走 rediss://,不带 sslmode
     await app.press("label:Type");
     await app.press("text:Redis");
+    await app.press("id:conn-advanced");
     await app.press("label:SSL");
     await app.press("text:Require");
     await app.waitFor("text:rediss://root:••••@127.0.0.1:6379/0");
@@ -117,6 +148,8 @@ describe("connection form", () => {
   test("SSH 隧道:字段随认证方式切换、校验、预览,保存后密钥不回传", async () => {
     const app = await start();
     await app.press("id:dev-new-conn");
+    expect(app.shows("id:conn-ssh")).toBe(false);
+    await app.press("id:conn-advanced");
     expect(app.shows("id:conn-ssh-fields")).toBe(false);
     await app.press("id:conn-ssh");
     await app.waitFor("id:conn-ssh-fields");
@@ -179,6 +212,7 @@ describe("connection form · MCP", () => {
   test("MCP 访问:默认关闭;免确认只在本地出现,换到非本地退回逐条确认;prod 提示数据外发", async () => {
     const app = await start();
     await app.press("id:dev-new-conn");
+    await app.press("id:conn-advanced");
     await app.waitFor("label:MCP Access");
     expect(app.shows("id:conn-mcp >> text:Off")).toBe(true);
     await app.press("label:MCP Access");
@@ -203,6 +237,7 @@ describe("connection form · MCP", () => {
     await app.press("text:SQLite");
     await app.type("id:conn-name", "mcp-sqlite");
     await app.type("id:conn-file", SQLITE);
+    await app.press("id:conn-advanced");
     await app.press("label:MCP Access");
     await app.press("text:Read-only");
     await app.press("id:conn-save");
@@ -330,6 +365,30 @@ describe("settings", () => {
     app.dispose();
   });
 
+  test("CSV formula guard is off by default; turning it on is saved and applied to CSV output", async () => {
+    const app = await start();
+    await app.press("id:dev-settings");
+    await app.press("id:settings-section-privacy");
+    await app.waitFor("text:Stop spreadsheet apps from running formulas in CSV");
+    const saved = () => {
+      try {
+        return JSON.parse(Store.readSqlFile(`${CONFIG}/ui_prefs.json`)).csvFormulaGuard;
+      } catch {
+        return undefined;
+      }
+    };
+    const csv = () => Grid.toCsv(["v"], [["=1+1"], ["-5"]]);
+    expect(saved()).toBeFalsy();
+    expect(csv()).toBe("v\r\n=1+1\r\n-5");
+    await app.press("id:csv-formula-guard");
+    await app.waitUntil(() => saved() === true, { timeout: 5000 });
+    expect(csv()).toBe("v\r\n'=1+1\r\n-5");
+    await app.press("id:csv-formula-guard");
+    await app.waitUntil(() => saved() === false, { timeout: 5000 });
+    expect(csv()).toBe("v\r\n=1+1\r\n-5");
+    app.dispose();
+  });
+
   test("write journal settings: on by default, row data and retention are saved", async () => {
     const app = await start();
     await app.press("id:dev-settings");
@@ -405,6 +464,25 @@ describe("import", () => {
     // 不等条数刷新就点运行
     await app.press("id:import-run");
     await app.waitFor("text:/^Import complete: 2 statements/", { timeout: 15_000 });
+    app.dispose();
+  });
+
+  test("粘贴的 SQL 没导入就关闭:先确认;导入成功后直接关", async () => {
+    const app = await start();
+    await app.waitFor("text:temp-sqlite");
+    await app.press("id:dev-import");
+    await app.waitFor("text:Import Database");
+    await app.type("id:import-sql", "create table if not exists imp_esc(id integer);");
+    // 没设 handler:按「继续编辑」
+    await app.press("id:import-dismiss");
+    await app.waitUntil(() => app.dialogs().length === 1, { timeout: 5000 });
+    expect(app.dialogs()[0]?.title).toBe("Discard changes?");
+    expect(app.shows("id:import-sql")).toBe(true);
+    await app.press("id:import-run");
+    await app.waitFor("text:/^Import complete: 1 statements/", { timeout: 15_000 });
+    await app.press("id:import-dismiss");
+    await app.waitFor("id:import-sql", { state: "gone" });
+    expect(app.dialogs().length).toBe(1);
     app.dispose();
   });
 

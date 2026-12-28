@@ -48,6 +48,7 @@ export function checkJournalUndo(kind: DbKind, connId: string, u: UndoPrep, set:
     checked: false,
     missing: 0,
     existing: 0,
+    changed: 0,
     error,
   });
   journal

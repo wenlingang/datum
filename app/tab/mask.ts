@@ -7,7 +7,7 @@ import { grid, mask } from "../lib/native";
 import { type MaskKind, type QueryResult, supportsSql } from "../lib/types";
 import { maskSettings, privacy, setMaskEnabled, setMaskOverride } from "../store/privacy";
 import { toast } from "../store/toast";
-import { openCell, viewIndices, viewRow, type TabModel } from "./model";
+import { openCell, viewIndices, viewIxOfKey, viewRow, type TabModel } from "./model";
 
 /** 抽样识别看的行数(原生侧每列最多看 50 个非空值)。 */
 const SAMPLE_ROWS = 100;
@@ -202,8 +202,11 @@ export function openCellView(m: TabModel, viewIx: number, col: number) {
 /** 弹窗里「显示原值」:记下这个格子,重新打开成原值。 */
 export function revealOpenCell(m: TabModel) {
   const c = m.cell();
-  if (!c || !revealCell(m, c.viewIx, c.colIx)) return;
-  openCellView(m, c.viewIx, c.colIx);
+  if (!c) return;
+  // 弹窗开着时行可能换了位置:有主键就按主键找,找不到(已不在当前页)就不显示别的行的值
+  const viewIx = c.rowKey === null ? c.viewIx : viewIxOfKey(m, c.rowKey);
+  if (viewIx === null || !revealCell(m, viewIx, c.colIx)) return;
+  openCellView(m, viewIx, c.colIx);
 }
 
 /** 复制一个格子的展示值。 */

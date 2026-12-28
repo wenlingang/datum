@@ -5,7 +5,7 @@
 //   mkdir -p testing/demo/out
 //   DATUM_CONFIG_DIR="$D" nsh test testing/demo/screenshots.test.tsx --target macos
 //   testing/demo/publish.sh        # 原图在 testing/demo/out/,缩放 / 裁剪后放进 docs/screenshots/
-// 窗口取 1440×922(1600×1025 的同比例):真机窗口不能超出屏幕,1600×1025 在 14 寸 MacBook 上会被截掉。
+// 窗口取 1200×800:nsh 0.10.1 的真实窗口不按 width / height 开,总是 1200×800,publish.sh 的裁剪坐标按它量。
 // 只用 make-demo.sh 生成的临时配置目录:演示库是临时的 roastery.db,PG / MySQL / Redis 连接指向
 // 本机不常用的端口,由 make-demo-servers.sh 在这些端口上起演示库(不起时连不上,前五张截图不受影响);
 // 不配置 AI 服务商,不会调用真实 AI。每张新截图最好用新的配置目录单独跑(--filter),免得恢复出别的标签。
@@ -21,8 +21,8 @@ const T = { timeout: 20_000 };
 async function start(scheme: "light" | "dark"): Promise<App> {
   const app = await open("../../App.tsx", {
     platform: "macos",
-    width: 1440,
-    height: 922,
+    width: 1200,
+    height: 800,
     colorScheme: scheme,
     locale: "en-US",
   });
@@ -201,7 +201,7 @@ test("sqlite-alter.png:亮色,SQLite 表单改列类型,预览 12 步重建表�
   const app = await start("light");
   await openRoastery(app);
   await app.rightClick("id:table-list >> label:products");
-  await app.press("label:Alter Table");
+  await app.press("label:Alter Table…");
   await app.waitFor("id:alter-dialog", T);
   // 第 5 列 origin:TEXT → VARCHAR(40)
   await app.clear("id:alter-type:4");
@@ -248,7 +248,7 @@ INSERT INTO products_backup (id, category_id, sku, name, origin, region, roast_l
   await app.keyboard.press("mod+shift+enter");
   await app.waitFor("text:/Executed successfully/", T);
   await app.rightClick("id:table-list >> label:products");
-  await app.press("label:Compare with Another Table");
+  await app.press("label:Compare with Another Table…");
   await app.waitFor("id:data-diff", T);
   // 目标默认是同一连接里的同名表,改选副本:点下拉框里显示的表名打开,再选 products_backup
   await app.waitFor("id:ddiff-target-table >> text:products", T);
@@ -303,7 +303,7 @@ test("test-data.png:暗色,给 orders 生成测试数据的对话框与预览", 
   const app = await start("dark");
   await openRoastery(app);
   await app.rightClick("id:table-list >> label:orders");
-  await app.press("label:Generate Test Data");
+  await app.press("label:Generate Test Data…");
   await app.waitFor("id:testdata-dialog", T);
   await app.waitFor("id:testdata-preview-grid", T);
   await app.wait(1000);

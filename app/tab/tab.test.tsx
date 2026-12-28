@@ -20,9 +20,9 @@ async function start(): Promise<App> {
 test("运行查询:显示行数、网格与历史", async () => {
   const app = await start();
   await app.press("id:run");
-  // 语句以注释开头,core 的 is_query 判为非查询(与 GPUI 版一致:状态行显示「执行成功」),结果照常出网格
+  // 语句以注释开头,也认得出是查询:状态行报告返回行数
   await app.waitUntil(() => app.texts().includes("Coffee 133"), { timeout: 15000 });
-  expect(hasText(app, "Executed successfully")).toBe(true);
+  expect(hasText(app, "Query succeeded")).toBe(true);
   expect(app.shows("id:result-grid")).toBe(true);
   // 点自定义表头做客户端排序(升序):收入最低的排到最前
   const firstCoffee = () => app.texts().find((x) => x.startsWith("Coffee "));
@@ -89,6 +89,24 @@ test("编辑暂存后 ⌘S 一次提交", async () => {
   await app.waitFor("text:Edit Cell", { state: "gone" });
   await app.keyboard.press("mod+s");
   await app.waitUntil(() => app.texts().includes("Edited Coffee 1"), { timeout: 15000 });
+});
+
+test("单元格编辑:× 有改动先问放弃,Esc 自动暂存", async () => {
+  const app = await start();
+  await app.press("id:tab:products");
+  await app.waitUntil(() => app.texts().includes("Coffee 5"), { timeout: 15000 });
+  await app.rightClick("text:Coffee 5");
+  await app.chooseMenuItem("Edit");
+  await app.waitFor("id:cell-editor");
+  await app.type("id:cell-editor", "Esc ");
+  // 没设 handler:按「继续编辑」,弹窗还在
+  await app.press("id:cell-dialog-dismiss");
+  await app.waitUntil(() => app.dialogs().some((d) => d.title === "Discard changes?"), { timeout: 5000 });
+  expect(app.shows("text:Edit Cell")).toBe(true);
+  await app.keyboard.press("Escape");
+  await app.waitFor("text:Edit Cell", { state: "gone" });
+  await app.keyboard.press("mod+s");
+  await app.waitUntil(() => app.texts().includes("Esc Coffee 5"), { timeout: 15000 });
 });
 
 test("报错可交给 AI 修复;Explain 显示执行计划并可交给 AI 解读", async () => {
@@ -196,9 +214,11 @@ test("prod 连接:带 WHERE 的写语句也先确认并预估影响范围", asyn
     app = await start();
     await replaceSql(app, sql);
     await app.press("id:run");
-    await app.waitFor("text:Review Destructive Statements");
+    await app.waitFor("text:Review Before Running");
     expect(app.texts()).toContain("UPDATE on production");
-    expect(hasText(app, "Running on database")).toBe(true);
+    // 第一行写明连接、环境与库
+    expect(app.shows("id:risk-target")).toBe(true);
+    expect(app.texts()).toContain("PROD");
     expect(app.texts().some((x) => x.includes("Review the following 1 statements"))).toBe(true);
     await app.waitFor("text:Will affect 5 rows", { timeout: 15000 });
     // 预览表头带出列名,行数不超过 10 时不显示「共 N 行」
@@ -212,7 +232,7 @@ test("prod 连接:带 WHERE 的写语句也先确认并预估影响范围", asyn
     await app.keyboard.press("mod+a");
     await app.type("id:sql-editor", "WITH x AS (SELECT 1) INSERT INTO products (category_id, name) SELECT 1, 'z' FROM x");
     await app.press("id:run");
-    await app.waitFor("text:Review Destructive Statements");
+    await app.waitFor("text:Review Before Running");
     await app.waitFor("text:/^Can't estimate the affected rows/", { timeout: 15000 });
     await app.press("id:risk-cancel");
     await app.waitFor("id:risk-dialog", { state: "gone" });
@@ -222,7 +242,7 @@ test("prod 连接:带 WHERE 的写语句也先确认并预估影响范围", asyn
     await app.keyboard.press("mod+a");
     await app.type("id:sql-editor", replace);
     await app.press("id:run");
-    await app.waitFor("text:Review Destructive Statements");
+    await app.waitFor("text:Review Before Running");
     expect(app.texts()).toContain("REPLACE on production");
     await app.press("id:risk-cancel");
     await app.waitFor("id:risk-dialog", { state: "gone" });
@@ -503,5 +523,53 @@ test("SQLite 长查询可停止:中断后照常执行", async () => {
   await app.type("id:sql-editor", "SELECT id, name FROM categories");
   await app.press("id:run");
   await app.waitUntil(() => hasText(app, "Query succeeded · 4 rows returned"), { timeout: 15000 });
+  app.dispose();
+});
+
+test("查询结果有同名列:点第二个表头按第二列排,只有它显示排序", async () => {
+  const app = await start();
+  await replaceSql(app, "SELECT 'a1' AS n, 'r9' AS n UNION ALL SELECT 'a2', 'r8'");
+  await app.press("id:run");
+  await app.waitUntil(() => app.texts().includes("r9"), { timeout: 15000 });
+  await app.press("id:th:n >> nth=1");
+  await app.waitUntil(() => app.texts().indexOf("r8") < app.texts().indexOf("r9"), { timeout: 5000 });
+  app.dispose();
+});
+
+test("表浏览没选排序时按主键排:用全部主键列,顺序照主键而不是建表的列序", async () => {
+  const app = await start();
+  // 主键 (b, a),插入顺序与主键顺序相反
+  await replaceSql(
+    app,
+    "CREATE TABLE pk_order(a INTEGER, b INTEGER, tag TEXT, PRIMARY KEY(b, a)); INSERT INTO pk_order VALUES (1, 2, 'third'), (2, 1, 'second'), (1, 1, 'first')",
+  );
+  await app.keyboard.press("mod+shift+enter");
+  await app.waitFor("id:open:pk_order", { timeout: 15000 });
+  await app.press("id:open:pk_order");
+  await app.waitUntil(() => app.texts().includes("third"), { timeout: 15000 });
+  const tags = () => app.texts().filter((x) => ["first", "second", "third"].includes(x)).join(",");
+  expect(tags()).toBe("first,second,third");
+  app.dispose();
+});
+
+test("「丢弃」先确认:继续编辑时暂存还在,放弃才清空", async () => {
+  const app = await start();
+  await app.press("id:tab:products");
+  await app.waitUntil(() => app.texts().includes("Coffee 7"), { timeout: 15000 });
+  await app.rightClick("text:Coffee 7");
+  await app.chooseMenuItem("Edit");
+  await app.waitFor("id:cell-editor");
+  await app.type("id:cell-editor", "Staged ");
+  await app.press("id:cell-stage");
+  await app.press("id:cell-dialog-dismiss");
+  await app.waitFor("id:staged-bar", { timeout: 5000 });
+  // 没设 handler:按「继续编辑」
+  await app.press("id:staged-discard");
+  await app.waitUntil(() => app.dialogs().some((d) => d.title === "Discard changes?"), { timeout: 5000 });
+  expect(app.shows("id:staged-bar")).toBe(true);
+  app.onDialog(() => "Discard");
+  await app.press("id:staged-discard");
+  await app.waitFor("id:staged-bar", { state: "gone", timeout: 5000 });
+  expect(app.texts()).toContain("Coffee 7");
   app.dispose();
 });

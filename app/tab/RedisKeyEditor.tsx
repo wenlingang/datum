@@ -48,6 +48,7 @@ export function previewCommand(args: (string | number)[]): string {
 }
 
 interface Pending {
+  connId: string;
   title: string;
   command: string;
   danger: boolean;
@@ -59,36 +60,39 @@ interface WriteOp {
   title: string;
   command: string;
   danger?: boolean;
-  run: () => Promise<unknown>;
+  /** `connId`:确认时的那个连接 */
+  run: (connId: string) => Promise<unknown>;
   /** 成功后的提示;不给用「已保存」 */
   done?: string;
 }
 
 /** 写操作闸门:prod 连接或破坏性操作先弹确认,再执行;失败弹错误提示。返回是否执行成功。 */
-function createGate(connId: string, node: () => string | null) {
+function createGate(connId: () => string, node: () => string | null) {
   const pending = signal<Pending | null>(null);
   const busy = signal(false);
-  const conn = () => conns.get(connId);
+  const conn = () => conns.get(pending()?.connId ?? connId());
   const prod = () => conn()?.env === "prod";
 
   async function write(op: WriteOp): Promise<boolean> {
-    if (prod() || op.danger) {
+    // 每次写都现取连接:弹窗可能常驻,侧栏换了连接也不重建;确认、执行、留痕都用这一个
+    const id = connId();
+    if (conns.get(id)?.env === "prod" || op.danger) {
       const go = await new Promise<boolean>((resolve) =>
-        pending.set({ title: op.title, command: op.command, danger: !!op.danger, resolve }),
+        pending.set({ connId: id, title: op.title, command: op.command, danger: !!op.danger, resolve }),
       );
       if (!go) return false;
     }
     busy.set(true);
     const started = Date.now();
     try {
-      await op.run();
+      await op.run(id);
       // 写操作留痕:记给人看的那条命令
-      recordWrite({ connId, source: "redis", sql: op.command, ok: true, elapsedMs: Date.now() - started });
+      recordWrite({ connId: id, source: "redis", sql: op.command, ok: true, elapsedMs: Date.now() - started });
       toast.success(op.done ?? t("rkey.saved"));
       return true;
     } catch (e) {
-      reportError(connId, e);
-      recordWrite({ connId, source: "redis", sql: op.command, ok: false, error: errorText(e), elapsedMs: Date.now() - started });
+      reportError(id, e);
+      recordWrite({ connId: id, source: "redis", sql: op.command, ok: false, error: errorText(e), elapsedMs: Date.now() - started });
       toast.error(errorText(e));
       return false;
     } finally {
@@ -121,7 +125,7 @@ function createGate(connId: string, node: () => string | null) {
         width={540}
         cancelLabel={t("rkey.cancel")}
         cancelTestID="rkey-confirm-cancel"
-        confirmLabel={t("rkey.confirm")}
+        confirmLabel={p()?.danger ? t("rkey.delete_field") : t("rkey.confirm")}
         confirmTestID="rkey-confirm-ok"
         confirmVariant={p()?.danger ? "danger" : "primary"}
         onConfirm={() => answer(true)}
@@ -160,6 +164,8 @@ interface FormSpec {
   fields: FormField[];
   submit: string;
   onSubmit: (v: Record<string, string>) => Promise<boolean>;
+  /** 提交前校验:返回出错的字段与原因(标在字段下方),通过返回 null */
+  validate?: (v: Record<string, string>) => { field: string; error: string } | null;
   /** 提交按钮左边的另一个动作(如「移除 TTL」) */
   secondary?: { label: string; testID: string; onPress: () => Promise<boolean> };
 }
@@ -189,11 +195,17 @@ function ValueEditor(props: { value: Signal<string>; testID: string; height: num
   );
 }
 
-function FormBody(props: { spec: FormSpec; busy: boolean; onClose: () => void }) {
+function FormBody(props: { spec: FormSpec; busy: boolean; onDirty: (dirty: boolean) => void; onClose: () => void }) {
   const values = Object.fromEntries(props.spec.fields.map((f) => [f.id, signal(f.initial)]));
+  effect(() => props.onDirty(props.spec.fields.some((f) => values[f.id]() !== f.initial)));
   const collect = () => Object.fromEntries(Object.entries(values).map(([k, v]) => [k, v()]));
+  const invalid = signal<{ field: string; error: string } | null>(null);
   const submit = async () => {
-    if (await props.spec.onSubmit(collect())) props.onClose();
+    const v = collect();
+    const bad = props.spec.validate?.(v) ?? null;
+    invalid.set(bad);
+    if (bad) return;
+    if (await props.spec.onSubmit(v)) props.onClose();
   };
   // 打开即聚焦第一个字段(否则对话框会把焦点给标题栏的关闭按钮)
   const first = props.spec.fields[0]?.id;
@@ -211,11 +223,18 @@ function FormBody(props: { spec: FormSpec; busy: boolean; onClose: () => void })
                   autoFocus={f().id === first}
                   value={values[f().id]()}
                   placeholder={f().placeholder}
-                  onChange={({ value }) => values[f().id].set(value)}
+                  invalid={invalid()?.field === f().id}
+                  onChange={({ value }) => {
+                    values[f().id].set(value);
+                    if (invalid()?.field === f().id) invalid.set(null);
+                  }}
                 />
               }
             >
               <ValueEditor value={values[f().id]} testID={`rkey-field:${f().id}`} height={160} autoFocus={f().id === first} />
+            </If>
+            <If when={invalid()?.field === f().id ? invalid()!.error : null}>
+              {(e) => <ErrorText testID={`rkey-field-error:${f().id}`} size="xs" text={e()} />}
             </If>
           </Field>
         )}
@@ -241,10 +260,18 @@ function FormBody(props: { spec: FormSpec; busy: boolean; onClose: () => void })
 }
 
 function FormDialog(props: { spec: FormSpec | null; busy: boolean; onClose: () => void }) {
+  const dirty = signal(false);
   return (
-    <DialogFrame testID="rkey-form" open={props.spec !== null} onClose={props.onClose} title={props.spec?.title ?? ""} width={560}>
+    <DialogFrame
+      testID="rkey-form"
+      open={props.spec !== null}
+      dirty={props.spec !== null && dirty()}
+      onClose={props.onClose}
+      title={props.spec?.title ?? ""}
+      width={560}
+    >
       {/* 每次打开都重建表单,初值取自新的 spec */}
-      <Each of={props.spec ? [props.spec] : []}>{(s) => <FormBody spec={s()} busy={props.busy} onClose={props.onClose} />}</Each>
+      <Each of={props.spec ? [props.spec] : []}>{(s) => <FormBody spec={s()} busy={props.busy} onDirty={(v) => dirty.set(v)} onClose={props.onClose} />}</Each>
     </DialogFrame>
   );
 }
@@ -384,12 +411,32 @@ function StringBody(props: { ctx: Ctx; value: RedisKeyValue }) {
   const ctx = props.ctx;
   const original = () => props.value.rows[0]?.[0] ?? "";
   const draft = signal(untracked(original));
-  // 重读后(保存成功、刷新)以新值为准
+  // 重读后(保存成功、刷新、改 TTL)跟上新值;但有没保存的草稿时留着草稿,不被服务器值盖掉
+  // (保存成功时草稿就是新值,自然不再算修改;想要服务器值点「还原」)
+  let seen = untracked(original);
+  /** 草稿是从哪个值改起的:保存时让 core 核对,服务器上已不是它(被别人改过)就不覆盖 */
+  const base = signal(seen);
+  /** 最近一次提交的值:重读到它就是自己写进去的,保存期间又输入的草稿改以它为起点,不算冲突 */
+  let submitted: string | null = null;
+  let seenKey = untracked(() => props.value.key);
   effect(() => {
     const v = original();
-    untracked(() => draft.set(v));
+    const k = props.value.key;
+    untracked(() => {
+      if (k === seenKey && v === submitted) base.set(v);
+      if (v !== seen || k !== seenKey) submitted = null;
+      if (draft() === seen || k !== seenKey) draft.set(v);
+      seen = v;
+      seenKey = k;
+    });
+  });
+  // 没有未保存的草稿时(刚打开、保存成功、还原、又改回原样)以当前值为起点
+  effect(() => {
+    if (draft() === original()) base.set(original());
   });
   const dirty = () => draft() !== original();
+  /** 有草稿时重读到了别的值:保存会被拒绝,先提示 */
+  const conflict = () => dirty() && base() !== original();
   const locked = () => ctx.readOnly || !!props.value.truncated;
   const format = () => viewFormat(ctx.connId, ctx.key);
   // 非 UTF-8 的值按原始字节识别;UTF-8 的按草稿识别(在「文本」里改了 JSON,切回树看到的是改后的)
@@ -404,12 +451,14 @@ function StringBody(props: { ctx: Ctx; value: RedisKeyValue }) {
   const hasTree = () => decoded()?.tree != null;
   /** 显示可编辑的编辑器:文本值,或 JSON 切到了「文本」 */
   const editing = () => textual() && !(hasTree() && mode() === "tree");
-  const save = () =>
+  const save = () => {
+    submitted = draft();
     void edit(
       ctx,
       { title: t("rkey.confirm_save", { key: ctx.key }), command: previewCommand(["SET", ctx.key, draft(), "XX"]) },
-      { op: "stringSet", value: draft() },
+      { op: "stringSet", old: base(), value: draft() },
     );
+  };
   /** 非 UTF-8 的值识别出了二进制格式(不是回退到的文本 / 十六进制):只读是因为格式,不必再提替换符 */
   const decodedBinary = () => {
     const d = decoded();
@@ -440,6 +489,9 @@ function StringBody(props: { ctx: Ctx; value: RedisKeyValue }) {
           <StringEditor value={draft} readOnly={locked()} />
         </View>
       </View>
+      <If when={conflict()}>
+        <Text testID="rkey-string-conflict" class={`${FS.xs} text-warning`}>{t("rkey.string_conflict")}</Text>
+      </If>
       <View class="flex-row items-center gap-2">
         <Text class={`${FS.xs} ${MONO} flex-1 text-fg-faint`}>
           {textual() ? t("rkey.chars", { n: [...draft()].length }) : t("rkey.bytes", { n: (decoded()?.size ?? 0).toLocaleString() })}
@@ -682,7 +734,7 @@ function CollectionBody(props: { ctx: Ctx; value: RedisKeyValue; size: number })
 
   return (
     <View class="min-h-0 flex-1 gap-2">
-      <ElementsBar filter={filter} shown={props.value.rows.length} total={props.size}>
+      <ElementsBar filter={filter} shown={rows().length} total={props.size}>
         <If when={!ctx.readOnly}>
           <If
             when={type() === "list"}
@@ -809,12 +861,10 @@ function StreamBody(props: { ctx: Ctx; version: number }) {
         { id: "id", label: t("rkey.entry_id"), initial: "*" },
         { id: "fields", label: t("rkey.entry_fields"), initial: "", multiline: true, placeholder: "field value" },
       ],
+      validate: (v) => (parseFieldLines(v.fields).length === 0 ? { field: "fields", error: t("rkey.entry_fields_empty") } : null),
       onSubmit: async (v) => {
         const fields = parseFieldLines(v.fields);
-        if (fields.length === 0) {
-          toast.error(t("rkey.entry_fields_empty"));
-          return false;
-        }
+        if (fields.length === 0) return false;
         const id = v.id.trim() || "*";
         return edit(ctx, { title: t("rkey.confirm_add", { key: k }), command: previewCommand(["XADD", k, id, ...fields.flat()]) }, {
           op: "streamAdd",
@@ -953,7 +1003,7 @@ export function RedisKeyEditor(props: {
   reload: () => Promise<void>;
   onRenamed: (newKey: string) => void;
 }) {
-  const gate = createGate(props.connId, () => props.node);
+  const gate = createGate(() => props.connId, () => props.node);
   const form = signal<FormSpec | null>(null);
   const view = signal<ElementView | null>(null);
   /** 每次写完 +1,Stream 视图据此重读当前页 */
@@ -987,12 +1037,13 @@ export function RedisKeyEditor(props: {
           placeholder: "3600",
         },
       ],
+      validate: (v) => {
+        const n = Number(v.ttl.trim());
+        return Number.isInteger(n) && n > 0 ? null : { field: "ttl", error: t("rkey.ttl_invalid") };
+      },
       onSubmit: async (v) => {
         const n = Number(v.ttl.trim());
-        if (!Number.isInteger(n) || n <= 0) {
-          toast.error(t("rkey.ttl_invalid"));
-          return false;
-        }
+        if (!Number.isInteger(n) || n <= 0) return false;
         const k = key();
         const ok = await gate.write({
           title: t("rkey.confirm_ttl", { key: k }),
@@ -1118,11 +1169,12 @@ function itemsOf(type: NewType, text: string): string[][] {
 }
 
 /** 侧栏「新建 key」:类型 + 名称 + 初值 + 可选 TTL。 */
-export function NewKeyDialog(props: { connId: string; open: boolean; onClose: () => void; onCreated: (key: string) => void }) {
-  const gate = createGate(props.connId, () => null);
+export function NewKeyDialog(props: { connId: string; open: boolean; onClose: () => void; onCreated: (key: string, connId: string) => void }) {
+  const gate = createGate(() => props.connId, () => null);
   const name = signal("");
   const type = signal<NewType>("string");
   const ttl = signal("");
+  const ttlError = signal<string | null>(null);
   const value = signal("");
   // 每次打开清空
   effect(() => {
@@ -1131,21 +1183,25 @@ export function NewKeyDialog(props: { connId: string; open: boolean; onClose: ()
       name.set("");
       type.set("string");
       ttl.set("");
+      ttlError.set(null);
       value.set("");
     });
   });
+  const dirty = () => name() !== "" || ttl() !== "" || value() !== "";
   const hint = () => {
     const k = type();
     return k === "string" ? "" : t(`rkey.items_hint_${k}`);
   };
   const submit = async () => {
+    const connId = props.connId;
     const key = name();
     const ttlText = ttl().trim();
     const secs = ttlText === "" ? null : Number(ttlText);
     if (secs !== null && (!Number.isInteger(secs) || secs <= 0)) {
-      toast.error(t("rkey.ttl_invalid"));
+      ttlError.set(t("rkey.ttl_invalid"));
       return;
     }
+    ttlError.set(null);
     const items = itemsOf(type(), value());
     const head: Record<NewType, string[]> = {
       string: ["SET", key, ...(items[0] ?? []), "NX", ...(secs ? ["EX", String(secs)] : [])],
@@ -1160,14 +1216,14 @@ export function NewKeyDialog(props: { connId: string; open: boolean; onClose: ()
     const ok = await gate.write({
       title: t("rkey.confirm_create", { key }),
       command,
-      run: () => db.redisCreateKey(props.connId, null, { key, keyType: type(), items, ttl: secs }),
+      run: (id) => db.redisCreateKey(id, null, { key, keyType: type(), items, ttl: secs }),
       done: t("rkey.created"),
     });
-    if (ok) props.onCreated(key);
+    if (ok) props.onCreated(key, connId);
   };
   return (
     <>
-      <DialogFrame testID="rkey-new" open={props.open} onClose={props.onClose} title={t("rkey.new_key")} width={600}>
+      <DialogFrame testID="rkey-new" open={props.open} dirty={dirty()} onClose={props.onClose} title={t("rkey.new_key")} width={600}>
         <View class="gap-3">
           <Field label={t("rkey.key_type")} class="">
             <Segmented
@@ -1182,7 +1238,18 @@ export function NewKeyDialog(props: { connId: string; open: boolean; onClose: ()
               <TextField testID="rkey-new-name" class="font-mono" autoFocus value={name()} onChange={({ value: v }) => name.set(v)} />
             </Field>
             <Field label={t("rkey.ttl_optional")} class="shrink-0" style={{ width: 150 }}>
-              <TextField testID="rkey-new-ttl" class="font-mono" value={ttl()} placeholder={t("rkey.ttl_never_placeholder")} onChange={({ value: v }) => ttl.set(v)} />
+              <TextField
+                testID="rkey-new-ttl"
+                class="font-mono"
+                value={ttl()}
+                invalid={ttlError() !== null}
+                placeholder={t("rkey.ttl_never_placeholder")}
+                onChange={({ value: v }) => {
+                  ttl.set(v);
+                  ttlError.set(null);
+                }}
+              />
+              <If when={ttlError()}>{(e) => <ErrorText testID="rkey-new-ttl-error" size="xs" text={e()} />}</If>
             </Field>
           </View>
           <Field label={type() === "string" ? t("rkey.col_value") : t("rkey.items")} class="">

@@ -23,11 +23,19 @@ pub async fn list_tables(pool: &MyPool, id: &str) -> AppResult<Vec<String>> {
 
 /// 表详情:字段(SHOW FULL COLUMNS)+ 索引(SHOW INDEX)。
 pub async fn table_detail(pool: &MyPool, id: &str, table: &str) -> AppResult<TableDetail> {
-    let esc = esc_ident(table);
+    table_detail_in(pool, id, None, table).await
+}
+
+/// 同 [`table_detail`],可显式指定库名(`db.table` 写法)。
+pub async fn table_detail_in(pool: &MyPool, id: &str, schema: Option<&str>, table: &str) -> AppResult<TableDetail> {
+    let from = match schema {
+        Some(db) => format!("`{}` FROM `{}`", esc_ident(table), esc_ident(db)),
+        None => format!("`{}`", esc_ident(table)),
+    };
 
     // 字段:Field(0) Type(1) Collation(2) Null(3) Key(4) Default(5) Extra(6) Privileges(7) Comment(8)
     let cols = pool
-        .query(id, &format!("SHOW FULL COLUMNS FROM `{esc}`"))
+        .query(id, &format!("SHOW FULL COLUMNS FROM {from}"))
         .await?;
     let columns = cols
         .rows
@@ -46,7 +54,7 @@ pub async fn table_detail(pool: &MyPool, id: &str, table: &str) -> AppResult<Tab
         .collect();
 
     // 索引:按列名定位,分组聚合
-    let idx = pool.query(id, &format!("SHOW INDEX FROM `{esc}`")).await?;
+    let idx = pool.query(id, &format!("SHOW INDEX FROM {from}")).await?;
     let pos = |name: &str| {
         idx.columns
             .iter()
