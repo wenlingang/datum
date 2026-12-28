@@ -875,6 +875,8 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
   let schemaChanged = false;
   // 执行成功过的语句里有没有开事务的、有没有会留下影响的(出错后要不要善后、能不能回滚看它们)
   let opened = false;
+  // 执行前就开着的事务;脚本自己提交或回滚之后就不再是它了
+  let outer = flags?.inTransaction ?? false;
   let touched = false;
   const undos: UndoPrep[] = [];
   // 同一次执行里的写操作在写操作记录里同属一批
@@ -904,6 +906,11 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
       if (!isQuery && changesSchema(sql)) schemaChanged = true;
       const body = skipComments(sql);
       if (/^(begin|savepoint)\b/i.test(body)) opened = true;
+      // 事务到此结束:之后别处开的事务不归这次执行管
+      if (/^(commit|end)\b/i.test(body) || (/^rollback\b/i.test(body) && !/^rollback\s+(transaction\s+)?to\b/i.test(body))) {
+        opened = false;
+        outer = false;
+      }
       if (/^(begin|savepoint|pragma)\b/i.test(body)) touched = true;
       if (undo) undos.push(undo);
       const jid =
@@ -930,7 +937,7 @@ async function runMany(m: TabModel, statements: string[], skipHistory: boolean) 
   if (failed && flags && touched) {
     // 善后可能也要排队:换一个新 id(原来的可能已经停止),再点「停止」只是不等它,善后仍会执行
     m.runId = newJournalId();
-    const before = { ...flags, inTransaction: flags.inTransaction || !opened };
+    const before = { ...flags, inTransaction: outer || !opened };
     const rolledBack = await db.sqliteRecover(m.connId, before, m.runId).catch(() => false);
     if (token !== m.token) return;
     if (rolledBack && errorAt >= 0) {

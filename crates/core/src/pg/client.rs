@@ -734,11 +734,15 @@ async fn run_read_only(
     result
 }
 
+/// 迟到的取消可能正好打中这里的语句,各重试一次,免得会话停在只读。
 async fn reset_session(client: &Client, timeout: bool) -> AppResult<()> {
-    if timeout {
-        run_capped(client, "RESET statement_timeout", None).await?;
+    let names = if timeout { &["statement_timeout", "default_transaction_read_only"][..] } else { &["default_transaction_read_only"] };
+    for name in names {
+        let sql = format!("RESET {name}");
+        if run_capped(client, &sql, None).await.is_err() {
+            run_capped(client, &sql, None).await?;
+        }
     }
-    run_capped(client, "RESET default_transaction_read_only", None).await?;
     Ok(())
 }
 
