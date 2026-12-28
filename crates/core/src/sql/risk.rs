@@ -1105,6 +1105,8 @@ pub fn analyze_redis(cmd: &str, strict: bool) -> Vec<RiskFinding> {
     static LITERAL_CONCAT: LazyLock<Regex> = LazyLock::new(|| re(r#"\\?['"]\s*\.\.\s*\\?['"]"#));
     // 取到 redis.call / pcall 的地方(含 redis['call']),与紧跟其后的一个完整字面量命令名
     static CALL_REF: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\bredis\s*(?:\.\s*|\[\s*\\?['"])p?call\b"#));
+    // 把 redis 整个另存(`local r = redis`):之后从别名调用,看不出会执行什么
+    static REDIS_ALIAS: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)=\s*redis\s*(?:$|[^\s.\[\w])|=\s*redis\s+\w"));
     static LITERAL_NAME: LazyLock<Regex> = LazyLock::new(|| {
         re(r#"^\s*(?:\(\s*(?:\\?['"][\w.-]*\\?['"]|\[=*\[[\w.-]*\]=*\])\s*[,)]|(?:\\?['"][\w.-]*\\?['"]|\[=*\[[\w.-]*\]=*\]))"#)
     });
@@ -1132,7 +1134,7 @@ pub fn analyze_redis(cmd: &str, strict: bool) -> Vec<RiskFinding> {
         if let Some(m) = SCRIPT_DANGER.captures(script) {
             return finding(RiskLevel::Danger, format!("EVAL {}", m[1].to_ascii_uppercase()));
         }
-        if DYNAMIC_CALL.is_match(script) || CALL_REF.find_iter(script).any(|m| !LITERAL_NAME.is_match(&script[m.end()..])) {
+        if DYNAMIC_CALL.is_match(script) || REDIS_ALIAS.is_match(script) || CALL_REF.find_iter(script).any(|m| !LITERAL_NAME.is_match(&script[m.end()..])) {
             return finding(RiskLevel::Warning, "EVAL".into());
         }
     }
@@ -1568,6 +1570,8 @@ mod tests {
             "EVAL \"redis.call('\\\\70LUSHALL')\" 0",
             "EVAL \"local c = redis.call; c(ARGV[1])\" 0 flushall",
             "EVAL \"redis['call'](ARGV[1])\" 0 flushall",
+            "EVAL \"local r=redis; r.call('FLUSH'..ARGV[1])\" 0 ALL",
+            "EVAL \"local r = redis r.call('FLUSH'..ARGV[1])\" 0 ALL",
         ] {
             let f = analyze_redis(cmd, false);
             assert_eq!((f.len(), f.first().map(|f| f.kind.as_str())), (1, Some("EVAL")), "{cmd}");
@@ -1582,6 +1586,7 @@ mod tests {
             "FCALL f 1 user:script",
             "SET a 1",
             "EVAL \"return redis.call('SET', 'recall', 'x'..ARGV[1])\" 0 a",
+            "EVAL \"local v = redis.call('GET', KEYS[1]) return v\" 1 redis",
             "EVAL \"redis.call 'PING' return redis.pcall(\\\"INFO\\\")\" 0",
         ] {
             assert!(analyze_redis(cmd, false).is_empty(), "{cmd}");
