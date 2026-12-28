@@ -76,6 +76,27 @@ fn value(s: &Snapshot, row: &[Option<String>], i: usize, d: Dialect) -> String {
     }
 }
 
+/// 快照查询恰好是「一张表 + 若干 `引号标识符 = '文本'` 用 AND 连接」(表格里按主键定位的改动)时,返回它的条件。
+/// 只认这种最朴素的写法:带别名、子查询、LIMIT、反斜杠的一律不合并。
+pub fn point_condition(q: &super::impact::ImpactQuery) -> Option<&str> {
+    static POINT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let eq = r#"(?:"(?:[^"\\]|"")+"|`(?:[^`\\]|``)+`)\s*=\s*'(?:[^'\\]|'')*'"#;
+        regex::Regex::new(&format!(r"(?i)^{eq}(?:\s+AND\s+{eq})*$")).expect("合法正则")
+    });
+    let rest = q.snapshot_sql.strip_prefix("SELECT * FROM ")?.strip_prefix(q.table.as_str())?.trim();
+    let cond = rest.get(..5).filter(|w| w.eq_ignore_ascii_case("WHERE")).map(|_| rest[5..].trim())?;
+    POINT.is_match(cond).then_some(cond)
+}
+
+/// 把同一张表的几条 [`point_condition`] 快照并成一条查询(每行只会出现一次);不足两条或不能合并时为 None。
+pub fn merged_snapshot(group: &[super::impact::ImpactQuery]) -> Option<String> {
+    if group.len() < 2 {
+        return None;
+    }
+    let conds: Vec<String> = group.iter().map(|q| point_condition(q).map(|c| format!("({c})"))).collect::<Option<_>>()?;
+    Some(format!("SELECT * FROM {}\nWHERE {}\n", group[0].table, conds.join(" OR ")))
+}
+
 /// MySQL 里按二进制存的列类型(值按文本取回会失真)。
 fn mysql_binary(data_type: &str) -> bool {
     let t = data_type.to_ascii_lowercase();
@@ -261,6 +282,26 @@ pub fn statements(s: &Snapshot, d: Dialect) -> Result<Vec<String>, Unsupported> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merges_only_plain_key_conditions() {
+        let q = |sql: &str| crate::sql::impact::impact_query(sql, Dialect::Pg).unwrap();
+        let a = q(r#"DELETE FROM "t" WHERE "id" = '1'"#);
+        let b = q(r#"DELETE FROM "t" WHERE "id" = 'it''s' AND "k" = '2'"#);
+        let sql = merged_snapshot(&[a.clone(), b]).unwrap();
+        assert_eq!(sql.trim(), "SELECT * FROM \"t\"\nWHERE (\"id\" = '1') OR (\"id\" = 'it''s' AND \"k\" = '2')");
+        assert_eq!(merged_snapshot(&[a.clone()]), None);
+        for other in [
+            r#"DELETE FROM "t" WHERE "id" = '1' OR "id" = '2'"#,
+            r#"DELETE FROM "t" WHERE "id" = E'a\\b'"#,
+            r#"DELETE FROM "t" WHERE "id" > '1'"#,
+            r#"DELETE FROM "t" WHERE id = 1"#,
+            r#"DELETE FROM "t" AS x WHERE "id" = '1'"#,
+            r#"DELETE FROM "t" WHERE "id" = (SELECT '1')"#,
+        ] {
+            assert_eq!(merged_snapshot(&[a.clone(), q(other)]), None, "{other}");
+        }
+    }
     use Dialect::*;
 
     fn snap(op: WriteOp, pk: &[&str]) -> Snapshot {

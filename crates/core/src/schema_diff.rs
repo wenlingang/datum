@@ -17,6 +17,7 @@ use crate::sql::build::{ident, literal};
 use crate::sql::{commented, comment_text, Dialect};
 use crate::sqlite::alter as sqlite_alter;
 use crate::AppState;
+use futures_util::StreamExt;
 use rust_i18n::t;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -859,6 +860,9 @@ pub fn diff(
     DiffReport { tables, same, sql }
 }
 
+/// 逐表取结构时同时取几张。
+const DETAIL_CONCURRENCY: usize = 8;
+
 /// 读出一个库的全部表结构(不含视图:MySQL 的 SHOW TABLES 会把视图也列出来)。
 async fn snapshot(
     state: &AppState,
@@ -867,11 +871,27 @@ async fn snapshot(
     views: &BTreeMap<String, String>,
 ) -> AppResult<BTreeMap<String, TableDetail>> {
     let mut out = BTreeMap::new();
-    for table in service::list_objects(state, kind, id).await? {
-        if views.contains_key(&table) {
-            continue;
-        }
-        let detail = service::table_detail(state, kind, id, &table).await?;
+    let tables = service::list_objects(state, kind, id).await?.into_iter().filter(|t| !views.contains_key(t));
+    // PG 一次取回整库;别的库逐表取,但几张表同时取(远程库逐张来回会很慢)
+    let mut all = if *kind == DbKind::Pg {
+        crate::pg::browse::all_table_details(&state.pg_pool, id).await?
+    } else {
+        Default::default()
+    };
+    let mut rest = futures_util::stream::iter(tables)
+        .map(|table| {
+            let ready = all.remove(&table);
+            async move {
+                let detail = match ready {
+                    Some(d) => d,
+                    None => service::table_detail(state, kind, id, &table).await?,
+                };
+                Ok::<_, AppError>((table, detail))
+            }
+        })
+        .buffer_unordered(DETAIL_CONCURRENCY);
+    while let Some(r) = rest.next().await {
+        let (table, detail) = r?;
         out.insert(table, detail);
     }
     Ok(out)
@@ -880,7 +900,7 @@ async fn snapshot(
 type Rows = Vec<Vec<Option<String>>>;
 
 async fn rows(state: &AppState, kind: &DbKind, id: &str, sql: &str) -> AppResult<Rows> {
-    Ok(service::query_meta(state, kind, id, sql, None).await?.rows)
+    Ok(service::query_schema(state, kind, id, sql).await?.rows)
 }
 
 fn cell(row: &[Option<String>], i: usize) -> String {

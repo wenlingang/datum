@@ -4,7 +4,7 @@ use crate::sqlite::client::SqlitePool;
 
 /// 列出用户表(排除 sqlite_ 内部表)。
 pub fn list_tables(pool: &SqlitePool, id: &str) -> AppResult<Vec<String>> {
-    let r = pool.query(
+    let r = pool.query_meta(
         id,
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )?;
@@ -24,7 +24,7 @@ pub fn table_detail(pool: &SqlitePool, id: &str, table: &str) -> AppResult<Table
     let tq = table.replace('"', "\"\"");
 
     // PRAGMA table_info: cid(0) name(1) type(2) notnull(3) dflt_value(4) pk(5)
-    let cr = pool.query(id, &format!("PRAGMA table_info(\"{tq}\")"))?;
+    let cr = pool.query_meta(id, &format!("PRAGMA table_info(\"{tq}\")"))?;
     let columns: Vec<ColumnInfo> = cr
         .rows
         .into_iter()
@@ -45,14 +45,14 @@ pub fn table_detail(pool: &SqlitePool, id: &str, table: &str) -> AppResult<Table
         .collect();
 
     // PRAGMA index_list: seq(0) name(1) unique(2) origin(3) partial(4)
-    let il = pool.query(id, &format!("PRAGMA index_list(\"{tq}\")"))?;
+    let il = pool.query_meta(id, &format!("PRAGMA index_list(\"{tq}\")"))?;
     let mut indexes: Vec<IndexInfo> = vec![];
     for r in il.rows {
         let name = r.get(1).cloned().flatten().unwrap_or_default();
         let is_unique = truthy(r.get(2));
         let is_primary = r.get(3).cloned().flatten().as_deref() == Some("pk");
         // PRAGMA index_info: seqno(0) cid(1) name(2)
-        let info = pool.query(
+        let info = pool.query_meta(
             id,
             &format!("PRAGMA index_info(\"{}\")", name.replace('"', "\"\"")),
         )?;
