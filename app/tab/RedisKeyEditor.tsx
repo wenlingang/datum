@@ -412,11 +412,15 @@ function StringBody(props: { ctx: Ctx; value: RedisKeyValue }) {
   let seen = untracked(original);
   /** 草稿是从哪个值改起的:保存时让 core 核对,服务器上已不是它(被别人改过)就不覆盖 */
   const base = signal(seen);
+  /** 最近一次提交的值:重读到它就是自己写进去的,保存期间又输入的草稿改以它为起点,不算冲突 */
+  let submitted: string | null = null;
   let seenKey = untracked(() => props.value.key);
   effect(() => {
     const v = original();
     const k = props.value.key;
     untracked(() => {
+      if (k === seenKey && v === submitted) base.set(v);
+      if (v !== seen || k !== seenKey) submitted = null;
       if (draft() === seen || k !== seenKey) draft.set(v);
       seen = v;
       seenKey = k;
@@ -443,12 +447,14 @@ function StringBody(props: { ctx: Ctx; value: RedisKeyValue }) {
   const hasTree = () => decoded()?.tree != null;
   /** 显示可编辑的编辑器:文本值,或 JSON 切到了「文本」 */
   const editing = () => textual() && !(hasTree() && mode() === "tree");
-  const save = () =>
+  const save = () => {
+    submitted = draft();
     void edit(
       ctx,
       { title: t("rkey.confirm_save", { key: ctx.key }), command: previewCommand(["SET", ctx.key, draft(), "XX"]) },
       { op: "stringSet", old: base(), value: draft() },
     );
+  };
   /** 非 UTF-8 的值识别出了二进制格式(不是回退到的文本 / 十六进制):只读是因为格式,不必再提替换符 */
   const decodedBinary = () => {
     const d = decoded();

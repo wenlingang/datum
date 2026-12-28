@@ -138,6 +138,8 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onUnsaved
   const count = () => statements().length;
 
   async function pickFile() {
+    // 文件内容会整个替换掉编辑器里的:有没导入的输入先问
+    if (text().trim() !== "" && text() !== kept() && !(await confirmDiscard())) return;
     let path: string | null;
     try {
       path = await dialogsNative.pickFile(t("import.choose_file"), "SQL", ["sql"]);
