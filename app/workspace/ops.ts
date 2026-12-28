@@ -117,6 +117,10 @@ export async function exportTable(connId: string, table: string, format: ExportF
   }
 }
 
+/** 连接正在被用:侧栏聚焦着、加载过(导出自己不经侧栏加载),或开着它的 tab。 */
+const inUse = (id: string) =>
+  conns.activeId() === id || conns.state(id) !== undefined || conns.isLoading(id) || workspace.tabs().some((x) => x.connId === id);
+
 /** 导出整个数据库:逐表查询全部行,合成一个 SQL 文件。`cleanup`:完成后删除的临时克隆连接。 */
 export async function exportDatabase(connId: string, cleanup?: string) {
   if (exportingDb) {
@@ -145,7 +149,8 @@ export async function exportDatabase(connId: string, cleanup?: string) {
     toast.error(t("ops.export_failed", { error: errorText(e) }));
   } finally {
     exportingDb = false;
-    if (cleanup) {
+    // 导出期间用户点进了这个库:连接已经在用,留着
+    if (cleanup && !inUse(cleanup)) {
       try {
         deleteConnection(cleanup);
       } catch {

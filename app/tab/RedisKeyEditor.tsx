@@ -48,6 +48,7 @@ export function previewCommand(args: (string | number)[]): string {
 }
 
 interface Pending {
+  connId: string;
   title: string;
   command: string;
   danger: boolean;
@@ -59,36 +60,39 @@ interface WriteOp {
   title: string;
   command: string;
   danger?: boolean;
-  run: () => Promise<unknown>;
+  /** `connId`:确认时的那个连接 */
+  run: (connId: string) => Promise<unknown>;
   /** 成功后的提示;不给用「已保存」 */
   done?: string;
 }
 
 /** 写操作闸门:prod 连接或破坏性操作先弹确认,再执行;失败弹错误提示。返回是否执行成功。 */
-function createGate(connId: string, node: () => string | null) {
+function createGate(connId: () => string, node: () => string | null) {
   const pending = signal<Pending | null>(null);
   const busy = signal(false);
-  const conn = () => conns.get(connId);
+  const conn = () => conns.get(pending()?.connId ?? connId());
   const prod = () => conn()?.env === "prod";
 
   async function write(op: WriteOp): Promise<boolean> {
-    if (prod() || op.danger) {
+    // 每次写都现取连接:弹窗可能常驻,侧栏换了连接也不重建;确认、执行、留痕都用这一个
+    const id = connId();
+    if (conns.get(id)?.env === "prod" || op.danger) {
       const go = await new Promise<boolean>((resolve) =>
-        pending.set({ title: op.title, command: op.command, danger: !!op.danger, resolve }),
+        pending.set({ connId: id, title: op.title, command: op.command, danger: !!op.danger, resolve }),
       );
       if (!go) return false;
     }
     busy.set(true);
     const started = Date.now();
     try {
-      await op.run();
+      await op.run(id);
       // 写操作留痕:记给人看的那条命令
-      recordWrite({ connId, source: "redis", sql: op.command, ok: true, elapsedMs: Date.now() - started });
+      recordWrite({ connId: id, source: "redis", sql: op.command, ok: true, elapsedMs: Date.now() - started });
       toast.success(op.done ?? t("rkey.saved"));
       return true;
     } catch (e) {
-      reportError(connId, e);
-      recordWrite({ connId, source: "redis", sql: op.command, ok: false, error: errorText(e), elapsedMs: Date.now() - started });
+      reportError(id, e);
+      recordWrite({ connId: id, source: "redis", sql: op.command, ok: false, error: errorText(e), elapsedMs: Date.now() - started });
       toast.error(errorText(e));
       return false;
     } finally {
@@ -973,7 +977,7 @@ export function RedisKeyEditor(props: {
   reload: () => Promise<void>;
   onRenamed: (newKey: string) => void;
 }) {
-  const gate = createGate(props.connId, () => props.node);
+  const gate = createGate(() => props.connId, () => props.node);
   const form = signal<FormSpec | null>(null);
   const view = signal<ElementView | null>(null);
   /** 每次写完 +1,Stream 视图据此重读当前页 */
@@ -1140,7 +1144,7 @@ function itemsOf(type: NewType, text: string): string[][] {
 
 /** 侧栏「新建 key」:类型 + 名称 + 初值 + 可选 TTL。 */
 export function NewKeyDialog(props: { connId: string; open: boolean; onClose: () => void; onCreated: (key: string) => void }) {
-  const gate = createGate(props.connId, () => null);
+  const gate = createGate(() => props.connId, () => null);
   const name = signal("");
   const type = signal<NewType>("string");
   const ttl = signal("");
@@ -1184,7 +1188,7 @@ export function NewKeyDialog(props: { connId: string; open: boolean; onClose: ()
     const ok = await gate.write({
       title: t("rkey.confirm_create", { key }),
       command,
-      run: () => db.redisCreateKey(props.connId, null, { key, keyType: type(), items, ttl: secs }),
+      run: (id) => db.redisCreateKey(id, null, { key, keyType: type(), items, ttl: secs }),
       done: t("rkey.created"),
     });
     if (ok) props.onCreated(key);

@@ -670,11 +670,21 @@ export function run(m: TabModel, override?: string, skipHistory = false, skipRis
   }
   const sql = override ?? sqlToRun(m);
   if (!sql.trim()) {
+    m.readOnlyNext = false;
     m.err.set(m.dbKind === "redis" ? t("tab.empty_command") : t("tab.empty_sql"));
     return;
   }
   // `:name` 参数:先填值,代入后再走风险审查与执行
-  if (askParams(m, sql, (bound) => run(m, bound, skipHistory, skipRisk))) return;
+  // 只读标记跟着这次填参走:取消弹框后不留给下一次手动执行
+  const readOnly = m.readOnlyNext;
+  const resume = (bound: string) => {
+    m.readOnlyNext = readOnly;
+    run(m, bound, skipHistory, skipRisk);
+  };
+  if (askParams(m, sql, resume)) {
+    m.readOnlyNext = false;
+    return;
+  }
   if (!skipRisk) {
     const conn = conns.get(m.connId);
     // prod 连接从严:带 WHERE 的 UPDATE / DELETE 也先确认,并预估影响范围;
