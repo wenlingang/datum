@@ -1143,7 +1143,7 @@ function itemsOf(type: NewType, text: string): string[][] {
 }
 
 /** 侧栏「新建 key」:类型 + 名称 + 初值 + 可选 TTL。 */
-export function NewKeyDialog(props: { connId: string; open: boolean; onClose: () => void; onCreated: (key: string) => void }) {
+export function NewKeyDialog(props: { connId: string; open: boolean; onClose: () => void; onCreated: (key: string, connId: string) => void }) {
   const gate = createGate(() => props.connId, () => null);
   const name = signal("");
   const type = signal<NewType>("string");
@@ -1166,6 +1166,7 @@ export function NewKeyDialog(props: { connId: string; open: boolean; onClose: ()
     return k === "string" ? "" : t(`rkey.items_hint_${k}`);
   };
   const submit = async () => {
+    const connId = props.connId;
     const key = name();
     const ttlText = ttl().trim();
     const secs = ttlText === "" ? null : Number(ttlText);
@@ -1191,7 +1192,7 @@ export function NewKeyDialog(props: { connId: string; open: boolean; onClose: ()
       run: (id) => db.redisCreateKey(id, null, { key, keyType: type(), items, ttl: secs }),
       done: t("rkey.created"),
     });
-    if (ok) props.onCreated(key);
+    if (ok) props.onCreated(key, connId);
   };
   return (
     <>

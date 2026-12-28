@@ -201,8 +201,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// 建连用的参数是否相同(不比较密码);名称、颜色、环境、MCP 档位不影响会话。
-    /// 界面侧 `app/store/conns.ts` 的 `sameSession` 要保持一致。
+    /// 建连用的参数是否相同(不比较密码);名称、环境、MCP 档位不影响会话。
     pub fn same_session(&self, other: &Connection) -> bool {
         self.kind == other.kind
             && self.host == other.host

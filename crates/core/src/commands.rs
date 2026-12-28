@@ -34,6 +34,8 @@ pub struct AppState {
     pub transfers: crate::transfer::run::Jobs,
     /// 已连接的 SSH 隧道(按连接 id)
     pub tunnels: crate::ssh::TunnelPool,
+    /// 各连接最近一次加载的整库列信息(遮罩用,见 [`crate::mask::Policy::tables`])
+    pub(crate) columns: Mutex<std::collections::HashMap<String, std::sync::Arc<crate::schema::ColumnsByTable>>>,
     /// 各连接的配置版本:影响会话的配置一改就 +1,按旧配置建的会话不再采用(见 [`crate::service::connect`])
     pub(crate) conn_epochs: Mutex<std::collections::HashMap<String, u64>>,
 }
@@ -57,6 +59,7 @@ impl AppState {
             transfers: Default::default(),
             tunnels: Default::default(),
             conn_epochs: Default::default(),
+            columns: Default::default(),
         }
     }
 
@@ -90,6 +93,7 @@ impl AppState {
         let mut epochs = self.conn_epochs.lock().unwrap();
         *epochs.entry(id.to_string()).or_default() += 1;
         crate::service::detach(self, id);
+        self.columns.lock().unwrap().remove(id);
     }
 
     fn repo(&self) -> ConnectionRepo {
@@ -143,6 +147,15 @@ pub fn save_connection(
     conn: Connection,
     password: Option<String>,
 ) -> AppResult<Connection> {
+    save_connection_checked(state, conn, password).map(|(c, _)| c)
+}
+
+/// 同 [`save_connection`],另返回影响会话的配置(主机、库、密码等)是否变了 —— 变了就已断开旧会话。
+pub fn save_connection_checked(
+    state: &AppState,
+    conn: Connection,
+    password: Option<String>,
+) -> AppResult<(Connection, bool)> {
     let _g = state.lock.lock().unwrap();
     let mut all = state.repo().load()?;
     let mut conn = conn;
@@ -152,7 +165,11 @@ pub fn save_connection(
     // 换了主机、库、密码等:旧会话还连着原来的服务器,不能再用;只改名称、环境这类的不动会话
     let new_secret = ssh_secret.is_some() && conn.ssh.as_ref().is_some_and(|s| s.auth != SshAuth::Agent);
     let session_changed = existing.as_ref().is_some_and(|e| {
-        password.as_ref().is_some_and(|pw| e.plaintext_password.as_ref() != Some(pw)) || new_secret || !e.same_session(&conn)
+        // 重新输入同一个密码不算变
+        let new_password = || {
+            password.as_ref().is_some_and(|pw| credentials::stored_password(&state.backend, e).ok().flatten().as_ref() != Some(pw))
+        };
+        new_secret || !e.same_session(&conn) || new_password()
     });
     // 改了环境:密码和 SSH 密钥的存放位置跟着变(明文 ↔ 钥匙串,钥匙串条目名带环境)
     let moved = existing.as_ref().filter(|e| e.env != conn.env);
@@ -206,7 +223,7 @@ pub fn save_connection(
         }
         let _ = credentials::delete_ssh_secret(&state.backend, e);
     }
-    Ok(sanitize(stored))
+    Ok((sanitize(stored), session_changed))
 }
 
 pub fn delete_connection(state: &AppState, id: String) -> AppResult<()> {

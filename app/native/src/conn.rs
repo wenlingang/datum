@@ -19,12 +19,14 @@ impl Store {
         core_cmd::list_connections(&state()).map_err(err).and_then(json)
     }
 
-    /// 保存连接(新建或覆盖同 id);`password` 为 null 时保留原密码。返回保存后的连接。
+    /// 保存连接(新建或覆盖同 id);`password` 为 null 时保留原密码。返回保存后的连接,
+    /// 另带 `sessionChanged`:影响会话的配置变了,旧会话已断开。
     pub fn save_connection(conn: JsonValue, password: Option<String>) -> Result<JsonValue, String> {
         let conn: Connection = from(conn, "connection")?;
-        core_cmd::save_connection(&state(), conn, password)
-            .map_err(err)
-            .and_then(json)
+        let (saved, changed) = core_cmd::save_connection_checked(&state(), conn, password).map_err(err)?;
+        let mut v = json(saved)?;
+        v["sessionChanged"] = changed.into();
+        Ok(v)
     }
 
     /// 删除连接(连同钥匙串里的密码)。

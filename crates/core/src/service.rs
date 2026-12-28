@@ -101,7 +101,7 @@ pub async fn disconnect(state: &AppState, kind: &DbKind, id: &str) {
         DbKind::Redis => {
             // 实时会话的专用连接可能经同一条隧道:先停掉它们(退订、关连接、结束后台任务)
             state.redis_pool.stop_lives(&id).await;
-            state.redis_pool.abandon_evals(&id).await;
+            state.redis_pool.abandon_evals(&id);
             state.redis_pool.disconnect(&id).await;
             Ok(())
         }
@@ -995,8 +995,15 @@ pub async fn create_table_ddl(
 /// 整库列速览(补全与 AI 上下文用)。
 pub async fn fetch_columns(state: &AppState, kind: &DbKind, id: &str) -> AppResult<ColumnsByTable> {
     let dialect = Dialect::from_kind(kind).ok_or_else(unsupported)?;
+    let epoch = state.conn_epoch(id);
     let r = query_meta(state, kind, id, schema::columns_sql(dialect), None).await?;
-    Ok(schema::rows_to_column_map(&r.rows))
+    let map = schema::rows_to_column_map(&r.rows);
+    // 留一份给遮罩用(展开 UNION 里的 `*`);期间改了连接配置的不留
+    let epochs = state.conn_epochs.lock().unwrap();
+    if epochs.get(id).copied().unwrap_or(0) == epoch {
+        state.columns.lock().unwrap().insert(id.to_string(), std::sync::Arc::new(map.clone()));
+    }
+    Ok(map)
 }
 
 /// 整库外键 + 主键(ER 图用)。

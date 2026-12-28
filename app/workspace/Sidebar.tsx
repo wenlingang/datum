@@ -302,8 +302,7 @@ function TablesPane(props: { conn: Connection; search: string; onSearch: (v: str
             connId={conn().id}
             open={newKeyOpen()}
             onClose={() => newKeyOpen.set(false)}
-            onCreated={(key) => {
-              const id = conn().id;
+            onCreated={(key, id) => {
               newKeyOpen.set(false);
               void refreshTables(id);
               openTable(id, key);

@@ -175,17 +175,11 @@ const sameServer = (a: Connection, b: Connection): boolean =>
       (a.ssh.proxyJump ?? "") === (b.ssh.proxyJump ?? "")
     : !a.ssh && !b.ssh);
 
-/** 建连参数是否相同(不比较密码);与 core 的 `Connection::same_session` 一致。 */
-const sameSession = (a: Connection, b: Connection): boolean =>
-  sameServer(a, b) && a.database === b.database && (a.filePath ?? null) === (b.filePath ?? null) && a.sslMode === b.sslMode;
-
 /** 保存连接。影响会话的配置(主机、库、密码等)变了时 core 已断开旧会话,这里丢弃旧缓存;
  *  只改名称、环境这类的不动会话,没提交的事务还在。返回保存后的连接。 */
 export function saveConnection(conn: Connection, password: string | null): Connection {
-  const prev = conns.get(conn.id);
-  const newSecret = !!conn.ssh && conn.ssh.auth !== "agent" && conn.ssh.secret != null;
-  const saved = store.saveConnection(conn, password);
-  if (!prev || password !== null || newSecret || !sameSession(prev, saved)) invalidate(saved.id);
+  const { sessionChanged, ...saved } = store.saveConnection(conn, password);
+  if (sessionChanged) invalidate(saved.id);
   reloadConnections();
   return saved;
 }
