@@ -1,6 +1,6 @@
 //! SQL 文本工具:格式化、拆语句、风险检查、拼分页 SQL 等(纯计算,同步)。
 
-use crate::runtime::from;
+use crate::runtime::{from, spawn};
 use datum_core::core::connection::DbKind;
 use datum_core::sql::risk::{self, RiskFinding, RiskLevel};
 use datum_core::sql::{Dialect, build, format, stmt};
@@ -37,6 +37,26 @@ fn finding_json(f: RiskFinding) -> serde_json::Map<String, JsonValue> {
 /// 风险检查结果 → `[{ sql, level, kind, object }]`。
 pub(crate) fn findings_json(findings: Vec<RiskFinding>) -> JsonValue {
     JsonValue::Array(findings.into_iter().map(|f| JsonValue::Object(finding_json(f))).collect())
+}
+
+/// 风险检查;`strict` 见 `Sql.analyze`。
+fn review(doc: &str, strict: bool) -> JsonValue {
+    findings_json(if strict { risk::analyze_sql_strict(doc) } else { risk::analyze_sql(doc) })
+}
+
+/// 同 [`review`],每条另带 `schemaChange` / `assessOnly`(见 `Sql.analyzeMysql`)。
+fn review_mysql(doc: &str, strict: bool) -> JsonValue {
+    JsonValue::Array(
+        risk::analyze_sql_mysql(doc, strict)
+            .into_iter()
+            .map(|m| {
+                let mut o = finding_json(m.finding);
+                o.insert("schemaChange".into(), m.schema_change.into());
+                o.insert("assessOnly".into(), m.assess_only.into());
+                JsonValue::Object(o)
+            })
+            .collect(),
+    )
 }
 
 /// SQL 文本工具。
@@ -79,28 +99,20 @@ impl Sql {
 
     /// SQL 风险检查:破坏性语句清单。`strict`(prod 连接)时带 WHERE 的 UPDATE / DELETE 也列出。
     pub fn analyze(doc: String, strict: bool) -> JsonValue {
-        findings_json(if strict {
-            risk::analyze_sql_strict(&doc)
-        } else {
-            risk::analyze_sql(&doc)
-        })
+        review(&doc, strict)
     }
 
     /// MySQL 连接的风险检查:同 `analyze`,另把改表结构的语句(ALTER TABLE、CREATE / DROP INDEX … ON、
     /// OPTIMIZE TABLE)也列出,每条多带 `schemaChange`(要做锁表 / 重建评估)与 `assessOnly`
     /// (只因改表结构才列出,非 prod 连接评估为高风险时才需要确认)。
     pub fn analyze_mysql(doc: String, strict: bool) -> JsonValue {
-        JsonValue::Array(
-            risk::analyze_sql_mysql(&doc, strict)
-                .into_iter()
-                .map(|m| {
-                    let mut o = finding_json(m.finding);
-                    o.insert("schemaChange".into(), m.schema_change.into());
-                    o.insert("assessOnly".into(), m.assess_only.into());
-                    JsonValue::Object(o)
-                })
-                .collect(),
-        )
+        review_mysql(&doc, strict)
+    }
+
+    /// 整份脚本从严审查(导入到 prod 前),在后台线程上算:几万条语句时不冻住界面。
+    /// `mysql` 时同 `analyze_mysql`,否则同 `analyze`。
+    pub async fn review_script(doc: String, mysql: bool) -> Result<JsonValue, String> {
+        spawn(async move { if mysql { review_mysql(&doc, true) } else { review(&doc, true) } }).await
     }
 
     /// Redis 命令风险检查。`strict`(prod 连接)时可能写入的命令也列出。

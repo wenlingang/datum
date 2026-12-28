@@ -335,6 +335,8 @@ export const sql = {
   analyze: (doc: string, strict = false) => Sql.analyze(doc, strict) as RiskFinding[],
   /** MySQL:另把改表结构的语句列出(带 schemaChange / assessOnly),执行前评估锁表与重建风险 */
   analyzeMysql: (doc: string, strict = false) => Sql.analyzeMysql(doc, strict) as RiskFinding[],
+  /** 整份脚本从严审查(导入到 prod 前),后台线程上算,不冻界面 */
+  reviewScript: async (doc: string, kind: DbKind) => (await Sql.reviewScript(doc, kind === "mysql")) as RiskFinding[],
   analyzeRedis: (cmd: string, strict: boolean) => Sql.analyzeRedis(cmd, strict) as RiskFinding[],
   analyzeLua: (script: string) => Sql.analyzeLua(script) as TabTypes.LuaAnalysis,
   keySlots: (keys: string[]) => Sql.keySlots(keys) as TabTypes.LuaSlotCheck,
