@@ -472,7 +472,12 @@ pub fn sql_completions_in(
         });
     }
 
-    let tail = &stmt_before[stmt_before.len().saturating_sub(40)..];
+    // 取光标前约 40 字节;起点落在多字节字符(中文)中间时往后移到字符边界
+    let mut tail_start = stmt_before.len().saturating_sub(40);
+    while !stmt_before.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = &stmt_before[tail_start..];
     let tail = tail.trim_start_matches(|c: char| !c.is_ascii());
 
     // JOIN 表名之后:按外键给出 ON 条件
@@ -1112,6 +1117,18 @@ pub fn redis_completions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 光标前 40 字节的起点落在汉字中间时不能 panic,照常给出补全。
+    #[test]
+    fn multibyte_text_before_cursor_does_not_panic() {
+        let cols: ColumnsByTable =
+            [("t".to_string(), vec![ColumnBrief { name: "code".into(), data_type: "text".into() }])].into_iter().collect();
+        for pad in 0..6 {
+            let text = format!("SELECT '中文中文中文中文中文中文中文中文' AS a{}, co", "x".repeat(pad));
+            let r = sql_completions_in(Some(Dialect::Pg), &text, text.len(), &["t".into()], &cols, &[], true);
+            assert!(r.is_some(), "{text}");
+        }
+    }
     use crate::schema::ColumnBrief;
 
     fn schema() -> (Vec<String>, ColumnsByTable) {
