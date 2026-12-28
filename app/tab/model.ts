@@ -774,9 +774,9 @@ export function run(m: TabModel, override?: string, skipHistory = false, skipRis
     void runMany(m, statements, skipHistory);
     return;
   }
-  beginRun(m);
   const query = sqlText.isQuery(sql);
   const write = isWrite(m, sql);
+  beginRun(m);
   m.lastRun.set({ sql, explain: false });
   m.undo.set(null);
   const go = (undo: UndoPrep | null) => {
