@@ -132,3 +132,46 @@ test("窗口在后台时生成完成:发系统通知(只写连接名、行数与
   expect(shown[0].body).toBe("testdata · 5 rows → notes");
   app.dispose();
 });
+
+test("改过方案再关闭:先确认;没改过直接关", async () => {
+  const app = await open("../App.tsx", desktop);
+  await app.press("id:rail-c-td");
+  await app.waitFor("id:table-list >> label:notes");
+  await openDialog(app, "notes");
+  await app.press("id:testdata-dialog-dismiss");
+  await app.waitFor("id:testdata-dialog", { state: "gone" });
+  expect(app.dialogs().length).toBe(0);
+  await openDialog(app, "notes");
+  await app.clear("id:testdata-rows");
+  await app.type("id:testdata-rows", "7");
+  // 没设 handler:按「继续编辑」
+  await app.press("id:testdata-dialog-dismiss");
+  await app.waitUntil(() => app.dialogs().length === 1, { timeout: 5000 });
+  expect(app.value("id:testdata-rows")).toBe("7");
+  app.onDialog(() => "Discard");
+  await app.press("id:testdata-dialog-dismiss");
+  await app.waitFor("id:testdata-dialog", { state: "gone" });
+  app.dispose();
+});
+
+// 放在这里:这组夹具配好了 AI(假服务),输入框可用
+test("AI 输入框里没发送的文字:切换工作台、关掉面板再打开都还在", async () => {
+  const app = await open("../App.tsx", desktop);
+  await app.press("id:rail-c-td");
+  await app.waitFor("id:table-list >> label:products");
+  await app.press("id:toggle-ai");
+  await app.waitFor("id:ai-input");
+  await app.type("id:ai-input", "a long question");
+  await app.keyboard.press("mod+j");
+  await app.waitFor("id:ai-workbench");
+  expect(app.value("id:ai-input")).toBe("a long question");
+  await app.keyboard.press("mod+j");
+  await app.waitFor("id:ai-workbench", { state: "gone" });
+  expect(app.value("id:ai-input")).toBe("a long question");
+  await app.press("id:toggle-ai");
+  await app.waitFor("id:ai-input", { state: "gone" });
+  await app.press("id:toggle-ai");
+  await app.waitFor("id:ai-input");
+  expect(app.value("id:ai-input")).toBe("a long question");
+  app.dispose();
+});
