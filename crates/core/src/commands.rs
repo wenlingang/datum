@@ -22,6 +22,8 @@ pub struct AppState {
     pub redis_pool: RedisPool,
     pub my_pool: MyPool,
     pub sqlite_pool: SqlitePool,
+    /// 编辑器正在进行的各次执行(「停止」按它找要停的那次)
+    pub runs: crate::exec::Runs,
     /// SQLite 的 CSV / JSON 导入任务(按连接 id)
     pub sqlite_imports: crate::sqlite::import_data::Jobs,
     /// 导入 SQL 的后台任务(按连接 id)
@@ -48,6 +50,7 @@ impl AppState {
             redis_pool: RedisPool::default(),
             my_pool: MyPool::default(),
             sqlite_pool: SqlitePool::default(),
+            runs: Default::default(),
             sqlite_imports: Default::default(),
             sql_imports: Default::default(),
             data_diffs: Default::default(),

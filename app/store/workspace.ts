@@ -89,6 +89,8 @@ const resultToolsProvider = signal<{ fn: ToolsProvider } | null>(null);
 let nextTabId = 1;
 /** tab/ 注册:这个 tab 有没有还没提交的暂存编辑(关闭前要确认) */
 let stagedGuard: ((tab: WorkTab) => boolean) | null = null;
+/** tab/ 注册:这个 tab 有没有能停止的语句在执行(关闭前要问停不停)、怎么停 */
+let runningGuard: { running: (tab: WorkTab) => boolean; stop: (tab: WorkTab) => void } | null = null;
 
 export const workspace = {
   tabs: () => tabs(),
@@ -177,14 +179,70 @@ export function setStagedGuard(fn: ((tab: WorkTab) => boolean) | null) {
   stagedGuard = fn;
 }
 
+/** tab/ 注册执行中的判断与停止:关 tab 前据此询问。 */
+export function setRunningGuard(guard: typeof runningGuard) {
+  runningGuard = guard;
+}
+
 const stagedIn = (list: WorkTab[]) => (stagedGuard ? list.filter((x) => stagedGuard!(x)) : []);
+const runningIn = (list: WorkTab[]) => (runningGuard ? list.filter((x) => runningGuard!.running(x)) : []);
+const tabNames = (list: WorkTab[]) => list.map((x) => `“${x.title()}”`).join(", ");
+
+/** 某个连接上有未提交暂存修改的 tab 名字;没有为 null(删除连接的确认框用)。 */
+export function stagedTabNames(connId: string): string | null {
+  const list = stagedIn(tabs().filter((x) => x.connId === connId));
+  return list.length > 0 ? tabNames(list) : null;
+}
+
+/** 退出应用前:任一连接有未提交的暂存修改就先确认;没有直接放行。 */
+export async function confirmQuit(): Promise<boolean> {
+  const staged = stagedIn(tabs());
+  if (staged.length === 0) return true;
+  const { action } = await AlertDialog.show({
+    title: t("workspace.close_staged_title"),
+    description: t("workspace.quit_staged_desc", { tabs: tabNames(staged) }),
+    actions: [
+      { id: "cancel", label: t("workspace.close_staged_cancel"), role: "cancel" },
+      { id: "quit", label: t("workspace.quit_staged_confirm"), role: "destructive" },
+    ],
+    closeOnEscape: true,
+  });
+  return action === "quit";
+}
+
+/** 有没有需要在退出前确认的暂存修改。 */
+export const hasStagedTabs = () => stagedIn(tabs()).length > 0;
+
+/** 关闭这些 tab 前的确认:先问丢不丢暂存,再问执行中的语句停不停(停止并关闭 / 继续在后台执行 / 取消)。
+ *  调用方先用 needsConfirm 判断,都没有就不弹、同步关闭。 */
+async function confirmClose(list: WorkTab[]): Promise<boolean> {
+  const staged = stagedIn(list);
+  if (staged.length > 0 && !(await confirmDropStaged(staged))) return false;
+  const running = runningIn(list);
+  if (running.length === 0) return true;
+  const { action } = await AlertDialog.show({
+    title: t("workspace.close_running_title"),
+    description: t("workspace.close_running_desc", { tabs: tabNames(running) }),
+    actions: [
+      { id: "cancel", label: t("workspace.close_staged_cancel"), role: "cancel" },
+      { id: "background", label: t("workspace.close_running_background") },
+      { id: "stop", label: t("workspace.close_running_stop"), role: "destructive" },
+    ],
+    closeOnEscape: true,
+  });
+  // 对话框开着时可能已经执行完:只停还在跑的
+  if (action === "stop") for (const x of runningIn(running)) runningGuard?.stop(x);
+  return action === "stop" || action === "background";
+}
+
+const needsConfirm = (list: WorkTab[]) => stagedIn(list).length > 0 || runningIn(list).length > 0;
 
 /** 确认丢弃这些 tab 里的暂存编辑(丢弃并关闭 / 取消)。调用方先用 stagedIn 判断有没有,没有就不弹、同步关闭。 */
 async function confirmDropStaged(staged: WorkTab[]): Promise<boolean> {
   const { action } = await AlertDialog.show({
     title: t("workspace.close_staged_title"),
     description: t("workspace.close_staged_desc", {
-      tabs: staged.map((x) => `“${x.title()}”`).join(", "),
+      tabs: tabNames(staged),
       key: shortcutLabel("tab::Commit"),
     }),
     actions: [
@@ -196,12 +254,12 @@ async function confirmDropStaged(staged: WorkTab[]): Promise<boolean> {
   return action === "discard";
 }
 
-/** 关闭 tab;有暂存编辑时先确认。若它是该连接的激活 tab,激活同连接里原位置的邻居(右边优先,其次左边)。 */
+/** 关闭 tab;有暂存编辑、或语句还在执行时先确认。若它是该连接的激活 tab,激活同连接里原位置的邻居(右边优先,其次左边)。 */
 export function closeTab(id: string) {
   const closing = tabs().find((t) => t.id === id);
   if (!closing) return;
-  if (stagedIn([closing]).length > 0) {
-    void confirmDropStaged([closing]).then((ok) => {
+  if (needsConfirm([closing])) {
+    void confirmClose([closing]).then((ok) => {
       if (ok) dropTab(id);
     });
     return;
@@ -232,12 +290,12 @@ export function dropTab(id: string) {
   });
 }
 
-/** 关闭同连接下的其他 tab(其中有暂存编辑时先确认)。 */
+/** 关闭同连接下的其他 tab(其中有暂存编辑、或语句还在执行时先确认)。 */
 export async function closeOtherTabs(id: string) {
   const keep = tabs().find((t) => t.id === id);
   if (!keep) return;
-  const staged = stagedIn(tabs().filter((t) => t.id !== id && t.connId === keep.connId));
-  if (staged.length > 0 && !(await confirmDropStaged(staged))) return;
+  const others = tabs().filter((t) => t.id !== id && t.connId === keep.connId);
+  if (needsConfirm(others) && !(await confirmClose(others))) return;
   batch(() => {
     tabs.update((l) => l.filter((t) => t.id === id || t.connId !== keep.connId));
     focusTab(keep);
@@ -259,8 +317,7 @@ export async function closeTabsBeside(id: string, side: "left" | "right") {
   if (!keep) return;
   const beside = tabsBeside(id, side);
   if (!beside.length) return;
-  const staged = stagedIn(beside);
-  if (staged.length > 0 && !(await confirmDropStaged(staged))) return;
+  if (needsConfirm(beside) && !(await confirmClose(beside))) return;
   const drop = new Set(beside.map((t) => t.id));
   const active = workspace.activeTab();
   batch(() => {

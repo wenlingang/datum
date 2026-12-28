@@ -96,6 +96,30 @@ workspace:
     en: "Staged edits in %{tabs} haven't been committed (%{key}). Closing discards them."
     zh-CN: "%{tabs} 里暂存的修改还没提交(%{key}),关闭后会丢失"
     zh-TW: "%{tabs} 裡暫存的修改還沒提交(%{key}),關閉後會遺失"
+  close_running_title:
+    en: "A statement is still running"
+    zh-CN: "语句还在执行"
+    zh-TW: "陳述式仍在執行"
+  close_running_desc:
+    en: "%{tabs} is still running a statement. If it keeps running in the background, you won't be able to stop it or see its result after the tab closes."
+    zh-CN: "%{tabs} 里的语句还没执行完。留在后台执行的话,关闭后就不能再停止它,也看不到结果"
+    zh-TW: "%{tabs} 裡的陳述式還沒執行完。留在背景執行的話,關閉後就不能再停止它,也看不到結果"
+  close_running_stop:
+    en: "Stop and Close"
+    zh-CN: "停止并关闭"
+    zh-TW: "停止並關閉"
+  close_running_background:
+    en: "Keep Running in Background"
+    zh-CN: "继续在后台执行"
+    zh-TW: "繼續在背景執行"
+  quit_staged_desc:
+    en: "Staged edits in %{tabs} haven't been committed. Quitting discards them."
+    zh-CN: "%{tabs} 里暂存的修改还没提交,退出后会丢失"
+    zh-TW: "%{tabs} 裡暫存的修改還沒提交,退出後會遺失"
+  quit_staged_confirm:
+    en: "Discard and Quit"
+    zh-CN: "丢弃并退出"
+    zh-TW: "捨棄並退出"
   close_staged_confirm:
     en: "Discard and Close"
     zh-CN: "丢弃并关闭"
@@ -591,6 +615,10 @@ ops:
     en: "This can't be undone. The password saved in the Keychain will also be removed."
     zh-CN: "此操作不可撤销,并会清除钥匙串中保存的密码。"
     zh-TW: "此操作無法復原,並會清除鑰匙圈中儲存的密碼。"
+  delete_conn_staged:
+    en: "Staged edits in %{tabs} haven't been committed and will be lost."
+    zh-CN: "%{tabs} 里还有未提交的修改,会一并丢失。"
+    zh-TW: "%{tabs} 裡還有未提交的修改,會一併遺失。"
   delete_conn_desc:
     en: "This can't be undone."
     zh-CN: "此操作不可撤销。"

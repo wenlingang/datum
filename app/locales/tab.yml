@@ -398,6 +398,10 @@ tab:
     en: "Commit"
     zh-CN: "提交"
     zh-TW: "提交"
+  run_cancelled:
+    en: "Cancelled"
+    zh-CN: "已取消"
+    zh-TW: "已取消"
   commit_failed:
     en: "Commit failed: %{error}"
     zh-CN: "提交失败:%{error}"

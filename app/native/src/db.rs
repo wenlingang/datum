@@ -5,7 +5,7 @@
 use crate::runtime::{err, from, json, spawn, state};
 use datum_core::core::connection::DbKind;
 use datum_core::pg::edit::{CellEdit, RowDelete};
-use datum_core::service;
+use datum_core::{exec, service};
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
 
@@ -78,10 +78,17 @@ impl Db {
             .and_then(json)
     }
 
-    /// 执行 SQL:`{ columns, rows, affected }`。`max_rows` 为 null 时不限行数。
-    pub async fn query(kind: String, id: String, sql: String, max_rows: Option<u32>) -> Result<JsonValue, String> {
+    /// 执行 SQL:`{ columns, rows, affected }`。`max_rows` 为 null 时不限行数;
+    /// `run` 是这次执行的 id,给了才能用 `cancel_query` 停止。
+    pub async fn query(
+        kind: String,
+        id: String,
+        sql: String,
+        max_rows: Option<u32>,
+        run: Option<String>,
+    ) -> Result<JsonValue, String> {
         let k = kind_of(&kind)?;
-        spawn(async move { service::query(&state(), &k, &id, &sql, max_rows).await })
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), service::query(&st, &k, &id, &sql, max_rows)).await })
             .await?
             .map_err(err)
             .and_then(json)
@@ -93,19 +100,20 @@ impl Db {
         id: String,
         sql: String,
         max_rows: Option<u32>,
+        run: Option<String>,
     ) -> Result<JsonValue, String> {
         let k = kind_of(&kind)?;
-        spawn(async move { service::query_read_only(&state(), &k, &id, &sql, max_rows).await })
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), service::query_read_only(&st, &k, &id, &sql, max_rows)).await })
             .await?
             .map_err(err)
             .and_then(json)
     }
 
-    /// 停止该连接上编辑器正在执行的语句(PG / MySQL;其他类型返回 false)。
-    /// 返回是否发出了有效的取消;被停的那次执行会以服务器的「已取消」报错结束。
-    pub async fn cancel_query(kind: String, id: String) -> Result<bool, String> {
+    /// 停止 `run` 这次执行(Redis 不支持,返回 false):正在跑就在数据库端中止,还在排队就不再执行,
+    /// 同一连接上别的执行不受影响。返回是否发出了有效的取消;被停的那次以「已取消」报错结束。
+    pub async fn cancel_query(kind: String, id: String, run: String) -> Result<bool, String> {
         let k = kind_of(&kind)?;
-        spawn(async move { service::cancel_query(&state(), &k, &id).await })
+        spawn(async move { service::stop_run(&state(), &k, &id, &run).await })
             .await?
             .map_err(err)
     }
@@ -123,9 +131,9 @@ impl Db {
     /// MySQL / MariaDB 改表结构语句的风险评估(只读版本与表信息,不执行 ALTER):
     /// `{ ops, algorithm, rebuild, blocksWrites, risk, rows, bytes, duration, guarded, … }`;
     /// 不是 MySQL 或不是改表结构的语句返回 null。
-    pub async fn alter_assess(kind: String, id: String, sql: String) -> Result<JsonValue, String> {
+    pub async fn alter_assess(kind: String, id: String, sql: String, run: Option<String>) -> Result<JsonValue, String> {
         let k = kind_of(&kind)?;
-        spawn(async move { service::alter_assess(&state(), &k, &id, &sql).await })
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), service::alter_assess(&st, &k, &id, &sql)).await })
             .await?
             .map_err(err)
             .and_then(json)
@@ -133,9 +141,9 @@ impl Db {
 
     /// 执行写语句前的撤销准备:抓取会被改动的原始行,生成反向语句
     /// `{ statements, rows, reason }`(不能撤销时 statements 为空、reason 说明原因)。
-    pub async fn undo_prepare(kind: String, id: String, sql: String) -> Result<JsonValue, String> {
+    pub async fn undo_prepare(kind: String, id: String, sql: String, run: Option<String>) -> Result<JsonValue, String> {
         let k = kind_of(&kind)?;
-        spawn(async move { service::undo_prepare(&state(), &k, &id, &sql).await })
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), service::undo_prepare(&st, &k, &id, &sql)).await })
             .await?
             .map_err(err)
             .and_then(json)
@@ -207,17 +215,17 @@ impl Db {
     }
 
     /// SQLite:连接上 legacy_alter_table / foreign_keys 的当前值 `{ legacyAlterTable, foreignKeys }`。
-    pub async fn sqlite_session_flags(id: String) -> Result<JsonValue, String> {
-        spawn(async move { service::sqlite_session_flags(&state(), &id).await })
+    pub async fn sqlite_session_flags(id: String, run: Option<String>) -> Result<JsonValue, String> {
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), service::sqlite_session_flags(&st, &id)).await })
             .await?
             .map_err(err)
             .and_then(json)
     }
 
     /// SQLite:多语句执行出错后善后——回滚未结束的事务、恢复执行前的设置;返回是否回滚了事务。
-    pub async fn sqlite_recover(id: String, before: JsonValue) -> Result<bool, String> {
+    pub async fn sqlite_recover(id: String, before: JsonValue, run: Option<String>) -> Result<bool, String> {
         let before = from(before, "before")?;
-        spawn(async move { service::sqlite_recover(&state(), &id, &before).await })
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), service::sqlite_recover(&st, &id, &before)).await })
             .await?
             .map_err(err)
     }
@@ -597,9 +605,9 @@ impl Db {
     }
 
     /// 执行计划:`{ tree, raw, analyzed, totalMs }`;`analyze` 会真正执行(只接受只读语句,只读会话里限时)。
-    pub async fn explain_plan(kind: String, id: String, sql: String, analyze: bool) -> Result<JsonValue, String> {
+    pub async fn explain_plan(kind: String, id: String, sql: String, analyze: bool, run: Option<String>) -> Result<JsonValue, String> {
         let k = kind_of(&kind)?;
-        spawn(async move { datum_core::explain::explain(&state(), &k, &id, &sql, analyze).await })
+        spawn(async move { let st = state(); exec::scope(&st.runs, run.as_deref(), datum_core::explain::explain(&st, &k, &id, &sql, analyze)).await })
             .await?
             .map_err(err)
             .and_then(json)
