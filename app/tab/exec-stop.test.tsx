@@ -20,6 +20,13 @@ async function replaceSql(app: App, sql: string) {
   await app.type("id:sql-editor", sql);
 }
 
+/** 执行过一次后焦点不在编辑器里:先点回当前这句,再全选改成新的。 */
+async function retype(app: App, current: string, sql: string) {
+  await app.press(`text:${current}`);
+  await app.keyboard.press("mod+a");
+  await app.type("id:sql-editor", sql);
+}
+
 async function stagePrefix(app: App, cell: string, prefix: string) {
   await app.rightClick(`id:result-grid >> text:${cell}`);
   await app.chooseMenuItem("Edit");
@@ -58,7 +65,7 @@ test("两个标签页共用连接:停排队的那个不影响正在跑的,正在
   await app.press("id:stop");
   await app.waitUntil(() => app.texts().includes("Cancelled"), { timeout: 5000 });
   // 第一个还在跑,停它才停
-  await app.press("id:tab:SQL Query >> nth=0");
+  await app.press("id:tab:SQL Query");
   expect(app.shows("id:stop")).toBe(true);
   await app.press("id:stop");
   await app.waitUntil(() => app.texts().some((s) => s.includes("interrupted")), { timeout: 5000 });
@@ -104,13 +111,13 @@ test("提交期间排序后提交失败:有提示,暂存还在", async () => {
     },
   });
   await app.press("id:tab:products");
-  await app.waitUntil(() => app.texts().includes("Coffee 5"), T);
-  await stagePrefix(app, "Coffee 5", "X ");
+  await app.waitUntil(() => app.texts().includes("Coffee 7"), T);
+  await stagePrefix(app, "Coffee 7", "X ");
   await hold(app);
   await app.press("id:tab:products");
   await app.keyboard.press("mod+s");
   await app.press("id:th:name");
-  await app.press("id:tab:SQL Query >> nth=1");
+  await app.press("id:tab:SQL Query 2");
   await app.press("id:stop");
   await app.waitUntil(() => app.texts().some((s) => s.startsWith("Commit failed") && s.includes("boom")), T);
   await app.press("id:tab:products");
@@ -129,13 +136,13 @@ test("撤销确认按钮连点两次:只执行一次", async () => {
   await app.press("id:run");
   await app.waitFor("id:undo", T);
   await hold(app);
-  await app.press("id:tab:SQL Query >> nth=0");
+  await app.press("id:tab:SQL Query");
   await app.press("id:undo");
   await app.waitFor("id:undo-dialog");
   await app.press("id:undo-confirm");
   await app.press("id:undo-confirm").catch(() => {});
   await app.press("id:undo-cancel");
-  await app.press("id:tab:SQL Query >> nth=1");
+  await app.press("id:tab:SQL Query 2");
   await app.press("id:stop");
   await app.waitFor("text:Undone: 1 rows restored", T);
   await app.wait(500);
@@ -149,9 +156,10 @@ test("多条语句一条都没发出就停止:不回滚别处开着的事务", a
   await replaceSql(app, "CREATE TABLE keep_txn (id INTEGER PRIMARY KEY)");
   await app.press("id:run");
   await app.waitFor("id:open:keep_txn", T);
+  let current = "CREATE TABLE keep_txn (id INTEGER PRIMARY KEY)";
   for (const sql of ["BEGIN", "INSERT INTO keep_txn VALUES (1)"]) {
-    await app.keyboard.press("mod+a");
-    await app.type("id:sql-editor", sql);
+    await retype(app, current, sql);
+    current = sql;
     await app.press("id:run");
     await app.waitUntil(() => app.texts().some((s) => s.startsWith("Executed successfully")), T);
     await app.wait(300);
@@ -164,16 +172,15 @@ test("多条语句一条都没发出就停止:不回滚别处开着的事务", a
   await app.waitFor("id:stop", T);
   await app.press("id:stop");
   await app.waitFor("id:stop", { state: "gone", timeout: 3000 });
-  await app.press("id:tab:SQL Query >> nth=1");
+  await app.press("id:tab:SQL Query 2");
   await app.press("id:stop");
   await app.waitFor("id:stop", { state: "gone", ...T });
   // 事务还在:能提交,数据没丢
-  await app.press("id:tab:SQL Query >> nth=0");
-  await app.press("text:INSERT INTO keep_txn VALUES (1)");
-  await app.keyboard.press("mod+a");
-  await app.type("id:sql-editor", "COMMIT");
+  await app.press("id:tab:SQL Query");
+  await retype(app, current, "COMMIT");
   await app.press("id:run");
   await app.wait(500);
+  expect(app.texts().some((s) => s.startsWith("Executed successfully"))).toBe(true);
   expect(app.shows("id:query-error")).toBe(false);
   app.dispose();
 });
@@ -183,8 +190,7 @@ test("脚本先提交了执行前的事务,再出错:只回滚它自己新开的
   await replaceSql(app, "BEGIN");
   await app.press("id:run");
   await app.waitUntil(() => app.texts().some((s) => s.startsWith("Executed successfully")), T);
-  await app.keyboard.press("mod+a");
-  await app.type("id:sql-editor", "COMMIT; BEGIN; SELECT * FROM no_such_table");
+  await retype(app, "BEGIN", "COMMIT; BEGIN; SELECT * FROM no_such_table");
   await app.keyboard.press("mod+shift+enter");
   await app.waitUntil(() => app.texts().some((s) => s.includes("rolled back")), T);
   app.dispose();
