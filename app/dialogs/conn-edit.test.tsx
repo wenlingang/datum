@@ -77,6 +77,8 @@ test("从 local Redis 切到 prod Redis 后新建 key:先确认,写到 prod", as
 
 test("只改名称不重连;换了主机才按新配置重连", async () => {
   const original = saved().find((c) => c.id === "c-a")!;
+  // 上一条留下的会话会在启动时恢复,连的是别的连接:先清掉
+  Store.saveSession({ version: 1, tabs: [], active: {}, activeConn: null });
   const connects: string[] = [];
   const app = await open("../App.tsx", {
     ...desktop,
