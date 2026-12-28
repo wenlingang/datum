@@ -409,6 +409,15 @@ async fn pg_through_tunnel() {
         .unwrap();
     assert_eq!(r.rows[0][0].as_deref(), Some("postgres"));
     assert_eq!(r.rows[0][1].as_deref(), Some("2"));
+    // 停止:取消请求也经 SSH 通道送到,服务器端真的中止
+    let run = datum_core::exec::scope(&st.runs, Some("r"), service::query(&st, &DbKind::Pg, &id, "SELECT pg_sleep(20)", None));
+    let stop = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        service::stop_run(&st, &DbKind::Pg, &id, "r").await
+    };
+    let t = std::time::Instant::now();
+    let (r, sent) = tokio::join!(run, stop);
+    assert!(r.is_err() && sent.unwrap() && t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     service::disconnect(&st, &DbKind::Pg, &id).await;
 }
 

@@ -113,6 +113,16 @@ async fn pg_with_server_ssl() {
             .as_deref(),
         Some("false")
     );
+    // 停止:取消请求也走 TLS,服务器端真的中止
+    let id = c(SslMode::Require).id;
+    let run = datum_core::exec::scope(&st.runs, Some("r"), service::query(&st, &DbKind::Pg, &id, "SELECT pg_sleep(20)", None));
+    let stop = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        service::stop_run(&st, &DbKind::Pg, &id, "r").await
+    };
+    let t = std::time::Instant::now();
+    let (r, sent) = tokio::join!(run, stop);
+    assert!(r.is_err() && sent.unwrap() && t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     // 自签名证书过不了校验
     let e = connect_and(&st, c(SslMode::VerifyFull), "")
         .await
