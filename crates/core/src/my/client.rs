@@ -640,7 +640,7 @@ impl MyPool {
             let mut hit = tx.affected_rows();
             // MySQL 报的是「真的变了」的行数:新值与原值相同时为 0,要另查行还在不在
             if hit == 0 {
-                let sql = format!("SELECT COUNT(*) FROM `{}` WHERE {}", esc_ident(e.table), where_pk(e.pk));
+                let sql = format!("SELECT COUNT(*) FROM `{}` WHERE {} FOR UPDATE", esc_ident(e.table), where_pk(e.pk));
                 hit = tx.exec_first(&sql, keys().collect::<Vec<_>>()).await.map_err(ederr)?.unwrap_or(0);
             }
             check_one_row(hit, e.table, e.pk)?;

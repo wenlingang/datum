@@ -180,7 +180,7 @@ export function SqlCard(props: {
       target: props.target,
       statements: sqlNative.statements(v, props.kind).length,
       // 按目标环境审查:prod 上与编辑器同样从严,命中即按危险操作确认
-      destructive: sqlNative.analyze(v, targetIsProd()).length > 0,
+      destructive: targetIsProd() ? editorGates(props.kind, v) : sqlNative.analyze(v).length > 0,
     });
   };
   const clickInsert = () => {

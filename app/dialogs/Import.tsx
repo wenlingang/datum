@@ -155,7 +155,7 @@ function ImportView(props: { connId: string; running: Signal<boolean>; onClose: 
     const stmts = settled() === src ? statements() : split(src);
     if (!conn || stmts.length === 0 || running()) return;
     // prod 从严:带 WHERE 的 UPDATE / DELETE 与其他写语句也列出
-    const all = conn.env === "prod" ? sql.analyze(src, true) : [];
+    const all = conn.env !== "prod" ? [] : conn.kind === "mysql" ? sql.analyzeMysql(src, true) : sql.analyze(src, true);
     if (all.length === 0) {
       void execute(conn.id, stmts);
       return;

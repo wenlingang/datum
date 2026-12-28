@@ -233,8 +233,9 @@ pub(crate) fn split(doc: &str, dialect: super::Dialect) -> Vec<(std::ops::Range<
     let mut open = 0i32;
     for l in lex(doc, rules) {
         let inside = open > 0;
-        if inside || ROUTINE.is_match(&l.clean) {
-            open = (open + block_balance(&l.clean, dialect, inside)).max(0);
+        let bare = QUOTED_IDENT.replace_all(&l.clean, " _ ");
+        if inside || ROUTINE.is_match(&bare) {
+            open = (open + block_balance(&bare, dialect, inside)).max(0);
         }
         match out.last_mut() {
             Some((r, blank)) if inside => {
@@ -248,7 +249,14 @@ pub(crate) fn split(doc: &str, dialect: super::Dialect) -> Vec<(std::ops::Range<
 }
 
 static ROUTINE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^\s*create\b[^;]*?\b(function|procedure|trigger|event)\b"));
+    LazyLock::new(|| {
+        re(concat!(
+            r"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:definer\s*=[^(;]*?\s)?",
+            r"(?:(?:temp|temporary|aggregate|constraint)\s+)*(?:function|procedure|trigger|event)\b"
+        ))
+    });
+/// 带引号的标识符(叫 begin / end 的列不是块的开头结尾)。
+static QUOTED_IDENT: LazyLock<Regex> = LazyLock::new(|| re(r#""[^"]*"|`[^`]*`|\[[^\]]*\]"#));
 static BLOCK_WORD: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)(?:^|[^\w.$@])(begin\s+atomic|begin|case|end\s+(?:if|loop|while|repeat|case)|end)\b")
 });

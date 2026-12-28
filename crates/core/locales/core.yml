@@ -102,9 +102,9 @@ core:
       zh-CN: 读取结果失败
       zh-TW: 讀取結果失敗
     edit_row_missing:
-      en: "The row to change no longer exists or its primary key has changed; nothing was committed"
-      zh-CN: "要改的行已不存在或主键已变,本次修改全部未提交"
-      zh-TW: "要改的列已不存在或主鍵已變,本次修改全部未提交"
+      en: "The row was not changed (it is gone, its primary key changed, or a trigger or permission blocked it); nothing was committed"
+      zh-CN: "没有改到这一行(已不存在、主键已变,或被触发器 / 权限拦下),本次修改全部未提交"
+      zh-TW: "沒有改到這一列(已不存在、主鍵已變,或被觸發器 / 權限攔下),本次修改全部未提交"
     edit_row_ambiguous:
       en: "The primary key matched %{n} rows instead of one; nothing was committed"
       zh-CN: "主键匹配到 %{n} 行而不是 1 行,本次修改全部未提交"

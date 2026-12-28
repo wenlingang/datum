@@ -764,7 +764,7 @@ export function run(m: TabModel, override?: string, skipHistory = false, skipRis
   }
   // 只有一条、但前后还有别的内容(`SELECT 1; -- 备注`):只发那一条,`;` 后面的注释 MySQL 会当成语法错误
   const only = statements[0];
-  if (only !== undefined && ![only, `${only};`].includes(sql.trim())) {
+  if (only !== undefined && only.trim() !== "" && ![only.trim(), `${only.trim()};`].includes(sql.trim())) {
     run(m, only, skipHistory, true); // 整段已审查过
     return;
   }
