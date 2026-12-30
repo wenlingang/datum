@@ -125,9 +125,11 @@ test("逐字敲小数和逗号清单:敲的内容不被吞掉,解析不了的数
   await app.press("id:testdata-copy-sql");
   await app.waitUntil(() => (app.clipboard() ?? "").startsWith('INSERT INTO "products"'), { timeout: 10_000 });
   const sql = app.clipboard() ?? "";
-  const prices = [...sql.matchAll(/(\d+\.\d+), '(\w+)'/g)];
+  // price 可空,随机值也可能正好是整数
+  const prices = [...sql.matchAll(/(NULL|\d+(?:\.\d+)?), '(active|draft|archived)'/g)];
   expect(prices.length).toBe(20);
-  expect(prices.every(([, p, s]) => Number(p) >= 1.5 && Number(p) <= 2.05 && ["active", "draft"].includes(s))).toBe(true);
+  expect(prices.every(([, p, s]) => (p === "NULL" || (Number(p) >= 1.5 && Number(p) <= 2.05)) && s !== "archived")).toBe(true);
+  expect(prices.some(([, p]) => p !== "NULL")).toBe(true);
   await typeEach("id:testdata-param-4-min", "1.x");
   expect(app.value("id:testdata-param-4-min")).toBe("1.x");
   await app.waitUntil(() => !app.enabled("id:testdata-copy-sql"));

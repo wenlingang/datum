@@ -153,6 +153,9 @@ describe("connection form", () => {
     expect(app.shows("id:conn-ssh-fields")).toBe(false);
     await app.press("id:conn-ssh");
     await app.waitFor("id:conn-ssh-fields");
+    // 表单变高后字段区自己滚动,底部按钮留在窗口内
+    const save = app.layout("id:conn-save")!;
+    expect(save.y + save.height).toBeLessThanOrEqual(800 * 0.97);
     // 默认密码认证:有密码框,没有私钥文件框
     expect(app.shows("id:conn-ssh-secret")).toBe(true);
     expect(app.shows("id:conn-ssh-key")).toBe(false);
