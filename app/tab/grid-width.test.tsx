@@ -5,11 +5,12 @@ import { expect, open, test, type App } from "nsh/test";
 const OPTS = { platform: "macos" as const, width: 1200, height: 800, locale: "en-US" };
 const hasText = (app: App, prefix: string) => app.texts().some((s) => s.startsWith(prefix));
 
-/** 点编辑器里现有的一段文字聚焦它,全选后换成 `sql` 运行。 */
+/** 点编辑器里现有的一段文字聚焦它,清空后把 `sql` 一次粘贴进去运行(逐字敲几百字符的长单词,调试构建下补全找词首很慢)。 */
 async function runSql(app: App, focusText: string, sql: string, rows: string) {
   await app.press(`text:${focusText}`);
-  await app.keyboard.press("mod+a");
-  await app.type("id:sql-editor", sql);
+  await app.clear("id:sql-editor");
+  await app.paste("id:sql-editor", { text: sql });
+  expect(app.value("id:sql-editor")).toBe(sql);
   await app.keyboard.press("mod+enter");
   await app.waitUntil(() => hasText(app, `Query succeeded · ${rows}`), { timeout: 15000 });
 }

@@ -309,6 +309,8 @@ function omitProps<T extends object, K extends keyof T>(props: T, keys: readonly
 export function TextField(props: InputProps & { mono?: boolean; invalid?: boolean }) {
   return (
     <Input
+      // 填的多是主机名、标识符、数值:nsh 0.11 起 Windows 也默认自动纠错,会改掉用户敲的内容
+      autoCorrect={false}
       {...omitProps(props, ["mono", "invalid"] as const)}
       class={`h-8 rounded-(--radius) border bg-background px-2.5 ${FS.sm} text-foreground placeholder:text-fg-faint focus:border-ring ${props.mono ? "font-mono" : ""} ${props.invalid ? "border-destructive" : "border-input"} ${props.class ?? ""}`}
     />

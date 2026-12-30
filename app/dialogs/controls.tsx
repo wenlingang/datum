@@ -1,7 +1,7 @@
 // 对话框共用的样式控件:外框、字段标签、分段选择、下拉选择、掩码输入、复选框、开关、操作菜单。
 // 都套在 nsh/base 的行为组件上,颜色只用主题 token。
 
-import { batch, Overlay, Scroll, signal, Text, View, type JSX, type ViewRef } from "nsh";
+import { batch, Overlay, Scroll, signal, Text, View, type JSX, type ViewRef, windowSize } from "nsh";
 import { AlertDialog, Button, Checkbox, Dialog, Input, Select, Switch, Toggle, ToggleGroup, type InputProps } from "nsh/base";
 import { t } from "nsh/i18n";
 import { bindWhileFocused } from "../lib/keys";
@@ -9,6 +9,10 @@ import { color as tokenColor, Icon, IconButton, SectionLabel, TextField, tip, Bt
 import { DropMenu, MItem, MSep } from "../ui/menu";
 import { FS } from "../ui/text";
 import { ErrorText } from "../ui/error";
+
+/** 对话框的高度上限(点):窗口高的 `share`。nsh 0.12 起 Dialog 的百分比 maxHeight 不生效
+ *  (外层高度由内容决定),内容高时底部按钮会掉到窗口外,所以按窗口大小算成点数。 */
+export const dialogMaxHeight = (share: number) => Math.floor(windowSize().height * share);
 
 /** 对话框外框:标题(可带 16 号图标)+ 右上角关闭 + 内容;Esc 关闭。`width` 与 GPUI 版一致(点)。
  *  应用里的对话框都用它(或下面的 ConfirmFrame),不要自己拼 Dialog 外观。 */
@@ -57,7 +61,7 @@ export function DialogFrame(props: {
       }}
       backdropClass="bg-overlay"
       class="m-auto gap-4 rounded-(--radius-lg) border border-border bg-popover px-6 pb-6 pt-5 shadow-2xl"
-      style={{ width: props.width, maxWidth: "94%", maxHeight: "94%" }}
+      style={{ width: props.width, maxWidth: "94%", maxHeight: dialogMaxHeight(0.94) }}
     >
       <View class="flex-row items-center gap-2">
         <If when={props.icon}>{(n) => <Icon name={n()} size={16} color={props.iconColor ?? "foreground"} />}</If>
@@ -415,6 +419,7 @@ export function SuggestField(props: {
         testID={props.testID}
         value={props.value}
         placeholder={props.placeholder}
+        autoCorrect={false}
         submitBehavior="submit"
         onFocus={() => focused.set(true)}
         onBlur={() => {
