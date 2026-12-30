@@ -259,16 +259,25 @@ impl client::Handler for HostKeyCheck {
 }
 
 /// 握手时优先协商 known_hosts 里已记录的主机密钥类型(OpenSSH 同样如此),
-/// 免得服务器先出示另一种类型、被当成指纹不符拒绝。RSA 暂不支持(见 ssh_rsa_unsupported),不前置。
+/// 免得服务器先出示另一种类型、被当成指纹不符拒绝。known_hosts 里 RSA 只记作 ssh-rsa,
+/// 同一把主机密钥前置时按默认列表里的 rsa-sha2-512 / rsa-sha2-256 / ssh-rsa 顺序协商,不把 SHA-1 签名排到最前。
+/// 记录了多种类型时按默认优先级排,不看文件里的行序:免得排在前面的旧 RSA 记录抢在有效的 ed25519 之前。
 fn preferred_key_algorithms(host: &str, port: u16, app_known_hosts: &Path) -> Vec<keys::Algorithm> {
     let defaults: Vec<keys::Algorithm> = russh::Preferred::DEFAULT.key.to_vec();
-    let recorded: Vec<keys::Algorithm> = known_hosts::records(host, port, &known_hosts_files(app_known_hosts))
+    let mut recorded: Vec<keys::Algorithm> = known_hosts::records(host, port, &known_hosts_files(app_known_hosts))
         .unwrap_or_default()
         .into_iter()
         .filter(|r| !r.revoked)
         .filter_map(|r| keys::Algorithm::new(&r.key_type).ok())
-        .filter(|a| !a.clone().is_rsa())
+        .flat_map(|a| {
+            if matches!(a, keys::Algorithm::Rsa { .. }) {
+                defaults.iter().filter(|d| matches!(d, keys::Algorithm::Rsa { .. })).cloned().collect()
+            } else {
+                vec![a]
+            }
+        })
         .collect();
+    recorded.sort_by_key(|a| defaults.iter().position(|d| d == a).unwrap_or(usize::MAX));
     let mut order: Vec<keys::Algorithm> = Vec::new();
     for a in recorded.into_iter().chain(defaults) {
         if !order.contains(&a) {
@@ -383,11 +392,36 @@ pub fn plan(cfg: &SshTunnel) -> AppResult<Plan> {
 
 type Session = Handle<HostKeyCheck>;
 
-async fn rsa_hash(handle: &Session) -> Option<HashAlg> {
-    handle.best_supported_rsa_hash().await.ok().flatten().flatten()
+/// RSA 私钥依次要试的签名算法。`supported` 是服务器告知的结果:外层 None 表示没告知(没发 server-sig-algs),
+/// 这时先试 SHA-2(新服务器多半已禁用 SHA-1),再退回 ssh-rsa(旧服务器只认它)。
+fn rsa_hashes(supported: Option<Option<HashAlg>>) -> Vec<Option<HashAlg>> {
+    match supported {
+        Some(hash) => vec![hash],
+        None => vec![Some(HashAlg::Sha512), None],
+    }
 }
 
-/// 用 agent 里的每把钥匙依次试,直到有一把通过。
+/// 某种类型的私钥依次要试的签名算法;只有 RSA 需要选,其余类型固定。
+async fn sign_hashes(handle: &Session, algorithm: keys::Algorithm) -> Vec<Option<HashAlg>> {
+    if !matches!(algorithm, keys::Algorithm::Rsa { .. }) {
+        return vec![None];
+    }
+    rsa_hashes(handle.best_supported_rsa_hash().await.ok().flatten())
+}
+
+/// 用一把私钥认证。
+async fn auth_with_key(handle: &mut Session, user: &str, key: keys::PrivateKey) -> Result<bool, russh::Error> {
+    let key = Arc::new(key);
+    for hash in sign_hashes(handle, key.algorithm()).await {
+        if handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(key.clone(), hash)).await?.success() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 用 agent 里的每把钥匙依次试,直到有一把通过。RSA 放最后:服务器限制认证次数(OpenSSH 默认 6 次),
+/// 免得一串 RSA 钥匙把次数用光,轮不到能用的 ed25519 / ecdsa。
 async fn auth_with_agent<S>(handle: &mut Session, user: &str, mut agent: keys::agent::client::AgentClient<S>) -> AppResult<bool>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -396,17 +430,24 @@ where
         .request_identities()
         .await
         .map_err(|e| ssh_err("core.err.ssh_agent_unavailable").with_detail(e.to_string()))?;
-    let hash = rsa_hash(handle).await;
-    // RSA 暂不支持(见 core.err.ssh_rsa_unsupported):只用其余的钥匙
-    let usable: Vec<_> = identities.iter().filter(|id| !id.public_key().algorithm().is_rsa()).collect();
-    if usable.is_empty() && !identities.is_empty() {
-        return Err(ssh_err("core.err.ssh_rsa_unsupported"));
-    }
-    for id in usable {
-        let key = id.public_key().into_owned();
-        match handle.authenticate_publickey_with(user, key, hash, &mut agent).await {
-            Ok(r) if r.success() => return Ok(true),
-            _ => continue,
+    let mut keys: Vec<_> = identities.iter().map(|id| id.public_key().into_owned()).collect();
+    keys.sort_by_key(|k| k.algorithm().is_rsa());
+    // 服务器没告知签名算法时要等 1 秒才有结果:整个会话只查一次,且遇到 RSA 才查
+    let mut rsa: Option<Vec<Option<HashAlg>>> = None;
+    for key in keys {
+        let hashes = match &rsa {
+            Some(hashes) if key.algorithm().is_rsa() => hashes.clone(),
+            _ => sign_hashes(handle, key.algorithm()).await,
+        };
+        if key.algorithm().is_rsa() {
+            rsa = Some(hashes.clone());
+        }
+        for hash in hashes {
+            match handle.authenticate_publickey_with(user, key.clone(), hash, &mut agent).await {
+                Ok(r) if r.success() => return Ok(true),
+                _ if handle.is_closed() => return Ok(false),
+                _ => continue,
+            }
         }
     }
     Ok(false)
@@ -442,15 +483,7 @@ async fn authenticate(handle: &mut Session, cfg: &SshTunnel, ep: &Endpoint, secr
         SshAuth::Password => handle.authenticate_password(user, secret).await.map_err(failed)?.success(),
         SshAuth::Key => {
             let key = load_key_file(&key_path(cfg, ep)?, secret)?;
-            if key.algorithm().is_rsa() {
-                return Err(ssh_err("core.err.ssh_rsa_unsupported"));
-            }
-            let hash = rsa_hash(handle).await;
-            handle
-                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                .await
-                .map_err(failed)?
-                .success()
+            auth_with_key(handle, user, key).await.map_err(failed)?
         }
         SshAuth::Agent => agent_auth(handle, user).await?,
     };
@@ -465,19 +498,11 @@ async fn authenticate(handle: &mut Session, cfg: &SshTunnel, ep: &Endpoint, secr
 /// (agent 里钥匙多时先试一圈容易用光服务器的认证次数)。私钥先不带密码短语试,主认证是私钥时再用同一个密码短语试。
 async fn authenticate_jump(handle: &mut Session, ep: &Endpoint, passphrase: Option<&str>) -> AppResult<()> {
     let user = ep.user.as_str();
-    let hash = rsa_hash(handle).await;
-    async fn try_files(handle: &mut Session, user: &str, files: &[PathBuf], passphrase: Option<&str>, hash: Option<HashAlg>) -> bool {
+    async fn try_files(handle: &mut Session, user: &str, files: &[PathBuf], passphrase: Option<&str>) -> bool {
         for path in files {
             for pass in [None, passphrase.filter(|p| !p.is_empty())] {
                 let Ok(key) = keys::load_secret_key(path, pass) else { continue };
-                if key.algorithm().is_rsa() {
-                    break;
-                }
-                if handle
-                    .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                    .await
-                    .is_ok_and(|r| r.success())
-                {
+                if auth_with_key(handle, user, key).await.unwrap_or(false) {
                     return true;
                 }
                 break;
@@ -486,30 +511,47 @@ async fn authenticate_jump(handle: &mut Session, ep: &Endpoint, passphrase: Opti
         false
     }
     let configured: Vec<PathBuf> = ep.identity.iter().filter(|p| p.exists()).cloned().collect();
-    if try_files(handle, user, &configured, passphrase, hash).await {
+    if try_files(handle, user, &configured, passphrase).await {
         return Ok(());
     }
     if agent_auth(handle, user).await.unwrap_or(false) {
         return Ok(());
     }
     let defaults: Vec<PathBuf> = default_keys().into_iter().filter(|p| !configured.contains(p)).collect();
-    if try_files(handle, user, &defaults, passphrase, hash).await {
+    if try_files(handle, user, &defaults, passphrase).await {
         return Ok(());
     }
     Err(ssh_err("core.err.ssh_jump_auth_failed").with_detail(format!("{user}@{}:{}", ep.host, ep.port)))
 }
 
+/// 密钥交换顺序沿用 russh 0.65 的默认值:0.66 起 diffie-hellman-group15..18-sha512 不再默认参与协商,
+/// 只开这几种的跳板机升级后会握手失败,所以显式列出。
+const KEX_ORDER: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::CURVE25519,
+    russh::kex::CURVE25519_PRE_RFC_8731,
+    russh::kex::DH_GEX_SHA256,
+    russh::kex::DH_G18_SHA512,
+    russh::kex::DH_G17_SHA512,
+    russh::kex::DH_G16_SHA512,
+    russh::kex::DH_G15_SHA512,
+    russh::kex::DH_G14_SHA256,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+];
+
 fn session_config(ep: &Endpoint, app_known_hosts: &Path) -> Arc<client::Config> {
-    Arc::new(client::Config {
-        preferred: russh::Preferred {
-            key: preferred_key_algorithms(&ep.host, ep.port, app_known_hosts).into(),
-            ..russh::Preferred::DEFAULT
-        },
-        keepalive_interval: Some(KEEPALIVE),
-        keepalive_max: 3,
-        nodelay: true,
-        ..Default::default()
-    })
+    // client::Config 自 russh 0.66 起是 non_exhaustive,只能从 default 起改字段
+    let mut cfg = client::Config::default();
+    cfg.preferred = russh::Preferred {
+        kex: KEX_ORDER.into(),
+        key: preferred_key_algorithms(&ep.host, ep.port, app_known_hosts).into(),
+        ..russh::Preferred::DEFAULT
+    };
+    cfg.keepalive_interval = Some(KEEPALIVE);
+    cfg.keepalive_max = 3;
+    cfg.nodelay = true;
+    Arc::new(cfg)
 }
 
 /// 一条 SSH 会话链:依次经过的跳板会话 + 最后到跳板机的会话。前面的会话要一直活着,
@@ -910,10 +952,35 @@ mod tests {
         let order = preferred_key_algorithms(host, 2222, &file);
         assert_eq!(order[0], ecdsa);
         assert_eq!(order.len(), russh::Preferred::DEFAULT.key.len());
-        // 只记录了 RSA:不前置(暂不支持),保持默认
+        // 只记录了 RSA:RSA 的几种签名按默认顺序前置(rsa-sha2-512 排第一,不是 ssh-rsa)
         std::fs::write(&file, format!("[{host}]:2222 ssh-rsa AAAA\n")).unwrap();
-        assert_eq!(preferred_key_algorithms(host, 2222, &file), russh::Preferred::DEFAULT.key.to_vec());
+        let order = preferred_key_algorithms(host, 2222, &file);
+        let rsa: Vec<_> = russh::Preferred::DEFAULT.key.iter().filter(|a| matches!(a, keys::Algorithm::Rsa { .. })).cloned().collect();
+        assert!(!rsa.is_empty());
+        assert_eq!(order[..rsa.len()], rsa[..]);
+        assert_eq!(order[0], keys::Algorithm::Rsa { hash: Some(HashAlg::Sha512) });
+        assert_eq!(order.len(), russh::Preferred::DEFAULT.key.len());
+        // RSA 记录写在 ed25519 前面:仍先协商 ed25519
+        std::fs::write(&file, format!("[{host}]:2222 ssh-rsa AAAA\n[{host}]:2222 ssh-ed25519 AAAA\n")).unwrap();
+        let order = preferred_key_algorithms(host, 2222, &file);
+        assert_eq!(order[0], keys::Algorithm::Ed25519);
+        assert_eq!(order[1..=rsa.len()], rsa[..]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rsa_tries_sha2_first_when_the_server_does_not_say() {
+        assert_eq!(rsa_hashes(None), [Some(HashAlg::Sha512), None]);
+        assert_eq!(rsa_hashes(Some(Some(HashAlg::Sha256))), [Some(HashAlg::Sha256)]);
+        assert_eq!(rsa_hashes(Some(None)), [None]);
+    }
+
+    #[test]
+    fn kex_order_keeps_large_dh_groups() {
+        for name in [russh::kex::DH_G16_SHA512, russh::kex::DH_G18_SHA512, russh::kex::CURVE25519] {
+            assert!(KEX_ORDER.contains(&name), "{name:?}");
+        }
+        assert_eq!(KEX_ORDER[0], russh::kex::MLKEM768X25519_SHA256);
     }
 
     #[test]
