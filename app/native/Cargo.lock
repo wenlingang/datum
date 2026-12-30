@@ -2561,8 +2561,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.10.1"
-source = "git+https://github.com/longbridge/nsh?rev=b799cb02bf7b01ffec81b2d2df6b42fee56f9b74#b799cb02bf7b01ffec81b2d2df6b42fee56f9b74"
+version = "0.12.0"
+source = "git+https://github.com/longbridge/nsh?rev=7b4d3a743925613d6b709ed111032741c7f49383#7b4d3a743925613d6b709ed111032741c7f49383"
 dependencies = [
  "chrono",
  "html5ever",
@@ -2588,8 +2588,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.10.1"
-source = "git+https://github.com/longbridge/nsh?rev=b799cb02bf7b01ffec81b2d2df6b42fee56f9b74#b799cb02bf7b01ffec81b2d2df6b42fee56f9b74"
+version = "0.12.0"
+source = "git+https://github.com/longbridge/nsh?rev=7b4d3a743925613d6b709ed111032741c7f49383#7b4d3a743925613d6b709ed111032741c7f49383"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -2610,6 +2610,7 @@ dependencies = [
  "tokio",
  "unicode-linebreak",
  "unicode-properties",
+ "unicode-segmentation",
  "url",
  "windows-sys 0.61.2",
  "wuff",
@@ -2617,8 +2618,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.10.1"
-source = "git+https://github.com/longbridge/nsh?rev=b799cb02bf7b01ffec81b2d2df6b42fee56f9b74#b799cb02bf7b01ffec81b2d2df6b42fee56f9b74"
+version = "0.12.0"
+source = "git+https://github.com/longbridge/nsh?rev=7b4d3a743925613d6b709ed111032741c7f49383#7b4d3a743925613d6b709ed111032741c7f49383"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -3414,13 +3415,16 @@ dependencies = [
 
 [[package]]
 name = "read-fonts"
-version = "0.41.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
 dependencies = [
  "bytemuck",
+ "foldhash 0.2.0",
  "font-types",
  "once_cell",
+ "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -4240,12 +4244,15 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skrifa"
-version = "0.44.0"
+version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
+checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
 dependencies = [
  "bytemuck",
+ "once_cell",
  "read-fonts",
+ "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -4531,9 +4538,9 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
 dependencies = [
  "serde",
  "slotmap",

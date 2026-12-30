@@ -415,6 +415,7 @@ export function SuggestField(props: {
         testID={props.testID}
         value={props.value}
         placeholder={props.placeholder}
+        autoCorrect={false}
         submitBehavior="submit"
         onFocus={() => focused.set(true)}
         onBlur={() => {
