@@ -3,7 +3,7 @@
 // 改动后自动预览实际插入的前 10 行(同一种子结果一致);插入在后台分批进行,可取消(回滚当前事务)。
 // staging / prod 连接先过与危险语句一致的确认框;不超过 1000 行时也可复制成 INSERT 或在编辑器中打开。
 
-import { cleanup, Clipboard, effect, Scroll, signal, Text, View } from "nsh";
+import { batch, cleanup, Clipboard, effect, Scroll, signal, Text, View } from "nsh";
 import { DataTable, Progress, type DataTableColumn } from "nsh/base";
 import { t } from "nsh/i18n";
 import { confirmDiscard, DialogFrame, Dropdown } from "../dialogs/controls";
@@ -72,6 +72,18 @@ const PARAM_LABEL: Record<string, string> = {
   value: "value",
 };
 
+/** 数字参数能不能用:小数只给 decimal / float;其余要整数。超过 2^53 的(BIGINT 起始值)要能被 JS 数字原样表示,
+ *  否则实际用的值和显示的不同 */
+const validNumber = (kind: string | undefined, text: string) => {
+  const n = Number(text);
+  if (text.trim() === "" || !Number.isFinite(n)) return false;
+  if (kind === "decimal" || kind === "float") return true;
+  return Number.isSafeInteger(n) || (Number.isInteger(n) && Math.abs(n) < 2 ** 63 && String(n) === text.trim());
+};
+const paramKey = (column: string, key: keyof TdGenerator) => `${column}\u0000${String(key)}`;
+/** 取值清单在输入框里的写法 */
+const valuesText = (values: string[] | undefined) => (values ?? []).join(", ");
+
 interface Report {
   ok: boolean;
   text: string;
@@ -103,7 +115,8 @@ function TestDataForm(props: { connId: string; table: string }) {
   const seedText = signal("");
   const locale = signal<TdLocale>(DEFAULT_LOCALE);
   const columns = signal<TdColumnPlan[]>([]);
-  /** 参数输入框的草稿(解析不了的数字保留原文并标红):`列\u0000参数` → 文本 */
+  /** 参数输入框的草稿:`列\u0000参数` → 用户敲的原文。原文与解析后再写出来的不同(`1.`、`a,`、解析不了的数字)
+   *  时留着,输入框显示它:受控输入框每次改动后都退回 value,只存解析结果会吞掉刚敲的小数点和逗号 */
   const drafts = signal<Record<string, string>>({});
 
   const preview = signal<TdPreview | null>(null);
@@ -136,7 +149,11 @@ function TestDataForm(props: { connId: string; table: string }) {
     // 上限同原生的 SEED_LIMIT:更大的整数 nsh 会当浮点数传回原生层
     return /^\d{1,16}$/.test(s) && Number(s) < 9e15 ? Number(s) : null;
   };
-  const draftsInvalid = () => Object.values(drafts()).some((v) => v.trim() === "" || !Number.isFinite(Number(v)));
+  const draftsInvalid = () =>
+    Object.entries(drafts()).some(([k, v]) => {
+      const [name, key] = k.split("\u0000");
+      return key !== "values" && !validNumber(columns().find((c) => c.name === name)?.generator.kind, v);
+    });
   const plan = (): TdPlan | null => {
     const r = rows();
     const s = seed();
@@ -218,15 +235,17 @@ function TestDataForm(props: { connId: string; table: string }) {
   function setParam(name: string, key: keyof TdGenerator, raw: string, numeric: boolean) {
     const c = columns().find((x) => x.name === name);
     if (!c) return;
-    const dk = `${name}\u0000${String(key)}`;
+    const dk = paramKey(name, key);
+    const setDraft = (written: string | null) =>
+      drafts.update((d) =>
+        raw === written ? Object.fromEntries(Object.entries(d).filter(([k]) => k !== dk)) : { ...d, [dk]: raw },
+      );
     if (numeric) {
-      const n = Number(raw);
-      if (raw.trim() !== "" && Number.isFinite(n)) {
-        drafts.update((d) => Object.fromEntries(Object.entries(d).filter(([k]) => k !== dk)));
-        setColumn(name, { generator: { ...c.generator, [key]: n } });
-      } else {
-        drafts.update((d) => ({ ...d, [dk]: raw }));
-      }
+      const n = validNumber(c.generator.kind, raw) ? Number(raw) : null;
+      batch(() => {
+        setDraft(n === null ? null : String(n));
+        if (n !== null) setColumn(name, { generator: { ...c.generator, [key]: n } });
+      });
       return;
     }
     if (key === "values") {
@@ -234,7 +253,10 @@ function TestDataForm(props: { connId: string; table: string }) {
         .split(",")
         .map((v) => v.trim())
         .filter((v) => v);
-      setColumn(name, { generator: { ...c.generator, values } });
+      batch(() => {
+        setDraft(valuesText(values));
+        setColumn(name, { generator: { ...c.generator, values } });
+      });
       return;
     }
     setColumn(name, { generator: { ...c.generator, [key]: raw } });
@@ -719,7 +741,7 @@ function ColumnRow(props: {
 }) {
   const g = () => props.plan.generator;
   const m = () => props.meta;
-  const draft = (key: keyof TdGenerator) => props.drafts[`${props.plan.name}\u0000${String(key)}`];
+  const draft = (key: keyof TdGenerator) => props.drafts[paramKey(props.plan.name, key)];
   const numText = (key: keyof TdGenerator) => draft(key) ?? String(g()[key] ?? "");
   const badges = () => {
     const x = m();
@@ -777,7 +799,7 @@ function ColumnRow(props: {
                 class="h-7 w-[92px]"
                 mono
                 value={numText(key())}
-                invalid={draft(key()) !== undefined}
+                invalid={!validNumber(g().kind, draft(key()) ?? "0")}
                 disabled={props.disabled}
                 onChange={({ value }) => props.onParam(key(), value, true)}
               />
@@ -805,7 +827,7 @@ function ColumnRow(props: {
             class="h-7 min-w-0 flex-1"
             mono
             placeholder={t("testdata.param.values")}
-            value={(g().values ?? []).join(", ")}
+            value={draft("values") ?? valuesText(g().values)}
             disabled={props.disabled}
             onChange={({ value }) => props.onParam("values", value, false)}
           />

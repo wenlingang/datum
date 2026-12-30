@@ -103,6 +103,45 @@ test("让 AI 推断各列:只发表结构,建议经本地校验后填进方案",
   app.dispose();
 });
 
+test("逐字敲小数和逗号清单:敲的内容不被吞掉,解析不了的数字标红并拦住生成", async () => {
+  const app = await open("../App.tsx", desktop);
+  await app.press("id:rail-c-td");
+  await app.waitFor("id:table-list >> label:products");
+  await openDialog(app, "products");
+  const typeEach = async (sel: string, text: string) => {
+    await app.clear(sel);
+    for (const ch of text) await app.type(sel, ch);
+  };
+  await typeEach("id:testdata-param-4-min", "1.5");
+  expect(app.value("id:testdata-param-4-min")).toBe("1.5");
+  await typeEach("id:testdata-param-4-max", "2.05");
+  expect(app.value("id:testdata-param-4-max")).toBe("2.05");
+  await typeEach("id:testdata-param-5-values", "active,draft");
+  expect(app.value("id:testdata-param-5-values")).toBe("active,draft");
+  // 生成的 SQL 用的是敲进去的值
+  await app.clear("id:testdata-rows");
+  await app.type("id:testdata-rows", "20");
+  await app.waitUntil(() => app.enabled("id:testdata-copy-sql"));
+  await app.press("id:testdata-copy-sql");
+  await app.waitUntil(() => (app.clipboard() ?? "").startsWith('INSERT INTO "products"'), { timeout: 10_000 });
+  const sql = app.clipboard() ?? "";
+  // price 可空,随机值也可能正好是整数
+  const prices = [...sql.matchAll(/(NULL|\d+(?:\.\d+)?), '(active|draft|archived)'/g)];
+  expect(prices.length).toBe(20);
+  expect(prices.every(([, p, s]) => (p === "NULL" || (Number(p) >= 1.5 && Number(p) <= 2.05)) && s !== "archived")).toBe(true);
+  expect(prices.some(([, p]) => p !== "NULL")).toBe(true);
+  await typeEach("id:testdata-param-4-min", "1.x");
+  expect(app.value("id:testdata-param-4-min")).toBe("1.x");
+  await app.waitUntil(() => !app.enabled("id:testdata-copy-sql"));
+  await typeEach("id:testdata-param-4-min", "1.5");
+  await app.waitUntil(() => app.enabled("id:testdata-copy-sql"));
+  // 长度只收整数
+  await typeEach("id:testdata-param-2-minLen", "1.5");
+  expect(app.value("id:testdata-param-2-minLen")).toBe("1.5");
+  await app.waitUntil(() => !app.enabled("id:testdata-copy-sql"));
+  app.dispose();
+});
+
 test("窗口在后台时生成完成:发系统通知(只写连接名、行数与表名)", async () => {
   const shown: { title: string; body?: string | null }[] = [];
   const app = await open("../App.tsx", {

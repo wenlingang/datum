@@ -701,6 +701,7 @@ function Composer(props: {
         <Input
           testID="ai-input"
           multiline
+          autoCorrect={false}
           submitBehavior="submit"
           value={props.draft}
           onChange={({ value }) => props.onDraft(value)}

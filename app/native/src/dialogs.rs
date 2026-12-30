@@ -4,7 +4,7 @@
 use crate::runtime::json;
 use datum_core::ai::settings::Protocol;
 use nsh_core::JsonValue;
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
+use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 
 /// 对话框的原生辅助:文件选择、连接串处理、AI 协议名。
@@ -20,14 +20,12 @@ impl Dialogs {
         filter_name: Option<String>,
         extensions: Vec<String>,
     ) -> Result<Option<String>, String> {
-        let mut dialog = OpenDialog::files().title(title.clone()).button_label(title);
+        let mut dialog = file_dialog().title(title.clone()).button_label(title);
         if !extensions.is_empty() {
             dialog = dialog.filter(FileFilter::new(filter_name.unwrap_or_default(), extensions));
         }
-        let picked = pick_paths(dialog).await?;
-        Ok(picked
-            .and_then(|paths| paths.into_iter().next())
-            .map(|p| p.to_string_lossy().into_owned()))
+        let picked = dialog.open_file().await?;
+        Ok(picked.map(|p| p.to_string_lossy().into_owned()))
     }
 
     /// 用表单当前参数(不保存)列出实例下的库,新建/编辑连接时下拉选库。

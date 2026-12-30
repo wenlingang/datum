@@ -7,7 +7,6 @@ use datum_core::grid::{Cell, file_timestamp, to_csv, to_json, to_markdown, to_xl
 use datum_core::sql::Dialect;
 use datum_core::sql::build::build_insert_row;
 use nsh_core::JsonValue;
-use nsh_core::file_dialog::SaveDialog;
 use nsh_core::prelude::*;
 
 /// 工作区外壳的原生能力。
@@ -121,11 +120,11 @@ async fn ask_path(file_name: String) -> Result<Option<std::path::PathBuf>, Strin
     if let Some(dir) = std::env::var_os("DATUM_TEST_SAVE_DIR") {
         return Ok(Some(std::path::PathBuf::from(dir).join(file_name)));
     }
-    let mut dialog = SaveDialog::new().file_name(file_name);
+    let mut dialog = file_dialog().file_name(file_name);
     if let Some(dir) = dirs::download_dir() {
         dialog = dialog.directory(dir);
     }
-    pick_save_path(dialog).await
+    dialog.save_file().await
 }
 
 /// 弹保存对话框(同 `ask_path`),把 `bytes` 写进选中的路径;返回路径,取消时为 None。

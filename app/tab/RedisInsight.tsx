@@ -22,7 +22,7 @@ import { FS, MONO } from "../ui/text";
 import { openTable } from "./index";
 import { ErrorText } from "../ui/error";
 import { RedisKeyEditor } from "./RedisKeyEditor";
-import { ConfirmFrame } from "../dialogs/controls";
+import { ConfirmFrame, dialogMaxHeight } from "../dialogs/controls";
 
 type Load<T> = { state: "loading" } | { state: "ok"; value: T } | { state: "error"; error: string };
 
@@ -302,7 +302,8 @@ function KeyValueDialog(props: {
       closeOnEscape
       animation="fade"
       backdropClass="bg-overlay"
-      class="m-auto h-[640px] max-h-[88%] w-[860px] max-w-[92%] gap-3 rounded-(--radius-lg) border border-border bg-popover p-5 shadow-lg"
+      class="m-auto h-[640px] w-[860px] max-w-[92%] gap-3 rounded-(--radius-lg) border border-border bg-popover p-5 shadow-lg"
+      style={{ maxHeight: dialogMaxHeight(0.88) }}
     >
       <If when={error()}>{(e) => <ErrorText text={e()} />}</If>
       <If when={value()} else={<If when={!error()}><Loading label={t("rinsight.loading")} /></If>}>
