@@ -72,10 +72,14 @@ const PARAM_LABEL: Record<string, string> = {
   value: "value",
 };
 
-/** 数字参数能不能用:小数只给 decimal / float;其余要整数,且不超过 JS 能精确表示的范围(否则实际用的值和显示的不同) */
-const validNumber = (kind: string | undefined, text: string) =>
-  text.trim() !== "" &&
-  (kind === "decimal" || kind === "float" ? Number.isFinite(Number(text)) : Number.isSafeInteger(Number(text)));
+/** 数字参数能不能用:小数只给 decimal / float;其余要整数。超过 2^53 的(BIGINT 起始值)要能被 JS 数字原样表示,
+ *  否则实际用的值和显示的不同 */
+const validNumber = (kind: string | undefined, text: string) => {
+  const n = Number(text);
+  if (text.trim() === "" || !Number.isFinite(n)) return false;
+  if (kind === "decimal" || kind === "float") return true;
+  return Number.isSafeInteger(n) || (Number.isInteger(n) && Math.abs(n) < 2 ** 63 && String(n) === text.trim());
+};
 const paramKey = (column: string, key: keyof TdGenerator) => `${column}\u0000${String(key)}`;
 /** 取值清单在输入框里的写法 */
 const valuesText = (values: string[] | undefined) => (values ?? []).join(", ");
