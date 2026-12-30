@@ -131,6 +131,12 @@ test("逐字敲小数和逗号清单:敲的内容不被吞掉,解析不了的数
   await typeEach("id:testdata-param-4-min", "1.x");
   expect(app.value("id:testdata-param-4-min")).toBe("1.x");
   await app.waitUntil(() => !app.enabled("id:testdata-copy-sql"));
+  await typeEach("id:testdata-param-4-min", "1.5");
+  await app.waitUntil(() => app.enabled("id:testdata-copy-sql"));
+  // 长度只收整数
+  await typeEach("id:testdata-param-2-minLen", "1.5");
+  expect(app.value("id:testdata-param-2-minLen")).toBe("1.5");
+  await app.waitUntil(() => !app.enabled("id:testdata-copy-sql"));
   app.dispose();
 });
 

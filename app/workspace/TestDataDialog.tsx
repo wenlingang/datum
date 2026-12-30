@@ -72,7 +72,10 @@ const PARAM_LABEL: Record<string, string> = {
   value: "value",
 };
 
-const isNumber = (text: string) => text.trim() !== "" && Number.isFinite(Number(text));
+/** 数字参数能不能用:小数只给 decimal / float;其余要整数,且不超过 JS 能精确表示的范围(否则实际用的值和显示的不同) */
+const validNumber = (kind: string | undefined, text: string) =>
+  text.trim() !== "" &&
+  (kind === "decimal" || kind === "float" ? Number.isFinite(Number(text)) : Number.isSafeInteger(Number(text)));
 const paramKey = (column: string, key: keyof TdGenerator) => `${column}\u0000${String(key)}`;
 /** 取值清单在输入框里的写法 */
 const valuesText = (values: string[] | undefined) => (values ?? []).join(", ");
@@ -143,7 +146,10 @@ function TestDataForm(props: { connId: string; table: string }) {
     return /^\d{1,16}$/.test(s) && Number(s) < 9e15 ? Number(s) : null;
   };
   const draftsInvalid = () =>
-    Object.entries(drafts()).some(([k, v]) => !k.endsWith(paramKey("", "values")) && !isNumber(v));
+    Object.entries(drafts()).some(([k, v]) => {
+      const [name, key] = k.split("\u0000");
+      return key !== "values" && !validNumber(columns().find((c) => c.name === name)?.generator.kind, v);
+    });
   const plan = (): TdPlan | null => {
     const r = rows();
     const s = seed();
@@ -231,7 +237,7 @@ function TestDataForm(props: { connId: string; table: string }) {
         raw === written ? Object.fromEntries(Object.entries(d).filter(([k]) => k !== dk)) : { ...d, [dk]: raw },
       );
     if (numeric) {
-      const n = isNumber(raw) ? Number(raw) : null;
+      const n = validNumber(c.generator.kind, raw) ? Number(raw) : null;
       batch(() => {
         setDraft(n === null ? null : String(n));
         if (n !== null) setColumn(name, { generator: { ...c.generator, [key]: n } });
@@ -789,7 +795,7 @@ function ColumnRow(props: {
                 class="h-7 w-[92px]"
                 mono
                 value={numText(key())}
-                invalid={!isNumber(draft(key()) ?? "0")}
+                invalid={!validNumber(g().kind, draft(key()) ?? "0")}
                 disabled={props.disabled}
                 onChange={({ value }) => props.onParam(key(), value, true)}
               />
